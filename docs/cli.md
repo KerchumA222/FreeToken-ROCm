@@ -103,6 +103,24 @@ See [models.md](models.md#moe-strategies) for what each strategy does, [performa
 | `--moe-collect-stats` | off | Log decode MoE stats with each decode log line: hit rate, and per layer-step the misses, experts fetched and experts computed on CPU, for pinned, locked and CPU-only layers |
 | `--moe-prefill-hit-d2d` | off | Prefill: copy cache-hit experts device-side, stream only misses (CUDA >= 13) |
 | `--disable-moe-prefill-overlap` | overlap on | Disable the two-buffer prefill copy overlap |
+Two optional MoE routing controls are disabled by default. They apply to models that use the generic `MoELayer` top-k path; architectures that compute routing in a custom router and call `routed_forward` bypass these controls and retain their existing routing behavior.
+
+- `FT_ROUTE_BIAS` adds a selection-only score offset to experts resident in the GPU cache for batches of up to 8 rows. `FT_ROUTE_BIAS_PREFILL` independently sets the offset for larger batches. Both default to `0`; router weights are still computed from the unmodified logits.
+- `FREETOKEN_QWEN35_ROUTER_GEMV=1` opts into the Qwen3.5 small-router broadcast-reduction path for HIP batches of up to 4 rows. It defaults to `0`; the default keeps `LinearReplicated`'s upstream arithmetic. The opt-in reduction can change close router rankings because its low-precision accumulation differs.
+- `FT_EXPERT_REMAP=/path/to/map.pt` enables source-to-destination expert remapping. Save either an integer `[layers, experts]` tensor for a hard map, or a `{"ids": [layers, experts, choices], "w": [layers, experts, choices]}` dictionary for a soft map. Soft-map weights must be finite, nonnegative, and sum to 1 per source expert. Source probability mass is aggregated by destination before top-k; each token keeps the configured top-k count of distinct destination IDs. Layers beyond the table are routed normally.
+- `FT_RDNA2_GDN_TILES=1` opts into the alternate chunked-GDN prefill tiles only when Triton reports a `gfx103x` target. It defaults to `0`; existing tiles remain selected on every GPU unless explicitly enabled on gfx103x.
+
+### Laguna-S-2.1 (experimental)
+
+Laguna support is opt-in and defaults off. Set `FREETOKEN_ENABLE_LAGUNA_HF=1` for HF checkpoints or `FREETOKEN_ENABLE_LAGUNA_GGUF=1` for GGUF checkpoints. The GGUF adapter currently accepts only the verified S-2.1 geometry and supports tensor parallelism 1 only.
+
+### Speculative decoding
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--speculative-algorithm` | off | `mtp`: greedy speculative decoding using a Qwen3.5/3.6 GGUF's MTP (nextn) draft head; currently single-GPU only and runs without CUDA graphs |
+| `--speculative-num-draft-tokens` | 1 | Drafts per verify step; values above 1 chain the draft head on its own output |
+| `--speculative-draft-model-path` | — | GGUF containing the MTP `nextn` tensors when they are not embedded in the model checkpoint; for a GGUF-converted FTW target, pass its original source GGUF here |
 
 ### Speculative decoding
 
@@ -122,6 +140,8 @@ On a Qwen3.8-Flash-Next or Qwen4 target, `dflash` hands the draft each tapped la
 `dflash` keeps the draft's context in a per-request ring of the draft's sliding window (2048 positions for the released drafts) and, on a hybrid GDN target, in a window on the GDN state slots, so a prefix-cache hit restores it with the GDN snapshot; the window adds `(window + 64) x hidden` activation-dtype bytes to every GDN slot (`/v1/cache/status` counts them). A target without GDN layers needs `--cache-type naive`. DFlash v1 drafts are refused, and so is a quantized safetensors draft: the GGUF release is the quantized path. A quantized GGUF draft loads its linear weights at the file's own ggml types (Q4_K_M, Q5_K_M, Q6_K or Q8_0) and dequantizes only the selector codebooks and the K/V context copy; a BF16/F16/F32 GGUF loads floats throughout. With sampling, the drafts are drawn from the draft's own distribution over its top-16 candidates and verified by rejection sampling against the target's distribution, so the output distribution is the target's.
 
 ### API behaviour
+
+`FREETOKEN_EARLIEST_STOP_MATCH=1` selects the earliest stop-string position when multiple configured stops match one decoded chunk. It defaults to `0`, preserving upstream stop-list priority.
 
 | Flag | Default | Meaning |
 |---|---|---|
