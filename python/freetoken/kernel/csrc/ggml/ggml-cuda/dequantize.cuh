@@ -23,7 +23,8 @@ static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const in
     v.y = (2*bit_1 - 1) * d;
 }
 
-static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
+template <bool sym>
+static __device__ __forceinline__ void dequantize_q2_0_impl(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q2_0 * x = (const block_q2_0 *) vx;
 
     const float d = x[ib].d;
@@ -39,8 +40,25 @@ static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const in
     const int c0 = (x[ib].qs[byte_index_0] >> bit_offset_0) & 0x3;
     const int c1 = (x[ib].qs[byte_index_1] >> bit_offset_1) & 0x3;
 
-    v.x = (c0 - 1) * d;
-    v.y = (c1 - 1) * d;
+    v.x = (sym ? 2*c0 - 3 : c0 - 1) * d;
+    v.y = (sym ? 2*c1 - 3 : c1 - 1) * d;
+}
+
+static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    dequantize_q2_0_impl<false>(vx, ib, iqs, v);
+}
+
+static __device__ __forceinline__ void dequantize_q2_0_sym(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    dequantize_q2_0_impl<true>(vx, ib, iqs, v);
+}
+
+// FreeToken: IQ4_NL in the 32-wide q4_0 layout, for get_rows of rows that are not whole 256-value superblocks
+static __device__ __forceinline__ void dequantize_iq4_nl_q(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_iq4_nl * x = (const block_iq4_nl *) vx;
+    const float d = x[ib].d;
+    const int vui = x[ib].qs[iqs];
+    v.x = kvalues_iq4nl[vui & 0xF] * d;
+    v.y = kvalues_iq4nl[vui >> 4] * d;
 }
 
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){

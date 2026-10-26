@@ -73,6 +73,9 @@ def mul_mat(w: torch.Tensor, ggml_type: int, x: torch.Tensor, *, out: torch.Tens
     if out is None:
         out = torch.empty(*lead, m, w.shape[-2], dtype=x.dtype, device=x.device)
     if not uses_mmvq(ggml_type, m):
+        if not uses_mmq(ggml_type, m, 0):
+            # no matrix kernel for this type (IQ1_M): llama.cpp's fallback, dequantize and run a dense GEMM
+            return torch.mm(x, dequantize(w.contiguous(), ggml_type, k, x.dtype).t(), out=out)
         _check_mmq_tail(w, ggml_type, k)
     # the kernels read strided rows that start 16-byte aligned (MMQ's quantizer loads 4 values at a time)
     if not x.is_contiguous() and (x.stride(-1) != 1 or x.data_ptr() % 16 or any(s * x.element_size() % 16 for s in x.stride()[:-1])):
@@ -95,9 +98,9 @@ def _q8_1_row_bytes(k: int) -> int:
 
 
 @functools.cache
-def uses_mmq(ggml_type: int, m: int) -> bool:
-    """Whether ggml's matrix kernel takes ``m`` rows on this GPU: ``mul_mat`` runs it where ``uses_mmvq`` is false and has no kernel where both are."""
-    return _module().uses_mmq(ggml_type, m)
+def uses_mmq(ggml_type: int, m: int, n_experts: int = 0) -> bool:
+    """Whether ggml's matrix kernel takes ``m`` rows on this GPU (``n_experts`` > 0 for the expert GEMM): ``mul_mat`` runs it where ``uses_mmvq`` is false and has no kernel where both are."""
+    return _module().uses_mmq(ggml_type, m, n_experts)
 
 
 @functools.cache
@@ -117,8 +120,17 @@ def mul_mat_id(
     t, top_k = ids.shape
     out = torch.empty(t, top_k, w.shape[1], dtype=x.dtype, device=x.device)
     if t > mmvq_max_tokens(ggml_type):
+        if not uses_mmq(ggml_type, t, w.shape[0]):
+            return _mul_mat_id_dequant(w, ggml_type, x, ids, out)
         _check_mmq_tail(w, ggml_type, x.shape[-1])
-    _module().mul_mat_id(w, ggml_type, (x.unsqueeze(1) if x.dim() == 2 else x).contiguous(), ids, out, scale, inactive)
+
+def _mul_mat_id_dequant(w: torch.Tensor, ggml_type: int, x: torch.Tensor, ids: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``mul_mat_id`` for a type with no matrix kernel (IQ1_M): one dense GEMM per routed expert over its dequantized rows."""
+    k = x.shape[-1]
+    for e in ids.unique().tolist():
+        t_idx, j_idx = (ids == e).nonzero(as_tuple=True)
+        a = x[t_idx] if x.dim() == 2 else x[t_idx, j_idx]
+        out[t_idx, j_idx] = a @ dequantize(w[e].contiguous(), ggml_type, k, x.dtype).t()
     return out
 
 

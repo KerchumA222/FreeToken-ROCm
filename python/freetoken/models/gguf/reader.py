@@ -47,7 +47,7 @@ def gguf_config_source(model_path: str) -> str | None:
     can parse, so no downstream code learns about the FTW wrapper.
     """
     if is_gguf_path(model_path):
-        return model_path
+        return _first_split(model_path)
     if isinstance(model_path, str) and os.path.isdir(model_path):
         cand = os.path.join(model_path, FTW_METADATA_GGUF)
         if os.path.isfile(cand):
@@ -120,6 +120,15 @@ def load_gguf_metadata(model_path: str) -> dict[str, Any]:
 _SPLIT_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
+def _first_split(model_path: str) -> str:
+    """Split 1 of a split GGUF named by any of its files (only split 1 carries the model's metadata), else the file itself."""
+    match = _SPLIT_RE.search(model_path)
+    if match is None or int(match.group(1)) == 1:
+        return model_path
+    first = f"{model_path[: match.start()]}-00001-of-{match.group(2)}.gguf"
+    return first if os.path.isfile(first) else model_path
+
+
 @functools.cache
 def gguf_split_paths(model_path: str) -> tuple[str, ...]:
     """Every file of a split GGUF (``name-00001-of-00002.gguf``), in order; a single file is its own list."""
@@ -159,11 +168,18 @@ class GgufTensorInfo:
 @functools.cache
 def gguf_tensor_index(model_path: str) -> dict[str, GgufTensorInfo]:
     """Every tensor of every split, by name."""
+    from freetoken.layers.quantization.ggml_types import Q2_0_CODEBOOK_KV, Q2_0_SYM, Q2_0_SYMMETRIC_ODD
+
+    paths = gguf_split_paths(model_path)
+    q2_0_sym = _field_value(_reader(paths[0]), Q2_0_CODEBOOK_KV) == Q2_0_SYMMETRIC_ODD
     index: dict[str, GgufTensorInfo] = {}
-    for path in gguf_split_paths(model_path):
+    for path in paths:
         for t in _reader(path).tensors:
+            ggml_type = int(t.tensor_type)
+            if q2_0_sym and ggml_type == 42:  # GGMLQuantizationType.Q2_0
+                ggml_type = Q2_0_SYM
             index[t.name] = GgufTensorInfo(
-                t.name, path, int(t.data_offset), int(t.n_bytes), int(t.tensor_type), tuple(int(x) for x in t.shape), model_path
+                t.name, path, int(t.data_offset), int(t.n_bytes), ggml_type, tuple(int(x) for x in t.shape), model_path
             )
     return index
 
