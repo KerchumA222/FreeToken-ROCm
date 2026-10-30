@@ -21,6 +21,7 @@ class FlintMoE(BaseOP):
             config, layer_id=layer_id - config.first_k_dense_replace,
             quant_config=config.quant, prefix=f"{prefix}.experts",
         )
+        self.experts.use_float32_intermediates = True
         shared_config = replace(config, intermediate_size=config.shared_expert_intermediate_size)
         self.shared_expert = GatedMLP(shared_config, quant_config=config.quant, prefix=f"{prefix}.shared_expert")
 

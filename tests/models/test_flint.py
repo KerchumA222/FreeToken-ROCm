@@ -85,6 +85,10 @@ def test_gguf_explicit_end_of_generation_ids_are_not_lost():
             "tokenizer.ggml.eog_token_ids": [1, 3, 5, 18]}
     with patch("freetoken.models.gguf.tokenizer.load_gguf_metadata", return_value=meta):
         assert gguf_eos_token_ids("test.gguf") == {1, 3, 5, 18}
+    meta.pop("tokenizer.ggml.eog_token_ids")
+    meta["tokenizer.ggml.pre"] = "flint"
+    with patch("freetoken.models.gguf.tokenizer.load_gguf_metadata", return_value=meta):
+        assert gguf_eos_token_ids("test.gguf") == {1, 3, 5}
 
 
 @pytest.mark.needs_weights

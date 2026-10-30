@@ -44,8 +44,27 @@ class FlintModel(BaseOP):
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x, residual = self.embed_tokens.forward(input_ids), None
-        for layer in self.layers.op_list:
+        batch = get_global_ctx().batch
+        tap_layers = set(getattr(batch, "dflash_layer_ids", ())) if getattr(batch, "capture_hidden_taps", False) else set()
+        if tap_layers:
+            source_rows = []
+            offset = 0
+            for req in batch.padded_reqs:
+                n = req.extend_len
+                source_rows.extend(range(offset + max(0, n - 2048), offset + n))
+                offset += n
+            batch.hidden_tap_source_rows = tuple(source_rows)
+            capture_indices = torch.tensor(source_rows, dtype=torch.int64, device=input_ids.device)
+            captured = []
+        for layer_id, layer in enumerate(self.layers.op_list):
             x, residual = layer.forward(x, residual)
+            if layer_id in tap_layers:
+                state = x.index_select(0, capture_indices)
+                if residual is not None:
+                    state = state + residual.index_select(0, capture_indices)
+                captured.append(state)
+        if tap_layers:
+            batch.hidden_taps = torch.stack(captured)
         return self.norm.forward(x, residual)[0]
 
 
