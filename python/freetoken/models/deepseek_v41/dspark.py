@@ -1,0 +1,133 @@
+"""Device-independent DeepSeek V4.1 DSpark block computation."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+
+def _rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    x = x.float()
+    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight.float()
+
+
+def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return F.linear(x.float(), weight.float())
+
+
+def _rope(x: torch.Tensor, positions: torch.Tensor, theta: float, inverse: bool = False) -> torch.Tensor:
+    width = x.shape[-1]
+    freq = theta ** (-torch.arange(0, width, 2, device=x.device, dtype=torch.float32) / width)
+    phase = positions.float()[:, None] * freq[None, :]
+    if inverse:
+        phase = -phase
+    while phase.ndim < x.ndim:
+        phase = phase.unsqueeze(1)
+    pair = x.float().reshape(*x.shape[:-1], -1, 2)
+    a, b = pair.unbind(-1)
+    return torch.stack((a * phase.cos() - b * phase.sin(), a * phase.sin() + b * phase.cos()), -1).flatten(-2)
+
+
+def _fp8_round(x: torch.Tensor) -> torch.Tensor:
+    shape = x.shape
+    blocks = x.float().reshape(*shape[:-1], -1, 32)
+    scale = torch.exp2(torch.ceil(torch.log2(blocks.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0)))
+    values = (blocks / scale).clamp(-448, 448)
+    exponent = torch.floor(torch.log2(values.abs().clamp_min(2.0 ** -9))).clamp_min(-6)
+    quantum = torch.exp2(exponent - 3)
+    return (torch.round(values / quantum) * quantum * scale).reshape(shape)
+
+
+class DSpark:
+    """Three DSpark blocks over a target-context window and a noise-token block."""
+
+    def __init__(self, weights, args, *, num_blocks: int = 3, expert_topk: int = 3):
+        self.weights = weights
+        self.args = args
+        self.num_blocks = num_blocks
+        self.expert_topk = expert_topk
+
+    def _w(self, name: str) -> torch.Tensor:
+        return self.weights.get(name)
+
+    def _kv(self, block: int, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        p = f"blk.{block}."
+        kv = _rms(_linear(x, self._w(p + "attn_kv.weight")), self._w(p + "attn_kv_a_norm.weight"), self.args.norm_eps)
+        rd = self.args.rope_head_dim
+        return _fp8_round(torch.cat((kv[..., :-rd], _rope(kv[..., -rd:], positions, self.args.rope_theta)), dim=-1))
+
+    def context(self, taps: torch.Tensor, positions: torch.Tensor) -> list[torch.Tensor]:
+        x = _rms(_linear(taps.flatten(1), self._w("fc.weight")), self._w("enc.output_norm.weight"), self.args.norm_eps)
+        return [self._kv(i, x, positions) for i in range(self.num_blocks)]
+
+    def _mix(self, x: torch.Tensor, block: int, kind: str):
+        p = f"blk.{block}.hc_{kind}_"
+        hc = self.args.hc_mult
+        flat = x.flatten(1).float()
+        mixed = _linear(flat, self._w(p + "fn.weight")) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.args.norm_eps)
+        scale, base = self._w(p + "scale.weight"), self._w(p + "base.weight")
+        pre = torch.sigmoid(mixed[:, :hc] * scale[0] + base[:hc]) + self.args.hc_eps
+        post = 2 * torch.sigmoid(mixed[:, hc:2 * hc] * scale[1] + base[hc:2 * hc])
+        matrix = (mixed[:, 2 * hc:] * scale[2] + base[2 * hc:]).reshape(-1, hc, hc)
+        matrix = matrix.softmax(-1) + self.args.hc_eps
+        matrix = matrix / (matrix.sum(-2, keepdim=True) + self.args.hc_eps)
+        for _ in range(self.args.hc_sinkhorn_iters - 1):
+            matrix = matrix / (matrix.sum(-1, keepdim=True) + self.args.hc_eps)
+            matrix = matrix / (matrix.sum(-2, keepdim=True) + self.args.hc_eps)
+        return pre, post, matrix
+
+    def _attention(self, block: int, x: torch.Tensor, positions: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        p = f"blk.{block}."
+        a = self.args
+        q = _rms(_linear(x, self._w(p + "attn_q_a.weight")), self._w(p + "attn_q_a_norm.weight"), a.norm_eps)
+        q = _linear(q, self._w(p + "attn_q_b.weight")).reshape(-1, a.n_heads, a.head_dim)
+        rd = a.rope_head_dim
+        q = torch.cat((q[..., :-rd], _rope(q[..., -rd:], positions, a.rope_theta)), -1)
+        kv = torch.cat((context, self._kv(block, x, positions)), 0)
+        score = torch.einsum("thd,kd->thk", q, kv) * a.head_dim ** -0.5
+        sink = self._w(p + "attn_sinks.weight")
+        maximum = torch.maximum(score.amax(-1), sink[None, :])
+        prob = torch.exp(score - maximum[..., None])
+        denom = prob.sum(-1) + torch.exp(sink[None, :] - maximum)
+        out = torch.einsum("thk,kd->thd", prob, kv) / denom[..., None]
+        out = torch.cat((out[..., :-rd], _rope(out[..., -rd:], positions, a.rope_theta, inverse=True)), -1)
+        out = _fp8_round(out.reshape(x.shape[0], a.o_groups, -1))
+        w = self._w(p + "attn_output_a.weight").reshape(a.o_groups, -1, out.shape[-1])
+        out = torch.einsum("tgd,grd->tgr", out.float(), w.float()).flatten(1)
+        return _linear(out, self._w(p + "attn_output_b.weight"))
+
+    def _moe(self, block: int, x: torch.Tensor) -> torch.Tensor:
+        p = f"blk.{block}."
+        a = self.args
+        scores = F.softplus(_linear(x, self._w(p + "ffn_gate_inp.weight"))).sqrt()
+        ids = (scores + self._w(p + "exp_probs_b.bias")).topk(self.expert_topk, dim=-1).indices
+        weights = scores.gather(1, ids)
+        weights = weights / (weights.sum(-1, keepdim=True) + 1e-20) * a.route_scale
+        result = torch.zeros_like(x, dtype=torch.float32)
+        for expert in torch.unique(ids).tolist():
+            rows, slots = torch.where(ids == expert)
+            v = x[rows]
+            gate = self.weights.get(p + "ffn_gate_exps.weight", expert)
+            up = self.weights.get(p + "ffn_up_exps.weight", expert)
+            down = self.weights.get(p + "ffn_down_exps.weight", expert)
+            h = F.silu(_linear(v, gate).clamp(max=a.swiglu_limit)) * _linear(v, up).clamp(-a.swiglu_limit, a.swiglu_limit)
+            result.index_add_(0, rows, _linear(h * weights[rows, slots, None], down))
+        gate = _linear(x, self._w(p + "ffn_gate_shexp.weight")).clamp(max=a.swiglu_limit)
+        up = _linear(x, self._w(p + "ffn_up_shexp.weight")).clamp(-a.swiglu_limit, a.swiglu_limit)
+        return result + _linear(F.silu(gate) * up, self._w(p + "ffn_down_shexp.weight"))
+
+    def forward(self, embeddings: torch.Tensor, positions: torch.Tensor, context: list[torch.Tensor]) -> torch.Tensor:
+        a = self.args
+        streams = embeddings.float().unsqueeze(1).expand(-1, a.hc_mult, -1).contiguous()
+        pre = torch.zeros(embeddings.shape[0], a.hc_mult, device=embeddings.device)
+        pre[:, 0] = 1
+        for block in range(self.num_blocks):
+            attn_pre, post, comb = self._mix(streams, block, "attn")
+            x = _rms((pre[..., None] * streams).sum(1), self._w(f"blk.{block}.attn_norm.weight"), a.norm_eps)
+            y = self._attention(block, x, positions, context[block])
+            streams = post[..., None] * y[:, None, :] + (comb[..., None] * streams[:, :, None, :]).sum(1)
+            pre, post, comb = self._mix(streams, block, "ffn")
+            x = _rms((attn_pre[..., None] * streams).sum(1), self._w(f"blk.{block}.ffn_norm.weight"), a.norm_eps)
+            y = self._moe(block, x)
+            streams = post[..., None] * y[:, None, :] + (comb[..., None] * streams[:, :, None, :]).sum(1)
+        return (pre[..., None] * streams).sum(1)

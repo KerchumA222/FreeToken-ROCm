@@ -648,6 +648,22 @@ class Engine:
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)
+        self.mtp = None
+        self.dflash = None
+        if in_tree_mtp(config):
+            with _weight_load_context():
+                if config.speculative_draft_device == "cpu":
+                    from freetoken.speculative.mtp_cpu import CPUMtpDrafter
+        elif config.speculative_algorithm == "dflash2":
+            from freetoken.speculative.dflash2 import DFlash2Drafter
+
+            with _weight_load_context():
+                self.dflash = DFlash2Drafter(config, self.model, device=self.device)
+        elif config.speculative_algorithm == "dspark":
+            from freetoken.speculative.dspark import DSparkDrafter
+
+            with _weight_load_context():
+                self.dflash = DSparkDrafter(config, self.model, device=self.device)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
 
