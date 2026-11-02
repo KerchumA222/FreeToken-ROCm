@@ -135,6 +135,12 @@ class MoELayer(BaseOP):
             layer=self, is_prefill=get_global_ctx().batch.is_prefill,
         )
 
+    def _route_topk(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from freetoken.moe.route_bias import selection_bias
 
     def routed_forward(
         self,

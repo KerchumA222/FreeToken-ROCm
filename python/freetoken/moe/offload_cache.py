@@ -296,6 +296,9 @@ class OffloadMoeCache:
         # must be enabled before capture — see engine graph setup). The only graph artifact
         # is a one-off warm-up increment at capture time (<0.1% over a session).
         self.collect_stats = False
+        # FT_MOE_STATS_EVERY=N logs the decode hit rates every N steps (turns collect_stats on); 0 = off
+        self.stats_every = int(os.environ.get("FT_MOE_STATS_EVERY", "0") or 0)
+        self._stats_steps = 0
         # [num_layers, N_STATS] -- ensure_experts passes lru_stats[layer_id] straight to
         # the kernel, which accumulates in the same launch. The stat_* tensors below are
         # the hybrid path's: views of one buffer its kernel accumulates into the same way.
@@ -368,6 +371,7 @@ class OffloadMoeCache:
         self._batch_memcpy = None
         self.prefill_hit_rows = 0
         self.prefill_total_rows = 0
+        self._tier_seen = (0, 0)
         self._slice_pools()
 
     def _pool_layout(self, pool: int) -> int:
@@ -1207,6 +1211,23 @@ class OffloadMoeCache:
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         ensure_experts(self, layer_id, expert_ids)
+        if self.stats_every and layer_id == 0:
+            self._stats_steps += 1
+            if self._stats_steps % self.stats_every == 0:
+                self._log_decode_stats()
+
+    def _log_decode_stats(self) -> None:
+        """Log and reset the decode hit rates of the last ``stats_every`` steps (``FT_MOE_STATS_EVERY``)."""
+        stats = self.decode_miss_stats()
+        line = f"MoE decode stats over {self.stats_every} steps: GPU miss rate {stats['miss_rate']:.3f} ({stats['missing_per_layer']:.2f}/{stats['active_per_layer']:.2f} per layer)"
+        tier = self.host_tier
+        if tier is not None:
+            seen = tier.hits + tier.misses - self._tier_seen[0]
+            missed = tier.misses - self._tier_seen[1]
+            line += f", host tier miss rate {(missed / seen) if seen else 0.0:.3f} ({missed} disk reads)"
+            self._tier_seen = (tier.hits + tier.misses, tier.misses)
+        logger.info(line)
+        self.reset_stats()
 
     def ensure_experts_hybrid(
         self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, clamp: bool = False
