@@ -147,10 +147,14 @@ def kv_scale_args(
     v_scale: torch.Tensor | None,
     placeholder: torch.Tensor,
     shape: tuple[int, int] | None = None,
+    in_tree: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
-    """Scale pointers and slot strides for a launch; a format without scales never reads them. ``shape`` is ``(slots, heads)`` when the caches are paged."""
+    """Scale pointers and slot strides for a launch; a format without scales never reads them. ``shape`` is ``(slots, heads)`` when the caches are paged.
+
+    ``in_tree`` marks an in-tree quantized cache (q8_0 int8, TurboQuant uint8) with its own scale arguments; it takes no KVFormat scales.
+    """
     if not kv_format.quantized:
-        assert k_cache.is_floating_point() and v_cache.is_floating_point()
+        assert in_tree or (k_cache.is_floating_point() and v_cache.is_floating_point())
         return placeholder, placeholder, 0, 0
     assert k_cache.dtype == v_cache.dtype == kv_format.elem_store_dtype
     assert k_scale.dtype == v_scale.dtype == kv_format.scale_store_dtype
