@@ -178,11 +178,44 @@ def test_turboquant_requires_triton_and_supported_full_attention(monkeypatch):
     with pytest.raises(ValueError, match="requires --attention-backend triton"):
         _adjust_config(config)
 
+    # hybrid-linear models page only their FULL layers, which TurboQuant covers
     config = _config(
         "linear_hybrid", kv_cache_dtype="turboquant_4bit_nc", attention_backend="auto"
     )
-    with pytest.raises(ValueError, match="ordinary FULL attention only"):
-        _adjust_config(config)
+    _adjust_config(config)
+    assert config.attention_backend == "triton"
+
+
+def test_turboquant_accepts_qsa_on_the_qsa_backend_only(monkeypatch):
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch)
+    config = _config("qsa", kv_cache_dtype="turboquant_4bit_nc", attention_backend="auto")
+    _adjust_config(config)
+    assert config.attention_backend == "qsa_sparse"
+
+    for backend in ("qsa_sparse", "triton"):
+        config = _config("qsa", kv_cache_dtype="turboquant_4bit_nc", attention_backend=backend)
+        if backend == "qsa_sparse":
+            _adjust_config(config)
+        else:
+            with pytest.raises(ValueError, match="qsa_sparse"):
+                _adjust_config(config)
+
+    # block-sparse BSA and latent KV stay unsupported
+    for kind in ("bsa", "mla"):
+        config = _config(kind, kv_cache_dtype="turboquant_4bit_nc", attention_backend="auto")
+        with pytest.raises(ValueError, match="TurboQuant"):
+            _adjust_config(config)
+
+
+def test_turboquant_accepts_mixed_full_and_swa_attention(monkeypatch):
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch)
+    config = _config("swa", kv_cache_dtype="turboquant_4bit_nc", attention_backend="auto")
+    _adjust_config(config)
+    assert config.attention_backend == "triton"
 
 
 def test_turboquant_rejects_non_power_of_two_head_dim(monkeypatch):

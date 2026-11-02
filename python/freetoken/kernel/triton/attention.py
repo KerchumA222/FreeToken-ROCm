@@ -196,7 +196,9 @@ def _paged_attention_kernel(
     stride_vs,
     stride_vh,
     stride_kss,
+    stride_ksh,
     stride_vss,
+    stride_vsh,
     stride_ot,
     stride_oh,
     GROUP: tl.constexpr,
@@ -205,6 +207,7 @@ def _paged_attention_kernel(
     BLOCK_N: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
     HAS_SINKS: tl.constexpr,
+    Q8_0: tl.constexpr,
     KV_OFFSET_DTYPE: tl.constexpr,
     KV_FMT: tl.constexpr,
 ):
@@ -254,6 +257,16 @@ def _paged_attention_kernel(
                 (offs_n[:, None] < kv_len) & mask_d[None, :],
                 KV_FMT,
             ).to(tl.float32)
+            if Q8_0:
+                k_scale = tl.load(
+                    k_scale_ptr
+                    + slots[:, None] * stride_kss
+                    + kv_head * stride_ksh
+                    + offs_d[None, :] // 32,
+                    mask=(offs_n[:, None] < kv_len) & mask_d[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                k = k * k_scale
             scale_k = kv_row_scale(k_scale_ptr + slots * stride_kss + kv_head, offs_n < kv_len, KV_FMT)
             scores = tl.sum(q[None, :] * k, axis=1) * sm_scale * scale_k
             scores = tl.where(mask_n, scores, -float("inf"))
@@ -272,6 +285,16 @@ def _paged_attention_kernel(
                 (offs_n[:, None] < kv_len) & mask_d[None, :],
                 KV_FMT,
             ).to(tl.float32)
+            if Q8_0:
+                v_scale = tl.load(
+                    v_scale_ptr
+                    + slots[:, None] * stride_vss
+                    + kv_head * stride_vsh
+                    + offs_d[None, :] // 32,
+                    mask=(offs_n[:, None] < kv_len) & mask_d[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                v = v * v_scale
             scale_v = kv_row_scale(v_scale_ptr + slots * stride_vss + kv_head, offs_n < kv_len, KV_FMT)
             acc = acc * alpha + tl.sum((p * scale_v)[:, None] * v, axis=0)
             l_i = l_i * alpha + tl.sum(p, axis=0)
@@ -314,7 +337,9 @@ def _decode_grouped_stage1_kernel(
     stride_vs,
     stride_vh,
     stride_kss,
+    stride_ksh,
     stride_vss,
+    stride_vsh,
     stride_mid_ob,
     stride_mid_oh,
     stride_mid_os,
@@ -335,6 +360,7 @@ def _decode_grouped_stage1_kernel(
     D: tl.constexpr,
     DV: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
+    Q8_0: tl.constexpr,
     KV_OFFSET_DTYPE: tl.constexpr,
     KV_FMT: tl.constexpr,
     KV_PACK: tl.constexpr,
@@ -408,7 +434,9 @@ def _decode_grouped_stage1_kernel(
 
     if split_end > split_start:
         q = tl.load(q_ptr + q_offsets, mask=mask_h[:, None] & mask_d[None, :], other=0.0)
-        if KV_FMT == "none":
+        if Q8_0:
+            q = q.to(tl.float32)
+        elif KV_FMT == "none":
             q = q.to(k_ptr.dtype.element_ty)
         elif F16_KV:
             q = q.to(tl.float16)
@@ -427,6 +455,16 @@ def _decode_grouped_stage1_kernel(
                 k = _kv_tile_gfx11_f16(k_ptr + slots[None, :] * stride_ks + k_base_offsets, mask_n[None, :] & mask_d[:, None])
             else:
                 k = kv_tile(k_ptr + slots[None, :] * stride_ks + k_base_offsets, mask_n[None, :] & mask_d[:, None], KV_FMT)
+            if Q8_0:  # in-tree q8_0: int8 values, one fp16 scale per 32 channels
+                k_scale = tl.load(
+                    k_scale_ptr
+                    + slots[None, :] * stride_kss
+                    + kv_head * stride_ksh
+                    + offs_d[:, None] // 32,
+                    mask=mask_n[None, :] & mask_d[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                k = k.to(tl.float32) * k_scale
             scale_k = kv_row_scale(k_scale_ptr + slots * stride_kss + kv_head, mask_n, KV_FMT, F16_KV)
             scores = tl.dot(q, k) * sm_scale * scale_k[None, :]
             mask = mask_h[:, None] & mask_n[None, :]
@@ -444,6 +482,16 @@ def _decode_grouped_stage1_kernel(
                 v = _kv_tile_gfx11_f16(v_ptr + slots[:, None] * stride_vs + v_base_offsets, mask_n[:, None] & mask_dv[None, :])
             else:
                 v = kv_tile(v_ptr + slots[:, None] * stride_vs + v_base_offsets, mask_n[:, None] & mask_dv[None, :], KV_FMT)
+            if Q8_0:
+                v_scale = tl.load(
+                    v_scale_ptr
+                    + slots[:, None] * stride_vss
+                    + kv_head * stride_vsh
+                    + offs_dv[None, :] // 32,
+                    mask=mask_n[:, None] & mask_dv[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                v = v.to(tl.float32) * v_scale
             scale_v = kv_row_scale(v_scale_ptr + slots * stride_vss + kv_head, mask_n, KV_FMT, F16_KV)
 
             row_max = tl.max(scores, axis=1)
@@ -575,6 +623,48 @@ def _decode_stage2_kernel(
     )
 
 
+def _validate_q8_0_cache_format(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale_cache: torch.Tensor | None,
+    v_scale_cache: torch.Tensor | None,
+    head_dim: int,
+    kv_format: KVFormat = NONE,
+) -> bool:
+    """True for the in-tree Q8_0 cache (int8 K/V plus block scale caches); False for any other cache."""
+    has_k_scale = k_scale_cache is not None
+    has_v_scale = v_scale_cache is not None
+    if has_k_scale != has_v_scale:
+        raise ValueError("Q8_0 attention requires both K and V scale caches")
+    if kv_format.quantized:
+        # upstream's KVFormat caches (int8 / fp8 with row scales) are checked by kv_scale_args
+        if has_k_scale:
+            raise ValueError("the in-tree q8_0 cache does not combine with a kv_format")
+        return False
+
+    k_is_int8 = k_cache.dtype == torch.int8
+    v_is_int8 = v_cache.dtype == torch.int8
+    if k_is_int8 != v_is_int8:
+        raise ValueError("Q8_0 attention requires K and V caches to have matching dtypes")
+    if k_is_int8 != has_k_scale:
+        raise ValueError("int8 K/V caches require both Q8_0 scale caches")
+    if not k_is_int8:
+        return False
+    if head_dim % 32:
+        raise ValueError(f"Q8_0 attention requires head_dim divisible by 32, got {head_dim}")
+
+    assert k_scale_cache is not None and v_scale_cache is not None
+    if not k_scale_cache.is_cuda or not v_scale_cache.is_cuda:
+        raise ValueError("Q8_0 scale caches must be CUDA tensors")
+    if k_scale_cache.shape[:2] != k_cache.shape[:2]:
+        raise ValueError("Q8_0 K scale cache shape must match K cache slots and heads")
+    if v_scale_cache.shape != k_scale_cache.shape:
+        raise ValueError("Q8_0 K and V scale cache shapes must match")
+    if k_scale_cache.shape[-1] != head_dim // 32:
+        raise ValueError("Q8_0 scale cache width must match head_dim // 32")
+    return True
+
+
 def decode_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -589,6 +679,8 @@ def decode_paged_attention(
     sinks: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     max_kv_splits: int | None = None,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
     kv_format: KVFormat = NONE,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
@@ -615,6 +707,9 @@ def decode_paged_attention(
     assert v_cache.shape[1] == num_kv_heads
     assert k_cache.shape[-1] == head_dim and v_cache.shape[-1] == head_dim
     assert num_q_heads % num_kv_heads == 0
+    q8_0 = _validate_q8_0_cache_format(
+        k_cache, v_cache, k_scale_cache, v_scale_cache, head_dim, kv_format
+    )
     assert attn_logits.shape[0] >= num_rows
     assert attn_logits.shape[1] >= num_q_heads
     assert attn_logits.shape[3] >= head_dim
@@ -650,7 +745,12 @@ def decode_paged_attention(
     block_h = triton.next_power_of_2(valid_block_h)
     block_d = triton.next_power_of_2(head_dim)
     block_dv = triton.next_power_of_2(head_dim)
-    grid = (batch, triton.cdiv(num_q_heads, valid_block_h), max_kv_splits)
+    # each KV head owns cdiv(group, valid_block_h) head blocks (the kernel maps program_id(1) that way)
+    grid = (
+        batch,
+        num_kv_heads * triton.cdiv(group, valid_block_h),
+        max_kv_splits,
+    )
     # a grid that fits in one wave runs about one program per SM, which then needs wider tiles to keep enough loads in flight
     block_n = 64 if grid[0] * grid[1] * grid[2] <= _num_sms(q.device.index) else _MIN_BLOCK_KV
     num_stages = 3
@@ -663,7 +763,7 @@ def decode_paged_attention(
     # halve the KV tile down to tl.dot's 16-row minimum until the three tiles fit.
     while smem and block_n > 16 and (block_h * block_d + 2 * block_n * block_d) * elem > smem:
         block_n //= 2
-    if sliding_window:
+    if sliding_window and head_dim <= 256:
         split_len = triton.cdiv(triton.cdiv(sliding_window, max_kv_splits), _MIN_BLOCK_KV) * _MIN_BLOCK_KV
         if split_len <= block_n:
             # a full window's split fits in one tile, where a deeper pipeline only adds overhead
@@ -685,7 +785,12 @@ def decode_paged_attention(
         # one stage: the pipeliner cannot predicate the gfx11 tile's asm pin
         block_n, num_stages, num_warps = _gfx11_f16_decode_launch(rows * block_h)
 
-    k_scale_arg, v_scale_arg, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q)
+    k_scale_arg, v_scale_arg, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q, in_tree=q8_0)
+    stride_ksh = stride_vsh = 0
+    if q8_0:
+        k_scale_arg, v_scale_arg = k_scale_cache, v_scale_cache
+        stride_kss, stride_ksh = k_scale_cache.stride(0), k_scale_cache.stride(1)
+        stride_vss, stride_vsh = v_scale_cache.stride(0), v_scale_cache.stride(1)
     _decode_grouped_stage1_kernel[grid](
         q,
         k_cache,
@@ -707,7 +812,9 @@ def decode_paged_attention(
         v_cache.stride(0),
         v_cache.stride(1),
         stride_kss,
+        stride_ksh,
         stride_vss,
+        stride_vsh,
         attn_logits.stride(0),
         attn_logits.stride(1),
         attn_logits.stride(2),
@@ -732,6 +839,7 @@ def decode_paged_attention(
         D=head_dim,
         DV=head_dim,
         SLIDING_WINDOW=sliding_window or 0,
+        Q8_0=q8_0,
         num_warps=num_warps,
         num_stages=num_stages,
         # without .maxnreg ptxas holds multi-row tiles below their register need for occupancy and spills a few bytes
@@ -791,7 +899,9 @@ def _extend_attention_kernel(
     stride_vs,
     stride_vh,
     stride_kss,
+    stride_ksh,
     stride_vss,
+    stride_vsh,
     stride_ot,
     stride_oh,
     GROUP: tl.constexpr,
@@ -803,6 +913,7 @@ def _extend_attention_kernel(
     SLIDING_WINDOW: tl.constexpr,
     HAS_SINKS: tl.constexpr,
     HAS_BLOCKS: tl.constexpr,
+    Q8_0: tl.constexpr,
     KV_OFFSET_DTYPE: tl.constexpr,
     KV_FMT: tl.constexpr,
 ):
@@ -872,6 +983,16 @@ def _extend_attention_kernel(
                 mask_n[None, :] & mask_d[:, None],
                 KV_FMT,
             )
+            if Q8_0:
+                k_scale = tl.load(
+                    k_scale_ptr
+                    + slots[None, :] * stride_kss
+                    + kv_head * stride_ksh
+                    + offs_d[:, None] // 32,
+                    mask=mask_n[None, :] & mask_d[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                k = k.to(tl.float32) * k_scale
             scale_k = kv_row_scale(k_scale_ptr + slots * stride_kss + kv_head, mask_n, KV_FMT)
             scores = tl.dot(q.to(k.dtype), k) * sm_scale * scale_k[None, :]
             scores = tl.where(final_mask, scores, -float("inf"))
@@ -890,6 +1011,16 @@ def _extend_attention_kernel(
                 mask_n[:, None] & mask_dv[None, :],
                 KV_FMT,
             )
+            if Q8_0:
+                v_scale = tl.load(
+                    v_scale_ptr
+                    + slots[:, None] * stride_vss
+                    + kv_head * stride_vsh
+                    + offs_dv[None, :] // 32,
+                    mask=mask_n[:, None] & mask_dv[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                v = v.to(tl.float32) * v_scale
             scale_v = kv_row_scale(v_scale_ptr + slots * stride_vss + kv_head, mask_n, KV_FMT)
             acc = acc * alpha[:, None] + tl.dot((p * scale_v[None, :]).to(v.dtype), v)
             l_i = l_i * alpha + tl.sum(p, axis=1)
@@ -1133,6 +1264,8 @@ def extend_paged_attention(
     k_extend: torch.Tensor | None = None,
     v_extend: torch.Tensor | None = None,
     block_ends: torch.Tensor | None = None,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
     kv_format: KVFormat = NONE,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
@@ -1148,6 +1281,9 @@ def extend_paged_attention(
     assert v_cache.shape[1] == num_kv_heads
     assert k_cache.shape[-1] == head_dim and v_cache.shape[-1] == head_dim
     assert num_q_heads % num_kv_heads == 0
+    q8_0 = _validate_q8_0_cache_format(
+        k_cache, v_cache, k_scale_cache, v_scale_cache, head_dim, kv_format
+    )
     if sinks is not None:
         assert sinks.is_cuda
         assert sinks.dim() == 1
@@ -1171,7 +1307,14 @@ def extend_paged_attention(
             head_dim, block_d, _optin_smem_bytes(q.device.index)
         )
     grid = (qo_indptr.numel() - 1, num_q_heads, triton.cdiv(max_q_len, block_m))
-    k_scale_arg, v_scale_arg, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q)
+    if q8_0 and (k_extend is not None or v_extend is not None):
+        raise ValueError("Q8_0 extend attention reads the quantized cache; raw extend tensors are unsupported")
+    k_scale_arg, v_scale_arg, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q, in_tree=q8_0)
+    stride_ksh = stride_vsh = 0
+    if q8_0:
+        k_scale_arg, v_scale_arg = k_scale_cache, v_scale_cache
+        stride_kss, stride_ksh = k_scale_cache.stride(0), k_scale_cache.stride(1)
+        stride_vss, stride_vsh = v_scale_cache.stride(0), v_scale_cache.stride(1)
     if k_extend is not None or v_extend is not None:
         assert k_extend is not None and v_extend is not None
         assert k_extend.is_cuda and v_extend.is_cuda
@@ -1246,7 +1389,9 @@ def extend_paged_attention(
         v_cache.stride(0),
         v_cache.stride(1),
         stride_kss,
+        stride_ksh,
         stride_vss,
+        stride_vsh,
         o.stride(0),
         o.stride(1),
         KV_OFFSET_DTYPE=_kv_offset_dtype(k_cache, v_cache),
@@ -1260,6 +1405,7 @@ def extend_paged_attention(
         SLIDING_WINDOW=sliding_window or 0,
         HAS_SINKS=sinks is not None,
         HAS_BLOCKS=block_ends is not None,
+        Q8_0=q8_0,
         num_warps=8,
         num_stages=1,
     )
@@ -1279,6 +1425,8 @@ def paged_attention(
     sinks: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     block_n: int = 32,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
     kv_format: KVFormat = NONE,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
@@ -1297,6 +1445,9 @@ def paged_attention(
     assert v_cache.shape[1] == num_kv_heads
     assert k_cache.shape[-1] == head_dim and v_cache.shape[-1] == head_dim
     assert num_q_heads % num_kv_heads == 0
+    q8_0 = _validate_q8_0_cache_format(
+        k_cache, v_cache, k_scale_cache, v_scale_cache, head_dim, kv_format
+    )
     if sinks is not None:
         assert sinks.is_cuda
         assert sinks.dim() == 1
@@ -1307,7 +1458,12 @@ def paged_attention(
     sinks_arg = sinks if sinks is not None else q
     block_d = triton.next_power_of_2(head_dim)
     grid = (num_tokens, num_q_heads)
-    k_scale_arg, v_scale_arg, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q)
+    k_scale_arg, v_scale_arg, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q, in_tree=q8_0)
+    stride_ksh = stride_vsh = 0
+    if q8_0:
+        k_scale_arg, v_scale_arg = k_scale_cache, v_scale_cache
+        stride_kss, stride_ksh = k_scale_cache.stride(0), k_scale_cache.stride(1)
+        stride_vss, stride_vsh = v_scale_cache.stride(0), v_scale_cache.stride(1)
     _paged_attention_kernel[grid](
         q,
         k_cache,
@@ -1328,7 +1484,9 @@ def paged_attention(
         v_cache.stride(0),
         v_cache.stride(1),
         stride_kss,
+        stride_ksh,
         stride_vss,
+        stride_vsh,
         o.stride(0),
         o.stride(1),
         KV_OFFSET_DTYPE=_kv_offset_dtype(k_cache, v_cache),
@@ -1339,6 +1497,7 @@ def paged_attention(
         BLOCK_N=block_n,
         SLIDING_WINDOW=sliding_window or 0,
         HAS_SINKS=sinks is not None,
+        Q8_0=q8_0,
         num_warps=8 if head_dim >= 256 else 4,
         num_stages=2,
     )

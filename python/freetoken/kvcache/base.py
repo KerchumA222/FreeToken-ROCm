@@ -27,12 +27,26 @@ def spec_kv_bytes_per_token(spec, config, fmt: KVFormat = NONE) -> int:
 
     ``index_ratio`` > 1 (QSA) stores one index key per token group, not per token; that slab's
     ring and scratch rows are fixed-size and priced in QSAKVCache.kv_cost instead."""
-    per_token = (
-        (1 if spec.mla else 2)  # MLA latent groups store one slab (V aliases K)
-        * fmt.row_bytes(spec.head_dim, config.dtype, segments=2 if spec.mla else 1)
-        * div_even(spec.num_kv_heads, config.tp_info.size, allow_replicate=True)
-        * spec.num_layers
-    )
+    local_kv_heads = div_even(spec.num_kv_heads, config.tp_info.size, allow_replicate=True)
+    kv_cache_dtype = getattr(config, "kv_cache_dtype", "auto")
+    if kv_cache_dtype == "q8_0":
+        # in-tree q8_0: K and V store one int8 value per dimension plus one fp16 scale per 32 values.
+        per_token = (
+            (2 * spec.head_dim + 4 * (spec.head_dim // 32))
+            * local_kv_heads
+            * spec.num_layers
+        )
+    elif kv_cache_dtype == "turboquant_4bit_nc" and not spec.is_swa:  # hybrid pools keep SWA groups in the model dtype
+        # Packed K/V codes use one byte per dimension in total; each head also stores
+        # an fp16 K norm, V scale, and V zero point.
+        per_token = (spec.head_dim + 6) * local_kv_heads * spec.num_layers
+    else:
+        per_token = (
+            (1 if spec.mla else 2)  # MLA latent groups store one slab (V aliases K)
+            * fmt.row_bytes(spec.head_dim, config.dtype, segments=2 if spec.mla else 1)
+            * local_kv_heads
+            * spec.num_layers
+        )
     from freetoken.attention import AttnType
 
     index_bytes = 2

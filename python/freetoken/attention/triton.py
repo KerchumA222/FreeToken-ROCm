@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List
 
 import torch
 from freetoken.core import Batch, get_global_ctx
+from freetoken.env import ENV
 from freetoken.kernel.triton.attention import MAX_DECODE_ROWS, decode_kv_split_cap
 
 from .base import AttentionSpec, BaseAttnBackend, BaseAttnMetadata
@@ -64,6 +66,12 @@ class TritonMetadata(BaseAttnMetadata):
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q_gpu[1 : 1 + bs] - 1
+
+
+# TurboQuant decode: "split" (default) reads the codes in a split-k kernel that serves a KV head's query group at
+# once; "native" runs the per-(query, head) fused kernel; "dequant" decodes the context into dense scratch each step
+# and runs the dense split-k kernel. Prefill always takes the dense path.
+_TURBOQUANT_DECODE = os.environ.get("FT_TURBOQUANT_DECODE", "split")
 
 
 class TritonAttentionBackend(BaseAttnBackend):
@@ -143,15 +151,26 @@ class TritonAttentionBackend(BaseAttnBackend):
 
         k_raw = self.kvcache.k_cache(layer_id)
         v_raw = self.kvcache.v_cache(layer_id)
-        kv_heads, head_dim = k_raw.shape[-2], k_raw.shape[-1]
-        assert head_dim == q.shape[-1]
-        k_cache = k_raw.view(-1, kv_heads, head_dim)
-        v_cache = v_raw.view(-1, kv_heads, head_dim)
+        # hybrid pools store each group in its own format (TurboQuant full layers, model-dtype SWA layers)
+        layer_kv_dtype = getattr(self.kvcache, "layer_kv_cache_dtype", None)
+        kv_dtype = layer_kv_dtype(layer_id) if layer_kv_dtype is not None else getattr(self.kvcache, "kv_cache_dtype", "model")
+        q8_0 = kv_dtype == "q8_0"
+        k_scale_cache = self.kvcache.k_scale_cache(layer_id) if q8_0 else None
+        v_scale_cache = self.kvcache.v_scale_cache(layer_id) if q8_0 else None
+        kv_heads = k_raw.shape[-2]
+        head_dim = q.shape[-1] if kv_dtype == "turboquant_4bit_nc" else k_raw.shape[-1]
+        if kv_dtype == "turboquant_4bit_nc":
+            assert k_raw.shape[-1] * 2 == head_dim
+        else:
+            assert head_dim == q.shape[-1]
+        k_cache = k_raw.view(-1, kv_heads, k_raw.shape[-1])
+        v_cache = v_raw.view(-1, kv_heads, v_raw.shape[-1])
 
-        kv_args = {
-            "kv_format": self.kvcache.kv_format,
-            "k_scale": self.kvcache.k_scale(layer_id),
-            "v_scale": self.kvcache.v_scale(layer_id),
+        kv_format = self.kvcache.kv_format
+        kv_args = {  # upstream's KVFormat row scales; the in-tree q8_0 / TurboQuant caches pass their own
+            "kv_format": kv_format,
+            "k_scale": self.kvcache.k_scale(layer_id) if kv_format.quantized else None,
+            "v_scale": self.kvcache.v_scale(layer_id) if kv_format.quantized else None,
         }
         spec = attn_spec or AttentionSpec()
         block_ends = batch.mm_block_ends if spec.bidirectional_mm_blocks else None
@@ -159,7 +178,70 @@ class TritonAttentionBackend(BaseAttnBackend):
         if spec.sliding_window is not None and metadata.swa_indices is not None:
             indices = metadata.swa_indices
         scale = spec.sm_scale if spec.sm_scale is not None else q.shape[-1] ** -0.5
-        if metadata.max_q_len <= MAX_DECODE_ROWS and block_ends is None and q.dtype in (torch.float16, torch.bfloat16):
+        if kv_dtype == "turboquant_4bit_nc":
+            from freetoken.kernel.triton.turboquant import turboquant_4bit_nc_attention
+
+            k_norms = self.kvcache.k_norm_cache(layer_id)
+            v_scales = self.kvcache.v_scale_cache(layer_id)
+            v_zeros = self.kvcache.v_zero_cache(layer_id)
+            rotation = self.kvcache.turboquant_rotation
+            centroids = self.kvcache.turboquant_centroids
+            assert (
+                k_norms is not None
+                and v_scales is not None
+                and v_zeros is not None
+                and rotation is not None
+                and centroids is not None
+            )
+            if metadata.is_decode and _TURBOQUANT_DECODE == "split" and spec.sinks is None and block_ends is None:
+                from freetoken.kernel.triton.turboquant import turboquant_4bit_nc_decode
+
+                fast = {}
+                if ENV.TURBOQUANT_DECODE_FAST:
+                    # RX 6800, Ornith (16 query heads per KV head, D 256), 4 verify rows at 70k keys: 9.5 -> 3.9 ms a layer
+                    rows = q.shape[0]
+                    verify = getattr(batch, "spec", None)
+                    per_req = rows // verify.num_reqs if verify is not None and verify.num_reqs and rows % verify.num_reqs == 0 else 1
+                    keys = indices.numel() // max(rows, 1)  # the host-known width (the whole page table under capture)
+                    fast = dict(dot_f16=True, num_warps=8, splits=max(8, min(128, keys // 512)))
+                    if per_req > 1:
+                        fast.update(verify_rows=per_req, head_tile=4 if (q.shape[1] // kv_heads) % 4 == 0 else 0)
+                return turboquant_4bit_nc_decode(
+                    q=q, k_cache=k_raw.view(-1, kv_heads, head_dim // 2), v_cache=v_raw.view(-1, kv_heads, head_dim // 2),
+                    k_norms=k_norms, v_scales=v_scales, v_zeros=v_zeros, centroids=centroids, indptr=metadata.indptr,
+                    indices=indices, q_positions=metadata.q_positions, sm_scale=scale, rotation=rotation,
+                    sliding_window=spec.sliding_window, **fast,
+                )
+            if not metadata.is_decode or _TURBOQUANT_DECODE == "dequant":
+                return self._turboquant_dense_attention(
+                    q, k_raw.view(-1, kv_heads, head_dim // 2), v_raw.view(-1, kv_heads, head_dim // 2),
+                    k_norms, v_scales, v_zeros, centroids, rotation, metadata, indices, spec, scale, block_ends,
+                )
+            return turboquant_4bit_nc_attention(
+                q=q,
+                k_cache=k_raw.view(-1, kv_heads, head_dim // 2),
+                v_cache=v_raw.view(-1, kv_heads, head_dim // 2),
+                k_norms=k_norms,
+                v_scales=v_scales,
+                v_zeros=v_zeros,
+                centroids=centroids,
+                indptr=metadata.indptr,
+                indices=indices,
+                q_to_req=metadata.q_to_req,
+                q_positions=metadata.q_positions,
+                sm_scale=scale,
+                rotation=rotation,
+                sliding_window=spec.sliding_window,
+                sinks=spec.sinks,
+                block_ends=block_ends,
+            )
+        # upstream's grouped decode also takes up to MAX_DECODE_ROWS query rows per request (verify, short extends);
+        # the in-tree q8_0 cache keeps its one-row decode
+        if (
+            (metadata.is_decode or (not q8_0 and metadata.max_q_len <= MAX_DECODE_ROWS))
+            and block_ends is None
+            and q.dtype in (torch.float16, torch.bfloat16)
+        ):
             bs = metadata.indptr.numel() - 1
             rows = q.shape[0]
             self._ensure_decode_scratch(metadata, bs, rows, q.shape[1], q.shape[-1])
@@ -177,6 +259,8 @@ class TritonAttentionBackend(BaseAttnBackend):
                 sm_scale=scale,
                 sliding_window=spec.sliding_window,
                 sinks=spec.sinks,
+                k_scale_cache=k_scale_cache,
+                v_scale_cache=v_scale_cache,
                 qo_indptr=metadata.cu_seqlens_q_gpu,
                 max_q_len=metadata.max_q_len,
                 **kv_args,
@@ -198,9 +282,11 @@ class TritonAttentionBackend(BaseAttnBackend):
                 sm_scale=scale,
                 sliding_window=spec.sliding_window,
                 sinks=spec.sinks,
-                k_extend=k.view(q.shape[0], kv_heads, head_dim),
-                v_extend=v.view(q.shape[0], kv_heads, head_dim),
+                k_extend=None if q8_0 else k.view(q.shape[0], kv_heads, head_dim),
+                v_extend=None if q8_0 else v.view(q.shape[0], kv_heads, head_dim),
                 block_ends=block_ends,
+                k_scale_cache=k_scale_cache,
+                v_scale_cache=v_scale_cache,
                 **kv_args,
             )
         if block_ends is not None:
@@ -216,7 +302,38 @@ class TritonAttentionBackend(BaseAttnBackend):
             sm_scale=scale,
             sliding_window=spec.sliding_window,
             sinks=spec.sinks,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
             **kv_args,
+        )
+
+    def _turboquant_dense_attention(
+        self, q, k_codes, v_codes, k_norms, v_scales, v_zeros, centroids, rotation, metadata, indices, spec, scale, block_ends
+    ) -> torch.Tensor:
+        """TurboQuant through the dense kernels: decode the request's slots once per layer, then run the tiled
+        extend (or split-k decode) kernel on the rotated query. Scores are unchanged by the rotation (orthogonal)."""
+        from freetoken.kernel.triton.attention import decode_paged_attention, extend_paged_attention
+        from freetoken.kernel.triton.turboquant import dequant_turboquant_4bit_nc
+
+        k_dense, v_dense = dequant_turboquant_4bit_nc(
+            k_cache=k_codes, v_cache=v_codes, k_norms=k_norms, v_scales=v_scales, v_zeros=v_zeros,
+            centroids=centroids, indices=indices, dtype=q.dtype,
+        )
+        q_rot = torch.matmul(q.float(), rotation.T).to(q.dtype)
+        rows = torch.arange(indices.numel(), device=indices.device, dtype=torch.int32)
+        if metadata.is_decode:
+            bs = metadata.indptr.numel() - 1
+            num_rows = q.shape[0]
+            self._ensure_decode_scratch(metadata, bs, num_rows, q.shape[1], q.shape[-1])
+            return decode_paged_attention(
+                q=q_rot, k_cache=k_dense, v_cache=v_dense, indptr=metadata.indptr, indices=rows,
+                q_positions=metadata.q_positions, attn_logits=metadata.attn_logits[:num_rows], attn_lse=metadata.attn_lse[:num_rows],
+                sm_scale=scale, sliding_window=spec.sliding_window, sinks=spec.sinks,
+            )
+        return extend_paged_attention(
+            q=q_rot, k_cache=k_dense, v_cache=v_dense, qo_indptr=metadata.cu_seqlens_q_gpu, kv_indptr=metadata.indptr,
+            kv_indices=rows, prefix_lens=metadata.prefix_lens, max_q_len=metadata.max_q_len, sm_scale=scale,
+            sliding_window=spec.sliding_window, sinks=spec.sinks, block_ends=block_ends,
         )
 
     def prepare_metadata(self, batch: Batch) -> None:

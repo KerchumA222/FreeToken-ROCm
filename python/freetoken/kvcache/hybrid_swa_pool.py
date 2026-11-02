@@ -29,6 +29,12 @@ class _KVGroupStorage:
     head_dim: int
     dtype: torch.dtype
 
+    kv_cache_dtype: str = "model"
+    # in-tree TurboQuant 4-bit only: per-slot, per-head fp16 K norm and V affine scale / zero point
+    k_norm: torch.Tensor | None = None
+    v_scale: torch.Tensor | None = None
+    v_zero: torch.Tensor | None = None
+
 
 @dataclass
 class _StateTier:
@@ -46,7 +52,11 @@ def ordered_window_states(model_config) -> tuple[WindowStateSpec, ...]:
 
 
 class HybridSWAKVCache(BaseKVCachePool):
-    """SGLang-style wrapper for hybrid full/SWA attention KV storage."""
+    """SGLang-style wrapper for hybrid full/SWA attention KV storage.
+
+    ``kv_cache_dtype="turboquant_4bit_nc"`` stores the full-attention group as TurboQuant 4-bit codes; the SWA group
+    keeps the model dtype (it holds only a window, so quantizing it saves little).
+    """
 
     kv_formats: ClassVar[frozenset[str]] = ROW_SCALE_FORMATS
 
@@ -59,6 +69,7 @@ class HybridSWAKVCache(BaseKVCachePool):
         dtype: torch.dtype,
         device: torch.device,
         num_swa_tokens: int | None = None,
+        kv_cache_dtype: str = "model",
         kv_format: KVFormat = NONE,
         window_states: Sequence[WindowStateSpec] = (),
         num_state_rows: Sequence[int] = (),
@@ -67,6 +78,22 @@ class HybridSWAKVCache(BaseKVCachePool):
         specs = {group.name: group for group in groups if group.num_layers > 0}
         if set(specs) != {"full", "swa"}:
             raise ValueError(f"HybridSWAKVCache requires full and swa groups, got {sorted(specs)}")
+        if kv_cache_dtype not in ("model", "auto", "turboquant_4bit_nc"):
+            raise ValueError(f"HybridSWAKVCache supports the model dtype or turboquant_4bit_nc, got {kv_cache_dtype!r}")
+        self._rotation = self._centroids = self._midpoints = None
+        if kv_cache_dtype == "turboquant_4bit_nc":
+            if dtype not in (torch.float16, torch.bfloat16):
+                raise ValueError("TurboQuant KV cache requires float16 or bfloat16 model compute")
+            full_dim = specs["full"].head_dim
+            if full_dim < 2 or full_dim & (full_dim - 1):
+                raise ValueError(f"TurboQuant requires an even power-of-two full-attention head_dim, got {full_dim}")
+            from freetoken.kernel.triton.turboquant import gaussian_centroids, hadamard_rotation
+
+            self._rotation = hadamard_rotation(full_dim, device)
+            centroids, midpoints = gaussian_centroids(full_dim)
+            self._centroids = centroids.to(device=device).contiguous()
+            self._midpoints = midpoints.to(device=device).contiguous()
+        self.kv_cache_dtype = kv_cache_dtype
 
         self._num_layers = num_layers
         self._device = device
@@ -89,6 +116,7 @@ class HybridSWAKVCache(BaseKVCachePool):
             inner_size=page_size,
             dtype=dtype,
             device=device,
+            kv_cache_dtype=kv_cache_dtype,
             kv_format=kv_format,
         )
         self.swa_kv_pool = self._allocate_group(
@@ -123,10 +151,11 @@ class HybridSWAKVCache(BaseKVCachePool):
         inner_size: int,
         dtype: torch.dtype,
         device: torch.device,
+        kv_cache_dtype: str = "model",
         kv_format: KVFormat = NONE,
     ) -> _KVGroupStorage:
         local_kv_heads = div_even(spec.num_kv_heads, tp_size, allow_replicate=True)
-        geom = (spec.num_layers, local_kv_heads, spec.head_dim, device, dtype)
+        geom = (spec.num_layers, local_kv_heads, spec.head_dim, device, dtype, kv_cache_dtype)
         return HybridSWAKVCache._alloc_group(geom, outer_size, inner_size, kv_format)
 
     @staticmethod
@@ -283,6 +312,35 @@ class HybridSWAKVCache(BaseKVCachePool):
     def swa_paged(self) -> bool:
         return self._swa_paged
 
+    def layer_kv_cache_dtype(self, index: int) -> str:
+        return self._storages[self.layers_mapping[index].group].kv_cache_dtype
+
+    def _meta(self, index: int, name: str) -> torch.Tensor | None:
+        ref = self.layers_mapping[index]
+        storage = self._storages[ref.group]
+        meta = getattr(storage, name)
+        return None if meta is None else meta[ref.index].view(storage.storage_shape[0], storage.storage_shape[1])
+
+    def k_scale_cache(self, index: int) -> torch.Tensor | None:
+        return None
+
+    def k_norm_cache(self, index: int) -> torch.Tensor | None:
+        return self._meta(index, "k_norm")
+
+    def v_scale_cache(self, index: int) -> torch.Tensor | None:
+        return self._meta(index, "v_scale")
+
+    def v_zero_cache(self, index: int) -> torch.Tensor | None:
+        return self._meta(index, "v_zero")
+
+    @property
+    def turboquant_rotation(self) -> torch.Tensor | None:
+        return self._rotation
+
+    @property
+    def turboquant_centroids(self) -> torch.Tensor | None:
+        return self._centroids
+
     def k_cache(self, index: int) -> torch.Tensor:
         ref = self.layers_mapping[index]
         return self._storages[ref.group].k_buffer[ref.index]
@@ -316,6 +374,24 @@ class HybridSWAKVCache(BaseKVCachePool):
         indices = out_loc
         if ref.group == "swa":
             indices = self.translate_loc_from_full_to_swa(out_loc)
+        if storage.kv_cache_dtype == "turboquant_4bit_nc":
+            from freetoken.kernel.triton.turboquant import store_turboquant_4bit_nc_cache
+
+            slots, heads, _ = storage.storage_shape
+            store_turboquant_4bit_nc_cache(
+                k_cache=storage.k_buffer[ref.index].view(storage.storage_shape),
+                v_cache=storage.v_buffer[ref.index].view(storage.storage_shape),
+                k_norms=storage.k_norm[ref.index].view(slots, heads),
+                v_scales=storage.v_scale[ref.index].view(slots, heads),
+                v_zeros=storage.v_zero[ref.index].view(slots, heads),
+                indices=indices,
+                k=k.reshape(k.shape[0], heads, storage.head_dim),
+                v=v.reshape(v.shape[0], heads, storage.head_dim),
+                rotation=self._rotation,
+                centroids=self._centroids,
+                midpoints=self._midpoints,
+            )
+            return
         k_cache = storage.k_buffer[ref.index].view(storage.storage_shape)
         v_cache = storage.v_buffer[ref.index].view(storage.storage_shape)
         if self.kv_format.quantized:
@@ -360,28 +436,37 @@ class HybridSWAKVCache(BaseKVCachePool):
     @staticmethod
     def _group_geometry(group: _KVGroupStorage) -> tuple:
         # Everything the realloc needs that does NOT pin the old buffer alive: layer count,
-        # kv heads, head_dim, device, dtype. (Plain ints + device/dtype handles, no tensor.)
+        # kv heads, head_dim, device, compute dtype, in-tree storage format. (Plain values, no tensor.)
         _, num_layers, _old_outer, _old_inner, local_kv_heads, _elem_dim = group.buffer.shape
-        return (num_layers, local_kv_heads, group.head_dim, group.buffer.device, group.dtype)
+        return (num_layers, local_kv_heads, group.head_dim, group.buffer.device, group.dtype, group.kv_cache_dtype)
 
     @staticmethod
     def _alloc_group(geom: tuple, outer_size: int, inner_size: int, kv_format: KVFormat = NONE) -> _KVGroupStorage:
         # Only the outer (page/token) dimension changes; the rest comes from ``geom``.
-        num_layers, local_kv_heads, head_dim, device, dtype = geom
-        elem_dim = kv_format.elem_dim(head_dim)
-        new = torch.zeros if kv_format.quantized else torch.empty
-        buffer = new(
-            (2, num_layers, outer_size, inner_size, local_kv_heads, elem_dim),
-            device=device,
-            dtype=kv_format.elem_tensor_dtype(dtype),
-        )
-        scale_buffer = None
-        if kv_format.scale_dtype is not None:
-            scale_buffer = torch.zeros(
-                (2, num_layers, outer_size * inner_size, local_kv_heads, kv_format.scale_dim(head_dim)),
-                device=device,
-                dtype=kv_format.scale_store_dtype,
+        num_layers, local_kv_heads, head_dim, device, dtype, kv_cache_dtype = geom
+        k_norm = v_scale = v_zero = scale_buffer = None
+        if kv_cache_dtype == "turboquant_4bit_nc":
+            elem_dim = head_dim // 2  # two 4-bit codes per byte
+            buffer = torch.empty(
+                (2, num_layers, outer_size, inner_size, local_kv_heads, elem_dim), device=device, dtype=torch.uint8
             )
+            k_norm = torch.empty((num_layers, outer_size, inner_size, local_kv_heads), device=device, dtype=torch.float16)
+            v_scale = torch.empty_like(k_norm)
+            v_zero = torch.empty_like(k_norm)
+        else:
+            elem_dim = kv_format.elem_dim(head_dim)
+            new = torch.zeros if kv_format.quantized else torch.empty
+            buffer = new(
+                (2, num_layers, outer_size, inner_size, local_kv_heads, elem_dim),
+                device=device,
+                dtype=kv_format.elem_tensor_dtype(dtype),
+            )
+            if kv_format.scale_dtype is not None:
+                scale_buffer = torch.zeros(
+                    (2, num_layers, outer_size * inner_size, local_kv_heads, kv_format.scale_dim(head_dim)),
+                    device=device,
+                    dtype=kv_format.scale_store_dtype,
+                )
         return _KVGroupStorage(
             buffer=buffer,
             k_buffer=buffer[0],
@@ -390,6 +475,10 @@ class HybridSWAKVCache(BaseKVCachePool):
             scale_buffer=scale_buffer,
             head_dim=head_dim,
             dtype=dtype,
+            kv_cache_dtype=kv_cache_dtype,
+            k_norm=k_norm,
+            v_scale=v_scale,
+            v_zero=v_zero,
         )
 
     def rebuild(self, num_full_pages: int, num_swa_tokens: int | None = None,
@@ -469,6 +558,10 @@ class HybridSWAKVCache(BaseKVCachePool):
             else:
                 cache_per_page += int(per_token * config.page_size * config.swa_full_tokens_ratio)
                 fixed_cache_size += per_token * _swa_pool_floor(config)  # concurrency floor
+        if getattr(config, "kv_cache_dtype", "model") == "turboquant_4bit_nc":
+            full_dim = next(spec.head_dim for spec in config.model_config.kv_cache_group_specs() if not spec.is_swa)
+            # one Hadamard matrix, Gaussian codebook and centroid boundaries (float32), as MHAKVCache prices them
+            fixed_cache_size += (full_dim * full_dim + 16 + 15) * 4
         for spec in ordered_window_states(config.model_config):
             per_row = _state_row_bytes(config, spec)
             cache_per_page += 8 * config.page_size  # full slot -> row mapping
@@ -504,10 +597,15 @@ class HybridSWAKVCache(BaseKVCachePool):
 
         full = self.full_kv_pool.buffer
         full_tokens = int(full.shape[2]) * int(full.shape[3])
+        full_bytes = group_bytes(self.full_kv_pool) + sum(
+            int(t.numel() * t.element_size())
+            for t in (self.full_kv_pool.k_norm, self.full_kv_pool.v_scale, self.full_kv_pool.v_zero)
+            if t is not None
+        )
         swa = group_bytes(self.swa_kv_pool) // self._swa_num_tokens
         # the window-state rows grow with the window pool (kv_cost)
         swa += sum(int(t.rows.numel() * t.rows.element_size()) for t in self._state_tiers) // self._swa_num_tokens
-        return group_bytes(self.full_kv_pool) // full_tokens, swa
+        return full_bytes // full_tokens, swa
 
 
 # ---- SWA pool sizing (pure arithmetic; the pool family's geometry formulas) ----

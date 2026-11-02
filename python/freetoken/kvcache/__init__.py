@@ -90,6 +90,24 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
     from .dsv4.v4_pool import DSV4PagedKVCache
 
     model_config = config.model_config
+    kv_cache_dtype = getattr(config, "kv_cache_dtype", "model")
+    if kv_cache_dtype not in ("model", "auto", "q8_0", "turboquant_4bit_nc"):
+        raise ValueError(f"unsupported KV cache dtype {kv_cache_dtype!r}")
+    if kv_cache_dtype in ("q8_0", "turboquant_4bit_nc"):
+        from .hybrid_swa_pool import HybridSWAKVCache
+        from .mha_pool import MHAKVCache
+        from .qsa_pool import QSAKVCache
+
+        allowed = (MHAKVCache, HybridSWAKVCache, QSAKVCache) if kv_cache_dtype == "turboquant_4bit_nc" else (MHAKVCache,)
+        if (
+            (model_config.has_swa_attention and kv_cache_dtype != "turboquant_4bit_nc")
+            # hybrid-linear models page only their FULL layers (one group, mapped by layer_ids); TurboQuant covers that group
+            or (model_config.has_linear_attention and kv_cache_dtype != "turboquant_4bit_nc")
+            or resolve_pool_class(model_config) not in allowed
+        ):
+            raise ValueError(
+                f"{kv_cache_dtype} KV cache currently supports ordinary FULL attention only"
+            )
     if resolve_pool_class(model_config) is DSV4PagedKVCache:
         # DSV4 is driven by the generic CacheManager over the shared page table; the pool is
         # the only DSV4-specific piece (the swa_pool plug-in: window tier + cmp/idx/state
@@ -154,11 +172,21 @@ def create_kvcache_pool(
     device: torch.device,
     num_swa_tokens: int | None = None,
     num_req_slots: int | None = None,
+    kv_cache_dtype: str = "model",
     num_speculative_tokens: int = 0,
     kv_format: KVFormat = NONE,
     num_state_rows: Sequence[int] = (),
     qsa_index_fp8: bool = False,
 ) -> BaseKVCachePool:
+    if kv_cache_dtype not in ("model", "auto", "q8_0", "turboquant_4bit_nc"):
+        raise ValueError(f"unsupported KV cache dtype {kv_cache_dtype!r}")
+    if kv_cache_dtype in ("q8_0", "turboquant_4bit_nc") and (
+        (model_config.has_swa_attention and kv_cache_dtype != "turboquant_4bit_nc")
+        or (model_config.has_linear_attention and kv_cache_dtype != "turboquant_4bit_nc")
+    ):
+        raise ValueError(
+            f"{kv_cache_dtype} KV cache currently supports ordinary FULL attention only"
+        )
     if model_config.has_swa_attention:
         from .hybrid_swa_pool import HybridSWAKVCache, ordered_window_states
 
@@ -170,6 +198,7 @@ def create_kvcache_pool(
             num_swa_tokens=num_swa_tokens,
             device=device,
             dtype=dtype,
+            kv_cache_dtype=kv_cache_dtype,
             kv_format=kv_format,
             window_states=ordered_window_states(model_config),
             num_state_rows=num_state_rows,
@@ -199,6 +228,23 @@ def create_kvcache_pool(
     # the budget can never disagree.
     from freetoken.attention import AttnType as _AttnType
 
+    # QSA is the one sparse group TurboQuant covers (its K/V pages are an ordinary GQA slab)
+    turbo_qsa = kv_cache_dtype == "turboquant_4bit_nc" and all(
+        spec.attn_type == _AttnType.QSA for spec in kv_specs
+    )
+    if kv_cache_dtype in ("q8_0", "turboquant_4bit_nc") and not turbo_qsa and any(
+        spec.attn_type != _AttnType.FULL or spec.mla for spec in kv_specs
+    ):
+        raise ValueError(
+            f"{kv_cache_dtype} KV cache currently supports ordinary FULL attention only"
+        )
+    if kv_cache_dtype == "turboquant_4bit_nc":
+        if len(kv_specs) != 1:
+            raise ValueError("TurboQuant currently requires one uniform FULL-attention KV group")
+        head_dim = kv_specs[0].head_dim
+        if head_dim < 2 or head_dim & (head_dim - 1):
+            raise ValueError(f"TurboQuant requires an even power-of-two head_dim, got {head_dim}")
+
     if len(kv_specs) == 1 and kv_specs[0].attn_type == _AttnType.BSA:
         from .bsa_pool import BSAKVCache
 
@@ -206,7 +252,7 @@ def create_kvcache_pool(
         assert layer_ids is None, "hybrid-linear x BSA has no pool support yet"
         return BSAKVCache(
             num_kv_heads=spec.num_kv_heads,
-            num_layers=model_config.num_layers,
+            num_layers=model_config.kv_layer_count,
             head_dim=spec.head_dim,
             num_pages=num_pages,
             page_size=page_size,
@@ -229,7 +275,7 @@ def create_kvcache_pool(
             raise ValueError("QSA pools need num_req_slots (max_running_req + 1)")
         return QSAKVCache(
             num_kv_heads=spec.num_kv_heads,
-            num_layers=model_config.num_layers,
+            num_layers=model_config.kv_layer_count,
             head_dim=spec.head_dim,
             num_pages=num_pages,
             page_size=page_size,
@@ -242,6 +288,7 @@ def create_kvcache_pool(
             ring_capacity=QSAKVCache.ring_capacity_for(spec.index_ratio, num_speculative_tokens),
             layer_ids=spec.layer_ids,
             mrope=model_config.model_is_mrope,
+            kv_cache_dtype=kv_cache_dtype,
             kv_format=kv_format,
             index_fp8=qsa_index_fp8,
         )
@@ -252,7 +299,7 @@ def create_kvcache_pool(
         spec = kv_specs[0]
         # With a layer remap the pool allocates len(layer_ids) slabs; without one
         # it backs every model layer (all-MLA models, GLM-5.2).
-        num_layers = model_config.num_layers if layer_ids is None else len(layer_ids)
+        num_layers = model_config.kv_layer_count if layer_ids is None else len(layer_ids)
         if spec.index_head_dim > 0 and spec.num_index_layers > 0:
             common = dict(
                 latent_dim=spec.head_dim,
@@ -297,6 +344,7 @@ def create_kvcache_pool(
         device=device,
         dtype=dtype,
         layer_ids=layer_ids,
+        kv_cache_dtype=kv_cache_dtype,
         kv_format=kv_format,
     )
 
