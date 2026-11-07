@@ -344,8 +344,9 @@ def _row_barrier(bar_ptr, need):
     # the row's CTAs must be co-resident, or a lone CTA (G == 1) passes at once.
     # every warp's preceding atomics must be issued before thread 0 announces arrival
     tl.debug_barrier()
-    tl.atomic_add(bar_ptr, 1)
-    n = tl.atomic_add(bar_ptr, 0)
+    # arrival returns the count: a separate atomic read before the loop is merged with the one
+    # inside it into an irreducible loop that deadlocks on its own s_barrier on AMDGPU (gfx1030)
+    n = tl.atomic_add(bar_ptr, 1) + 1
     while n < need:
         n = tl.atomic_add(bar_ptr, 0)
 
@@ -603,11 +604,18 @@ def _plain_fits(kernel, tk, B, V, G, CHUNK, stride, kwargs, device):
     return B * G <= capacity
 
 
+@cache
+def _coop_ctas_per_sm(device) -> int:
+    # HIP counts gfx10 multiprocessors as WGPs and its occupancy check admits one 8-warp CTA per WGP for the
+    # fused kernels; 2 is rejected with hipErrorCooperativeLaunchTooLarge
+    return 1 if torch.version.hip else _COOP_CTAS_PER_SM
+
+
 def _fused_plan(B, V, device, force_single=False):
     if force_single:
         return 1, V
-    # the multi-CTA launch needs the whole grid co-resident, so cap B*G by an occupancy budget instead of _plan's one CTA per SM
-    g_by_sm = max(1, (_COOP_CTAS_PER_SM * _num_sm(device)) // B)
+    # the cooperative launch needs the whole grid co-resident, so cap B*G by an occupancy budget instead of _plan's one CTA per SM
+    g_by_sm = max(1, (_coop_ctas_per_sm(device) * _num_sm(device)) // B)
     g_by_chunk = max(1, triton.cdiv(V, _MIN_CHUNK))
     G = min(g_by_sm, g_by_chunk)
     return G, triton.cdiv(V, G)
@@ -665,8 +673,23 @@ def _cooperative_key(probs, kernel, tk, draw):
 
 
 def _is_cooperative_launch_error(exc):
+    # ROCm's launcher reports a failed cooperative launch as a bare SystemError
+    # ("returned a result with an exception set") from the knobs hook loop, with the
+    # real message already consumed -- there is no string to match on. Any SystemError
+    # out of the launch is therefore treated as this failure: the retry below runs the
+    # same kernel with one CTA per row, so a misclassified error still raises there.
+    if isinstance(exc, SystemError):
+        return True
     message = str(exc).lower()
     return "cooperative" in message or "too many resources requested for launch" in message
+
+
+def _clear_hip_launch_error():
+    # HIP keeps the rejected launch as the thread's last error and the next torch call would raise it
+    if torch.version.hip:
+        import ctypes
+
+        ctypes.CDLL("libamdhip64.so").hipGetLastError()
 
 
 def _exact_launch(probs, kernel, tk, tp, draw, seed, offset):
@@ -678,10 +701,11 @@ def _exact_launch(probs, kernel, tk, tp, draw, seed, offset):
     G, _ = _fused_plan(*probs.shape, probs.device, force_single)
     try:
         return _fused_launch(probs, kernel, tk, tp, draw, seed, offset, force_single)
-    except RuntimeError as exc:
+    except (RuntimeError, SystemError) as exc:
         if force_single or G == 1 or not _is_cooperative_launch_error(exc):
             raise
         _COOPERATIVE_DISABLED.add(key)
+        _clear_hip_launch_error()
         logger.warning("cooperative triton sampling unavailable on %s (%s); retrying with one CTA per row",
                        probs.device, exc)
         return _fused_launch(probs, kernel, tk, tp, draw, seed, offset, force_single=True)

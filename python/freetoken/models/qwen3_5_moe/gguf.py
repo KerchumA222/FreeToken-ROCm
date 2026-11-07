@@ -72,6 +72,7 @@ def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
     """Checkpoint module name -> the GGUF tensors (without ``.weight``) that store it; empty for modules the GGUF has no matrix for."""
     if name in _TOP_LEAVES:
         return _TOP_LEAVES[name]
+    # freetoken.spec's nextn draft (Qwen3_5MTPDraft): mtp.fc and mtp.layers.0.*
     if name == "mtp.fc":
         nextn = _nextn_blk(tensors)
         return () if nextn is None else (f"{nextn}.nextn.eh_proj",)
@@ -255,6 +256,8 @@ def iter_gguf_weights(
 
     if vision:
         yield from iter_mmproj_weights(find_mmproj(model_path))
+    if config is None:  # a draft-head-only file is read with the target's config instead
+        config = parse_gguf_config(cached_load_hf_config(model_path))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -324,4 +327,7 @@ def nextn_quant(model_path: str) -> "GGUFConfig":
     return checkpoint_quant_config(model_path, SimpleNamespace(model_path=model_path), spec)
 
 
-__all__ = ["gguf_mm_config", "iter_gguf_weights", "iter_nextn_weights", "nextn_block_index", "nextn_expert_banks", "parse_gguf_config", "to_gguf"]
+__all__ = [
+    "gguf_mm_config", "iter_gguf_mtp_token_weights", "iter_gguf_mtp_weights", "iter_gguf_weights", "iter_nextn_weights", "nextn_block",
+    "nextn_block_index", "nextn_expert_banks", "parse_gguf_config", "to_gguf",
+]

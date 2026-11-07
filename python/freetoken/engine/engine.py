@@ -1711,8 +1711,14 @@ def _ensure_expandable_segments() -> None:
     setting via the runtime API instead. Must run before the first CUDA allocation (the
     caller guarantees CUDA is not yet initialized). Any user-provided allocator config
     is respected and left untouched.
+
+    Not on ROCm: with torch 2.11 on ROCm 7.14 (gfx1030) a large prefill, or a full-VRAM expert cache, made
+    kernels write into the memory of live weights (an 1.3 GB embedding table was overwritten by prefill scratch).
     """
     if os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
+        return
+    if torch.version.hip:
+        logger.info_rank0("Expandable segments stay off on ROCm (silent memory corruption); PYTORCH_ALLOC_CONF overrides")
         return
     try:
         torch.cuda.memory._set_allocator_settings("expandable_segments:True")

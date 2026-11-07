@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from freetoken.env import ENV
 from freetoken.layers import (
     BaseOP,
     LinearColParallelMerged,

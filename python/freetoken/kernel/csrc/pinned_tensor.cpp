@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <cstdlib>
 #include <freetoken/hip_compat.h>
 #include <torch/extension.h>
 
@@ -85,7 +86,30 @@ bool host_ptr_identity() {
   int uva = 0, reg = 0;
   cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, device);
   cudaDeviceGetAttribute(&reg, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
-  return uva == 1 && reg == 1;
+  if (uva != 1 || reg != 1) {
+    return false;
+  }
+#ifndef _WIN32
+  // WSL's ROCm reports both attributes yet maps a registered range to another device address (the zero-copy copy
+  // kernel then reads an unmapped address and the GPU hangs), so trust them only when one registered page maps to itself.
+  void *probe = nullptr;
+  constexpr size_t probe_bytes = 1 << 16;
+  if (posix_memalign(&probe, 4096, probe_bytes) != 0) {
+    return true;
+  }
+  bool same = true;
+  if (cudaHostRegister(probe, probe_bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+    void *dev = nullptr;
+    same = cudaHostGetDevicePointer(&dev, probe, 0) == cudaSuccess && dev == probe;
+    (void)cudaHostUnregister(probe);
+  } else {
+    (void)cudaGetLastError();
+  }
+  free(probe);
+  return same;
+#else
+  return true;
+#endif
 }
 
 int64_t host_device_ptr(int64_t host_ptr) {

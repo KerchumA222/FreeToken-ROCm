@@ -135,6 +135,7 @@ class MoELayer(BaseOP):
             layer=self, is_prefill=get_global_ctx().batch.is_prefill,
         )
 
+
     def routed_forward(
         self,
         hidden_states: torch.Tensor,
@@ -166,12 +167,7 @@ class MoELayer(BaseOP):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor | None = None,
     ):
-        topk_weights, topk_ids = fused_topk(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            topk=self.top_k,
-            renormalize=self.renormalize,
-        )
+        topk_weights, topk_ids = self._route_topk(hidden_states, router_logits)
         self._check_routes(topk_ids, topk_weights)
         return self._maybe_all_reduce(self._resident_gemm(hidden_states, topk_weights, topk_ids))
 
@@ -274,12 +270,7 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor | None = None,
     ):
-        topk_weights, topk_ids = fused_topk(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            topk=self.top_k,
-            renormalize=self.renormalize,
-        )
+        topk_weights, topk_ids = self._route_topk(hidden_states, router_logits)
         self._check_routes(topk_ids, topk_weights)
         return self._decode_routed(hidden_states, topk_weights, topk_ids)
 
@@ -288,12 +279,7 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor | None = None,
     ):
-        topk_weights, topk_ids = fused_topk(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            topk=self.top_k,
-            renormalize=self.renormalize,
-        )
+        topk_weights, topk_ids = self._route_topk(hidden_states, router_logits)
         self._check_routes(topk_ids, topk_weights)
         return self._prefill_routed(hidden_states, topk_weights, topk_ids)
 

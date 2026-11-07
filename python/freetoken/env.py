@@ -84,6 +84,12 @@ class EnvClassSingleton:
     # Triton top-k / top-p sampling launch: cooperative | plain | single; unset = plain on ROCm, cooperative elsewhere.
     # plain assumes one sampling process per GPU: two processes spinning on partial grids can hang each other.
     SAMPLING_LAUNCH = EnvStr("")
+    # MTP verification controls used for correctness checks.
+    SPEC_SEQUENTIAL_VERIFY = EnvBool(False)
+    SPEC_FORCE_REJECT = EnvBool(False)
+    # Resolve simultaneous stop-string matches by earliest output position; off preserves upstream list order.
+    EARLIEST_STOP_MATCH = EnvBool(False)
+    QWEN35_ROUTER_GEMV = EnvBool(False)
 
     def __new__(cls):
         # single instance

@@ -170,7 +170,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         ctx = get_global_ctx()
         batch = ctx.batch
         bs = batch.size
-        if export_hidden and (features := batch.features) is not None:
+        if getattr(batch, "capture_hidden", False):
+            # every row, before the prefill gather: the in-tree MTP draft head runs over all of them
+            batch.hidden_states = x
+        if export_hidden and (features := getattr(batch, "features", None)) is not None:
             features.final_hidden(x)
         if batch.is_prefill:
             indices = batch.attn_metadata.get_last_indices(bs)
