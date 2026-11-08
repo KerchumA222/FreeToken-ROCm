@@ -193,8 +193,10 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   before the expert cache is allocated, subject to the attention pool's structural minimum; size it
   for the intended context and concurrency. `--max-extend-length` controls the prefill chunk size
   and its workspace. Image input uses the shared multimodal processor and encoder cache, including
-  chunked prefill and prefix replay; `--text-model-only` skips the vision weights. DSpark
-  speculative decoding is not served.
+  chunked prefill and prefix replay; `--text-model-only` skips the vision weights. Experimental
+  DSpark drafting uses `--speculative-algorithm dspark --speculative-draft-model-path <dspark.gguf>`;
+  verification runs sequentially. The draft block can run on the GPU or CPU via
+  `--speculative-draft-device`. This path dequantizes draft experts on demand and can be slow.
   `reasoning_effort` takes `low`, `high` or `max`; the 1-100 integer budget goes through the
   template kwargs with thinking on, `"chat_template_kwargs": {"enable_thinking": true,
   "reasoning_effort": 37}`, and the checkpoint's encoder validates it. Runtime window-cache

@@ -122,9 +122,12 @@ Laguna support is opt-in and defaults off. Set `FREETOKEN_ENABLE_LAGUNA_HF=1` fo
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--speculative-algorithm` | off | `mtp`: speculative decoding using a Qwen3.5/3.6 or Qwen3.8-Flash-Next GGUF's MTP (nextn) draft head; currently single-GPU only and runs without CUDA graphs, except that `FREETOKEN_SPEC_VERIFY_GRAPH=1` captures the verify step and the draft head's chain for one running request |
-| `--speculative-num-draft-tokens` | 1 | Drafts per verify step; values above 1 chain the draft head on its own output |
-| `--speculative-draft-model-path` | — | GGUF containing the MTP `nextn` tensors when they are not embedded in the model checkpoint; for a GGUF-converted FTW target, pass its original source GGUF here |
+| `--speculative-algorithm` | off | `mtp`: a supported GGUF nextn head; `dflash2`: Flint DFlash 2; `dspark`: DeepSeek V4.1 DSpark. These require one GPU and eager decode. |
+| `--speculative-num-draft-tokens` | 1 (`mtp`), 7 (`dflash2`), 4 (`dspark`) | Drafts per verify step; the draft model's block size limits block drafters. |
+| `--speculative-draft-model-path` | — | MTP or DSpark sidecar GGUF, or a DFlash2 Hugging Face model ID/local checkpoint directory. |
+| `--speculative-draft-device` | `gpu` | `cpu` runs the DSpark or Flash-Next MTP block on the host; the target embedding and output head remain on GPU. CPU MTP disables prefix reuse and uses dense draft attention. |
+
+DFlash2 prefix hits replay the final 2,048 prompt tokens to rebuild the drafter's target hidden taps. The SWA cache retains one extra 2,048-token window so that replay has its preceding attention context.
 
 ### Speculative decoding
 
