@@ -101,21 +101,37 @@ class EnvClassSingleton:
     SPEC_VERIFY_GRAPH = EnvBool(False)
     # Opt-in: --moe-disk-tier decode (and the MTP verify) runs under CUDA graphs; each MoE layer's expert misses are admitted by a host thread through stream memops.
     DISK_TIER_GRAPH = EnvBool(False)
+    # Opt-in: on HIP, decode-sized (<= 4 rows) dense linears run as a Triton GEMV instead of rocBLAS GEMM tiles.
+    SMALL_GEMV = EnvBool(False)
     # Resolve simultaneous stop-string matches by earliest output position; off preserves upstream list order.
     EARLIEST_STOP_MATCH = EnvBool(False)
     QWEN35_ROUTER_GEMV = EnvBool(False)
+    # Opt-in: on HIP, decode-sized (<= 4 rows) Qwen3.5/3.6 and Flash-Next MoE layers compute the router logits and the shared-expert gate in one Triton GEMV launch.
+    FUSED_ROUTER = EnvBool(False)
     # Opt-in: a single-request MTP verify runs each GDN layer's rows through one multi-token conv update and one
     # recurrent kernel that writes the rollback snapshots itself, instead of a decode step and two copies per row.
     GDN_FUSED_VERIFY = EnvBool(False)
+    # Opt-in: requests that all set a top_k (<= 256) sample over torch.topk's candidates instead of the fused
+    # cooperative-launch kernels, which on ROCm wait for every other stream's work (~10% of a decode step).
+    TOPK_SAMPLER = EnvBool(False)
     # Opt-in: QSA prefill (>= 256 rows) runs as tiled batched GEMMs over the union of each tile's selected pages instead of
     # one sparse-kernel program per row; same attention, ~3x faster on RDNA2, with a byte-capped scratch.
     QSA_GEMM_PREFILL = EnvBool(False)
+    # Opt-in: the GDN prefill conv reads its input and writes its output token-major (a strided view) instead of
+    # transposing [total, conv_dim] to channels-first and back; the transposed copies ran at ~2.5 GB/s on RDNA2.
+    GDN_CONV_CHANNEL_LAST = EnvBool(False)
+    # Opt-in: prefill-sized dense linears time x @ W^T against (W @ x^T)^T once per shape, and GGUF linears from 256
+    # rows also try dequantize-then-GEMM against MMQ; each shape keeps the fastest (rocBLAS tiles vary ~5x on RDNA2).
+    PREFILL_GEMM_PICK = EnvBool(False)
     # Opt-in: a --moe-disk-tier prefill chunk that routes to most experts reads and copies the next MoE layer's experts
     # (on a worker thread and a side stream) while the current layer computes, instead of staging each layer synchronously.
     DISK_TIER_PREFILL_AHEAD = EnvBool(False)
     # Opt-in: TurboQuant KV decode runs its dot products in fp16 (bf16 is emulated on RDNA2) with 8 warps, ~512 keys per
     # split, and a speculative verify's rows of one request share each key pass (one dequantization for all rows).
     TURBOQUANT_DECODE_FAST = EnvBool(False)
+    # Opt-in: on HIP, the QSA sparse kernel's prefill launch (more than 512 row-head programs) uses narrow 16-key tiles, one split
+    # and four warps instead of the GB300-tuned 64-key tiles; RDNA2 has no matrix units, where that launch is 2-3x slower.
+    QSA_AMD_PREFILL_TUNING = EnvBool(False)
     # Offload MoE cache with several slot pools of different slot sizes: size the cache so the split pools'
     # real bytes fill the planned MoE budget, instead of dividing it by the mean slot size over layers
     # (which under a non-uniform --moe-cache-split leaves slots unused or overshoots the budget).
