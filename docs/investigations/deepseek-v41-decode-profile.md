@@ -59,6 +59,24 @@ together. With all seven fusions on, five runs each:
 The "spell necessary backwards" question flips between runs of the same setting (greedy decoding is not repeatable here because routing
 depends on cache state), so one 24-question run cannot judge quality. See the quality section below.
 
+## The host side: why the GPU idled 1.7 ms between steps
+
+`top` shows one core at 100% in the server. That is the engine thread busy-waiting for the GPU (97% of its samples are in the HSA runtime's
+`BusyWaitSignal::WaitRelaxed`; `perf record -t TID`), plus the HSA async-events thread and our `HostCall` poller spinning; none is work. The real host
+cost was GPU idle between decode steps, measured without the profiler by recording GPU events around each replay (`FT_STEP_TIMING=100`): 1.6-2.0 ms of
+a 50 ms step. `FT_LOOP_TIMING=100` showed `_schedule_next_batch` taking the whole step (the overlap loop was not overlapping), and splitting it
+found two causes:
+
+- `DSV41SparseAttnBackend.prepare_metadata` built a CUDA tensor from a Python list, a synchronous pageable copy on the scheduler stream, which the overlap loop
+  has just ordered after the engine stream, so it blocked the host until the step in flight finished (48 ms per step). Now a pinned source and a
+  non-blocking copy: scheduling takes 0.65 ms.
+- The Engram embedding fill needs each step's sampled token, so with the row store in its launch-gating mode every launch waited for the previous token, then
+  hashed and read rows from disk before the graph could start. The overlapped "wait-sync" mode (the graph starts and stalls on a flag at each Engram layer
+  until the fill signals) was never selected on ROCm 7.14, because that runtime executes a native `hipStreamWait/WriteValue64` during capture without recording a
+  graph node and the row store's probe counted nodes. The row store now uses the explicit batch-memop nodes the CPU-MoE and host-call handshakes already used
+  (`gpu_sync_hip.cpp`) while capturing. GPU idle between steps: 1.7 ms to 0.2 ms; 15 runs x2 interleaved, launch-gating 19.79 against wait-sync 20.17 tok/s (+1.9%), QA 24/24.
+  `FREETOKEN_ENGRAM_SYNC=gate` restores the old mode. The same change makes Flash-Next's PLE disk path wait-sync on this runtime.
+
 ## Tools
 
 - `benchmarks/fusion_advisor.py TRACE --steps N [--eager EAGER_TRACE]` finds the repeated chains of small kernels, cuts them at library GEMVs,
