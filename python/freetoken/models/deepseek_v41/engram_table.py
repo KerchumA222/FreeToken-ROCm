@@ -21,9 +21,11 @@ the launch so its failure surfaces before the step's output is consumed.
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import struct
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -38,6 +40,7 @@ from freetoken.utils import init_logger
 from .engram import EngramHash
 
 logger = init_logger(__name__)
+_TIMING = int(os.environ.get("FT_ENGRAM_TIMING", "0") or 0)  # log where a graph decode's Engram fill spends its time every N steps
 
 
 @dataclass(frozen=True)
@@ -281,6 +284,7 @@ class EngramHost:
         self._readback_event = torch.cuda.Event()
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="engram-fill")
         self._pending: Future | None = None
+        self._timing = collections.defaultdict(float)
         logger.info_rank0(f"Engram disk backend: {self.tables[0].store.io_backend()}, {'wait-sync' if self.wait_sync else 'launch-gating'}")
 
     def close(self) -> None:
@@ -304,10 +308,26 @@ class EngramHost:
         snapshot, stage, and release the tables' flags. Reads nothing that the main thread mutates.
         Inference mode is thread-local; staging buffers were created under it by the server."""
         try:
+            t0 = time.perf_counter()
             self._readback_event.synchronize()
+            t1 = time.perf_counter()
             tokens = self._token_readback[:bs].to(torch.int64)
             runs = [(torch.tensor(hist, dtype=torch.int64), tokens[i : i + 1]) for i, hist in enumerate(histories)]
             self.fill(runs, graph=True)
+            if _TIMING:
+                t2 = time.perf_counter()
+                acc = self._timing
+                acc["readback_wait"] += t1 - t0
+                acc["hash_and_stage"] += t2 - t1
+                acc["fills"] += 1
+                if acc["fills"] >= _TIMING:
+                    n = acc["fills"]
+                    logger.info(
+                        f"ENGRAM_TIMING n={n:.0f} per step: waiting for the token readback {acc['readback_wait'] / n * 1e3:.2f} ms, "
+                        f"hash + stage rows + signal {acc['hash_and_stage'] / n * 1e3:.2f} ms, main thread waiting for the fill {acc['await_wait'] / n * 1e3:.2f} ms, "
+                        f"host_fill_batch {acc['host_fill'] / n * 1e3:.2f} ms"
+                    )
+                    self._timing = collections.defaultdict(float)
         except BaseException:
             from freetoken.kernel.row_store import signal
 
@@ -320,11 +340,15 @@ class EngramHost:
         cannot wait on the host)."""
         if self._pending is not None:
             pending, self._pending = self._pending, None
+            t0 = time.perf_counter()
             pending.result()
+            if _TIMING:
+                self._timing["await_wait"] += time.perf_counter() - t0
 
     def host_fill_batch(self, batch: Batch, use_graph: bool) -> None:
         """Stage this batch's rows: eagerly, or -- a graph decode under flag-sync -- on the worker
         thread once the sampled tokens have been read back."""
+        t_enter = time.perf_counter()
         self._await_pending()
         width = self.hash.max_ngram - 1
         if batch.is_decode:
@@ -350,6 +374,8 @@ class EngramHost:
                 self._token_readback[:bs].copy_(batch.input_ids, non_blocking=True)
                 self._readback_event.record(torch.cuda.current_stream(self.device))
                 self._pending = self._worker.submit(self._deferred_fill, bs, histories)
+                if _TIMING:
+                    self._timing["host_fill"] += time.perf_counter() - t_enter
                 return
             tokens = batch.input_ids.to("cpu").to(torch.int64)
             runs = [(torch.tensor(hist, dtype=torch.int64), tokens[i : i + 1]) for i, hist in enumerate(histories)]

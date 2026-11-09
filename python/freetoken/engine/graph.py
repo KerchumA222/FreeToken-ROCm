@@ -3,9 +3,10 @@ from __future__ import annotations
 import ctypes
 import functools
 import gc
+import os
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Sequence
 
 import torch
 from freetoken.core import Batch, MtpPlan, Req, SpecVerify, VerifyRow, get_global_ctx
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from freetoken.speculative.mtp import MtpDrafter
 
 logger = init_logger(__name__)
+_STEP_TIMING = int(os.environ.get("FT_STEP_TIMING", "0") or 0)  # log GPU time and idle time per decode step every N replays
 
 
 @dataclass
@@ -375,6 +377,9 @@ class GraphRunner:
         assert self.can_replay_verify(batch)
         graph = self.verify_graphs[batch.spec.k]
         rows = batch.padded_size
+        if _STEP_TIMING:
+            start_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
         self.vbuffer.copy_from(batch)
         self.v_store_idx[:rows].copy_(batch.mtp_plan.store_idx)
         self.attn_backend.prepare_for_replay(batch)
@@ -383,6 +388,14 @@ class GraphRunner:
         graph.forward.replay()
         self._note_step()
         batch.hidden_states = graph.hidden
+        if with_tail:
+            graph.tail.replay()
+            batch.draft_conf = graph.tail_out[2]
+        if _STEP_TIMING:
+            end_event = torch.cuda.Event(enable_timing=True)
+            end_event.record()
+            self._time_step(start_event, end_event)
+        return (self.v_logits[:rows], graph.tail_out) if with_tail else (self.v_logits[:rows], None)
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
         # the MTP draft head reads every row's hidden state after the forward, outside any graph
@@ -394,8 +407,31 @@ class GraphRunner:
             and batch.size <= self.max_graph_bs
         )
 
+    def _time_step(self, start_event, end_event) -> None:
+        """FT_STEP_TIMING=N: every N decode replays log the GPU time per step and the GPU idle time between steps (the host's share, read from event
+        timestamps so it is not distorted by a profiler), and how far apart the host launched them."""
+        import time
+
+        self._step_events.append((start_event, end_event, time.perf_counter()))
+        if len(self._step_events) <= _STEP_TIMING:
+            return
+        ev = self._step_events
+        self._step_events = []
+        ev[-1][1].synchronize()
+        gpu = [a.elapsed_time(b) for a, b, _ in ev]
+        idle = [ev[i][1].elapsed_time(ev[i + 1][0]) for i in range(len(ev) - 1)]
+        launch = [(ev[i + 1][2] - ev[i][2]) * 1000 for i in range(len(ev) - 1)]
+        mean = lambda xs: sum(xs) / len(xs)
+        logger.info(
+            f"STEP_TIMING steps={len(ev)} gpu {mean(gpu):.2f} ms/step, idle between steps {mean(idle):.2f} ms (max {max(idle):.2f}), "
+            f"host launch interval {mean(launch):.2f} ms"
+        )
+
     def replay(self, batch: Batch) -> Any:
         assert self.can_use_cuda_graph(batch) and self._out is not None
+        if _STEP_TIMING:
+            start_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
         self.buffer.copy_from(batch)
         padded = batch.padded_size
         g = self.graph_map[padded]
@@ -403,6 +439,10 @@ class GraphRunner:
         if self.linear_backend is not None:
             self.linear_backend.prepare_for_replay(batch)
         g.replay()
+        if _STEP_TIMING:
+            end_event = torch.cuda.Event(enable_timing=True)
+            end_event.record()
+            self._time_step(start_event, end_event)
         self._note_step()
         outs = tuple(
             buf[: rows // padded * batch.size] for buf, rows in zip(self._out, self._out_rows[padded], strict=True)

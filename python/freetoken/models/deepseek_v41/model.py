@@ -313,7 +313,7 @@ class DeepseekV41ForCausalLM(BaseLLMModel):
         return [b.engram for b in self.model.layers.op_list if b.engram is not None]
 
     def load_host_tables(self, engine_config) -> int:
-        """Attach the Engram tables (streamed from the checkpoint shards or the GGUF; zeros for dummy weights)
+        """Attach the Engram tables (streamed from the checkpoint shards; zeros for dummy weights)
         and take over ``forward_host_ctx`` so every dispatch stages its rows. Returns the pinned
         host bytes the engine reserves from its pin budget."""
         import os
@@ -322,7 +322,7 @@ class DeepseekV41ForCausalLM(BaseLLMModel):
         if not layers:
             return 0
         device = torch.device("cuda", torch.cuda.current_device())
-        if getattr(engine_config, "use_dummy_weight", False):
+        if getattr(engine_config, "use_dummy_weight", False) or os.getenv("FT_DSV41_ENGRAM_ZERO") == "1":
             from .engram import ZeroEngramTable
 
             for layer in layers:

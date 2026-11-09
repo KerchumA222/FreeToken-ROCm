@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+_LOOP_TIMING = int(os.environ.get("FT_LOOP_TIMING", "0") or 0)  # log where the overlap loop's time goes every N iterations
 
 Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
 
@@ -129,6 +130,10 @@ class Scheduler(SchedulerIOMixin):
         # (mark it, defer the free to _process_last_data) or not (free immediately). Stays None
         # in normal_loop, where a batch launches and drains within one iteration.
         self._last_data: ForwardData | None = None
+        self._loop_acc = [0.0] * 6  # FT_LOOP_TIMING sums
+        self._loop_wait = 0.0
+        self._loop_pick = self._loop_prepare = 0.0
+        self._loop_marks: dict[str, float] = {}
         # A received-but-not-yet-executed runtime cache rebuild (CacheRebuildBackendMsg),
         # run at the next idle safe point in overlap_loop. None when no rebuild is pending.
         self._pending_rebuild: CacheRebuildBackendMsg | None = None
@@ -261,6 +266,8 @@ class Scheduler(SchedulerIOMixin):
         # before the message loop is what makes the check airtight: the batch launched later
         # this iteration can only be probed by messages of the NEXT iteration, which sees it here.
         self._last_data = last_data
+        if _LOOP_TIMING:
+            t_loop = time.perf_counter()
         blocking = not (
             last_data is not None  # don't block if we have a batch to be processed
             or self.prefill_manager.runnable
@@ -287,7 +294,11 @@ class Scheduler(SchedulerIOMixin):
         # still-pending output write -- corrupting tokens (e.g. dropping an image
         # placeholder, which the multimodal merge then rejects).
         self.stream.wait_stream(self.engine.stream)
+        if _LOOP_TIMING:
+            t_msgs = time.perf_counter()
         forward_input = self._schedule_next_batch()
+        if _LOOP_TIMING:
+            t_sched = time.perf_counter()
         ongoing_data = None
         if forward_input is not None:
             with self.engine_stream_ctx:  # run the batch in the engine's stream
@@ -297,6 +308,8 @@ class Scheduler(SchedulerIOMixin):
                 # vs the prior batch's snapshot writes). Doing this on self.stream would race.
                 self._restore_linear_states(forward_input.batch)
                 ongoing_data = (forward_input, self._forward(forward_input))
+        if _LOOP_TIMING:
+            t_fwd = time.perf_counter()
 
         # The drain issues GPU-visible writes to state the batch just launched still reads: the
         # page-table re-point and, for the paged-SWA pools, the full->swa (DSV4: full->window)
@@ -306,9 +319,26 @@ class Scheduler(SchedulerIOMixin):
         self.stream.wait_stream(self.engine.stream)
         self._process_last_data(last_data)
         self._flush_abort_acks()
+        if _LOOP_TIMING and forward_input is not None and last_data is not None:
+            t_end = time.perf_counter()
+            acc = self._loop_acc
+            for i, v in enumerate((t_msgs - t_loop, t_sched - t_msgs, t_fwd - t_sched, t_end - t_fwd, t_end - t_loop)):
+                acc[i] += v
+            acc[5] += 1
+            if acc[5] >= _LOOP_TIMING:
+                n = acc[5]
+                logger.info(
+                    f"LOOP_TIMING n={n} per iteration: messages {acc[0] / n * 1e3:.2f} ms, schedule {acc[1] / n * 1e3:.2f} ms, "
+                    f"forward launch {acc[2] / n * 1e3:.2f} ms, drain last batch {acc[3] / n * 1e3:.2f} ms, total {acc[4] / n * 1e3:.2f} ms "
+                    f"(prepare by part, ms/iter: " + ", ".join(f"{k} {v / n * 1e3:.2f}" for k, v in self._loop_marks.items()) + ")"
+                )
+                self._loop_acc = [0.0] * 6
+                self._loop_marks = {}
         return ongoing_data
 
     def normal_loop(self) -> None:
+        if _LOOP_TIMING:
+            t_loop = time.perf_counter()
         blocking = not (
             self.prefill_manager.runnable
             or self.decode_manager.runnable
@@ -327,15 +357,37 @@ class Scheduler(SchedulerIOMixin):
             self._execute_pending_rebuild()
         self._check_pending_flush()
 
+        if _LOOP_TIMING:
+            t_msgs = time.perf_counter()
         forward_input = self._schedule_next_batch()
+        if _LOOP_TIMING:
+            t_sched = time.perf_counter()
         ongoing_data = None
         if forward_input is not None:
             # already inside engine_stream_ctx (run_forever); restore on the engine stream
             self._restore_linear_states(forward_input.batch)
             ongoing_data = (forward_input, self._forward(forward_input))
+        if _LOOP_TIMING:
+            t_fwd = time.perf_counter()
 
         self._process_last_data(ongoing_data)
         self._flush_abort_acks()
+        if _LOOP_TIMING and forward_input is not None:
+            t_end = time.perf_counter()
+            acc = self._loop_acc
+            # the GPU is idle from the end of one forward to the launch of the next: drain + messages + schedule + launch
+            for i, v in enumerate((t_msgs - t_loop, t_sched - t_msgs, t_fwd - t_sched, self._loop_wait, t_end - t_fwd - self._loop_wait)):
+                acc[i] += v
+            acc[5] += 1
+            if acc[5] >= _LOOP_TIMING:
+                n = acc[5]
+                logger.info(
+                    f"LOOP_TIMING (no overlap) n={n} per iteration: messages {acc[0] / n * 1e3:.2f} ms, schedule {acc[1] / n * 1e3:.2f} ms, "
+                    f"forward launch {acc[2] / n * 1e3:.2f} ms, wait for the step {acc[3] / n * 1e3:.2f} ms, drain {acc[4] / n * 1e3:.2f} ms "
+                    f"(prepare by part, ms/iter: " + ", ".join(f"{k} {v / n * 1e3:.2f}" for k, v in self._loop_marks.items()) + ")"
+                )
+                self._loop_acc = [0.0] * 6
+                self._loop_marks = {}
 
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
@@ -367,7 +419,11 @@ class Scheduler(SchedulerIOMixin):
 
         batch, output = last_data[0].batch, last_data[1]
         _, next_tokens_cpu, copy_done = output[:3]
+        if _LOOP_TIMING:
+            t_wait = time.perf_counter()
         copy_done.synchronize()
+        if _LOOP_TIMING:
+            self._loop_wait = time.perf_counter() - t_wait
         self.engine.raise_if_admission_failed()
         draft_tokens_cpu = getattr(output, "draft_tokens_cpu", None)
         spec = getattr(batch, "spec", None)
@@ -1222,6 +1278,17 @@ class Scheduler(SchedulerIOMixin):
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
         if self.spec is not None and batch.is_decode:
             batch.phase, batch.rows_per_req = "verify", self.config.decode_rows_per_req
+        marks = self._loop_marks if _LOOP_TIMING else None
+        if marks is not None:
+            mark_t = time.perf_counter()
+
+        def mark(name: str) -> None:
+            nonlocal mark_t
+            if marks is not None:
+                now = time.perf_counter()
+                marks[name] = marks.get(name, 0.0) + now - mark_t
+                mark_t = now
+
         self.engine.graph_runner.pad_batch(batch)
         if not batch.is_prefill:
             # Free each decoding request's now-out-of-window SWA slots BEFORE the alloc below,
@@ -1238,7 +1305,9 @@ class Scheduler(SchedulerIOMixin):
             # whole swa footprint (which would exhaust alloc_swa). No-op unless SWA/paged.
             self.cache_manager.free_swa_out_of_window_extend(batch.reqs)
         # before the widening below, so the penalty check reads each request's real remain_len
+        mark("swa_free")
         sample_args = self.engine.sampler.prepare(batch)
+        mark("sampler_prepare")
         # widened after the window free above, whose threshold reads device_len
         if batch.phase == "verify":
             for req in batch.reqs:
@@ -1246,6 +1315,7 @@ class Scheduler(SchedulerIOMixin):
         # Polymorphic page allocation: DSV4 allocates window pages + cmp/idx blocks into its
         # slot maps; the generic manager allocates KV pages into the page table.
         self.cache_manager.allocate_paged(batch.reqs)
+        mark("allocate_paged")
         if batch.phase == "verify":
             # the drafts run on the GPU while the host builds this batch's metadata below
             self.spec.propose_into(batch.reqs, self.token_pool)
@@ -1256,6 +1326,7 @@ class Scheduler(SchedulerIOMixin):
             batch.mrope_positions = _make_mrope_positions(batch, self.device)
         input_mapping = _make_input_tuple(batch, self.device)
         write_mapping = None if batch.phase == "verify" else _make_write_tuple(batch, self.device)
+        mark("positions_and_mappings")
         batch.out_loc = self.engine.page_table[input_mapping]
         if self.engine.linear_backend is not None:
             self.engine.linear_backend.prepare_metadata(batch)
@@ -1265,7 +1336,9 @@ class Scheduler(SchedulerIOMixin):
             batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
         if batch.capture_hidden and self._mtp is not None:
             batch.mtp_plan = self._mtp_plan(batch, input_mapping)
+        mark("pre_attn_metadata")
         self.engine.attn_backend.prepare_metadata(batch)
+        mark("attn_prepare_metadata")
         return ForwardInput(
             batch=batch,
             sample_args=sample_args,
@@ -1291,10 +1364,14 @@ class Scheduler(SchedulerIOMixin):
 
     def _schedule_next_batch(self) -> ForwardInput | None:
         # TODO: support other policies: e.g. DECODE first
+        if _LOOP_TIMING:
+            t0 = time.perf_counter()
         batch = (
             self.prefill_manager.schedule_next_batch(self.prefill_budget)
             or self.decode_manager.schedule_next_batch()
         )
+        if _LOOP_TIMING:
+            self._loop_pick = time.perf_counter() - t0
         if batch is None:
             return None
         dflash = getattr(self, "_dflash", None)
@@ -1304,7 +1381,11 @@ class Scheduler(SchedulerIOMixin):
             if dflash is not None:
                 batch.capture_hidden_taps = True
                 batch.dflash_layer_ids = dflash.target_layers
+        if _LOOP_TIMING:
+            t1 = time.perf_counter()
         forward_input = self._prepare_batch(batch)
+        if _LOOP_TIMING:
+            self._loop_prepare = time.perf_counter() - t1
         self._report_prompt_admissions(batch)
         return forward_input
 

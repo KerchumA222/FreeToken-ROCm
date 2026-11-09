@@ -6,6 +6,7 @@ import errno
 import gc
 import math
 import os
+import time
 from datetime import timedelta
 from typing import Any, Callable, Dict, Iterable, NamedTuple, Tuple
 
@@ -599,6 +600,66 @@ class ForwardOutput(NamedTuple):
     dflash_drafts_cpu: torch.Tensor | None = None
     dflash_hidden_taps: torch.Tensor | None = None
 
+
+
+_PROF_STATE: dict = {"n": 0, "prof": None, "t0": 0.0}
+
+
+@contextlib.contextmanager
+def _decode_profile(batch):
+    """FT_TORCH_PROFILE=N profiles N decode steps after FT_TORCH_PROFILE_SKIP (default 40) and prints the kernel table.
+
+    FT_TORCH_PROFILE_TRACE=path also writes the Chrome trace, whose kernel timeline shows where the GPU idles between kernels."""
+    steps = int(os.environ.get("FT_TORCH_PROFILE", "0") or 0)
+    if not steps or batch.is_prefill:
+        yield
+        return
+    st = _PROF_STATE
+    st["n"] += 1
+    flag = os.environ.get("FT_TORCH_PROFILE_FLAG")  # a file whose appearance starts one profile (a client at a chosen context length)
+    if st["prof"] is None and flag and os.path.exists(flag):
+        st["label"] = open(flag).read().strip()
+        os.remove(flag)
+        st["start"] = st["n"]
+    elif st["prof"] is None and not flag and st["n"] == int(os.environ.get("FT_TORCH_PROFILE_SKIP", "40")):
+        st["start"] = st["n"]
+    if st.get("start") == st["n"]:
+        st["start"] = -1
+        st["end"] = st["n"] + steps - 1
+        torch.cuda.synchronize()
+        st["prof"] = torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA], record_shapes=True,
+            with_stack=os.environ.get("FT_TORCH_PROFILE_STACK") == "1",
+        )
+        st["prof"].__enter__()
+        st["t0"] = time.perf_counter()
+    yield
+    if st["prof"] is not None and st["n"] == st["end"]:
+        torch.cuda.synchronize()
+        wall = time.perf_counter() - st["t0"]
+        st["prof"].__exit__(None, None, None)
+        if trace := os.environ.get("FT_TORCH_PROFILE_TRACE"):
+            st["prof"].export_chrome_trace(trace)
+        if os.environ.get("FT_TORCH_PROFILE_STACK") == "1":
+            # launches per step of each torch op, by the Python line that made it (eager mode: a graph replay has no Python)
+            sites = collections.Counter()
+            for e in st["prof"].events():
+                if e.name.startswith("aten::") and e.stack and e.device_type == torch.autograd.DeviceType.CPU:
+                    frames = [f for f in e.stack if "freetoken" in f][:2]
+                    sites[(e.name, " <- ".join(f.split("/python/freetoken/")[-1] for f in frames))] += 1
+            for (name, where), n in sites.most_common(70):
+                print(f"TORCH_PROFILE_SITE {n / steps:6.1f}/step {name:22} {where}", flush=True)
+        events = st["prof"].key_averages()
+        key = "self_device_time_total" if hasattr(events[0], "self_device_time_total") else "self_cuda_time_total"
+        busy = sum(getattr(e, key) for e in events) / 1000.0
+        print(f"TORCH_PROFILE label={st.get('label', '')} steps={steps} wall_ms_per_step={wall * 1000 / steps:.1f} gpu_kernel_ms_per_step={busy / steps:.1f}", flush=True)
+        print("TORCH_PROFILE " + events.table(sort_by=key, row_limit=40, max_name_column_width=70).replace("\n", "\nTORCH_PROFILE "), flush=True)
+        shaped = st["prof"].key_averages(group_by_input_shape=True)
+        mm = [e for e in shaped if e.key in ("aten::mm", "aten::bmm", "aten::addmm", "aten::linear")]
+        mm.sort(key=lambda e: getattr(e, key), reverse=True)
+        for e in mm[:12]:
+            print(f"TORCH_PROFILE_MM {e.key} calls/step={e.count / steps:.0f} gpu_ms/step={getattr(e, key) / 1000.0 / steps:.2f} shapes={e.input_shapes}", flush=True)
+        st["prof"] = None
 
 class Engine:
     moe_offload_cache: OffloadMoeCache | None = None
@@ -1820,7 +1881,7 @@ class Engine:
             cache_probe.step(self.moe_offload_cache, batch)
         next_tokens_gpu = draft_tokens_gpu = dflash_drafts_gpu = None
         if batch.spec is not None and self.graph_runner.can_replay_verify(batch):
-            with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, True):
+            with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, True), _decode_profile(batch):
                 # a sampled verify keeps the sampler (random draws) and the draft head eager
                 greedy = args.temperatures is None and not args.penalties and not args.think_biases
                 logits, tail = self.graph_runner.replay_verify(batch, greedy)
@@ -1838,6 +1899,7 @@ class Engine:
                 if self.mtp is not None:
                     draft_tokens_gpu = self.mtp.head_pass(batch, next_tokens_gpu)
         else:
+            with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph), _decode_profile(batch):
                 logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
                 if batch.capture_hidden:
                     # the draft head runs in this batch context: it is a decoder block on these rows
