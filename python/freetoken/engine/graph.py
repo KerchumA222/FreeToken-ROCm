@@ -166,6 +166,10 @@ class GraphRunner:
         self._out_rows: Dict[int, tuple[int, ...]] = {}
         self._capture_graphs(max_seq_len)
 
+    def _note_step(self) -> None:
+        if self.moe_offload_cache is not None:
+            self.moe_offload_cache.note_graph_step()
+
     def _reset_moe_offload_cache(self) -> None:
         if self.moe_offload_cache is not None:
             self.moe_offload_cache.reset()
@@ -246,6 +250,7 @@ class GraphRunner:
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 
+        self._note_step()
     def can_use_cuda_graph(self, batch: Batch) -> bool:
         return (
             batch.phase == self.phase
@@ -262,6 +267,7 @@ class GraphRunner:
         if self.linear_backend is not None:
             self.linear_backend.prepare_for_replay(batch)
         g.replay()
+        self._note_step()
         outs = tuple(
             buf[: rows // padded * batch.size] for buf, rows in zip(self._out, self._out_rows[padded], strict=True)
         )

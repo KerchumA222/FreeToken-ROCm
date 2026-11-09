@@ -87,15 +87,24 @@ class EnvClassSingleton:
     # MTP verification controls used for correctness checks.
     SPEC_SEQUENTIAL_VERIFY = EnvBool(False)
     SPEC_FORCE_REJECT = EnvBool(False)
+    # Opt-in: --moe-disk-tier decode (and the MTP verify) runs under CUDA graphs; each MoE layer's expert misses are admitted by a host thread through stream memops.
+    DISK_TIER_GRAPH = EnvBool(False)
     # Resolve simultaneous stop-string matches by earliest output position; off preserves upstream list order.
     EARLIEST_STOP_MATCH = EnvBool(False)
     QWEN35_ROUTER_GEMV = EnvBool(False)
     # Opt-in: QSA prefill (>= 256 rows) runs as tiled batched GEMMs over the union of each tile's selected pages instead of
     # one sparse-kernel program per row; same attention, ~3x faster on RDNA2, with a byte-capped scratch.
     QSA_GEMM_PREFILL = EnvBool(False)
+    # Opt-in: a --moe-disk-tier prefill chunk that routes to most experts reads and copies the next MoE layer's experts
+    # (on a worker thread and a side stream) while the current layer computes, instead of staging each layer synchronously.
+    DISK_TIER_PREFILL_AHEAD = EnvBool(False)
     # Opt-in: TurboQuant KV decode runs its dot products in fp16 (bf16 is emulated on RDNA2) with 8 warps, ~512 keys per
     # split, and a speculative verify's rows of one request share each key pass (one dequantization for all rows).
     TURBOQUANT_DECODE_FAST = EnvBool(False)
+    # Offload MoE cache with several slot pools of different slot sizes: size the cache so the split pools'
+    # real bytes fill the planned MoE budget, instead of dividing it by the mean slot size over layers
+    # (which under a non-uniform --moe-cache-split leaves slots unused or overshoots the budget).
+    MOE_EXACT_SLOT_FIT = EnvBool(False)
 
     def __new__(cls):
         # single instance

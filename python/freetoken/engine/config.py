@@ -23,6 +23,20 @@ logger = init_logger(__name__)
 MAMBA_SSM_CACHE_DTYPES = ("float32", "bfloat16", "float16")
 
 
+
+# speculative algorithms served by the in-tree drafters (speculative/), outside freetoken.spec's SpecRunner
+DRAFTER_ALGORITHMS = ("mtp", "dflash2", "dspark")
+
+
+def in_tree_mtp(config) -> bool:
+    """``--speculative-algorithm mtp`` served by the in-tree drafter (speculative/mtp.py): the family registers an
+    in-tree MTP head (``ModelSpec.mtp``). Other families' mtp drafts (``spec_drafts``, e.g. Gemma-4's assistant) run
+    through freetoken.spec. Duck-typed for test fakes without a model spec."""
+    flag = getattr(config, "in_tree_mtp", None)
+    return flag if isinstance(flag, bool) else getattr(config, "speculative_algorithm", None) == "mtp"
+# --kv-cache-dtype values served by the in-tree pools (outside kvcache.format.KVFormat); "model" is the old name of "auto"
+IN_TREE_KV_DTYPES = ("model", "q8_0", "turboquant_4bit_nc")
+
 @dataclass(frozen=True)
 class EngineConfig:
     model_path: str
@@ -76,6 +90,9 @@ class EngineConfig:
     # (cudaMemcpyBatchAsync) or HIP (hipMemcpyBatchAsync);
     # no-op unless moe_cache_size > 2 * num_experts.
     moe_prefill_hit_d2d: bool = False
+    # --moe-disk-tier: GGUF experts stay in their files behind a bounded pinned host cache of moe_host_cache_mem bytes (None = auto)
+    moe_disk_tier: bool = False
+    moe_host_cache_mem: int | None = None
     moe_collect_stats: bool = False  # capture decode miss-rate counters into the cuda graph
     # CPU MoE backend (--moe-strategy cpu): number of CPU worker threads computing
     # the decode experts. 0 = auto (physical cores). Ignored by other backends.

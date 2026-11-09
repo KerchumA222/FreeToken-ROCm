@@ -94,14 +94,109 @@ torch::Tensor alloc_signal_tensor() {
 #define hipStreamWriteValueDefault 0x0
 #endif
 
+// ROCm 7.14 runs a native hipStreamWrite/WaitValue64 issued under stream capture but records no graph node, so a captured graph would carry
+// neither the write nor the wait. There, and only while capturing, the memop goes in as an explicit batch-memop node (as the CPU MoE and host
+// call handshakes do in gpu_sync_hip.cpp); eager execution and runtimes that record the native call keep the native call.
+
+bool stream_capturing(hipStream_t stream) {
+  hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+  return hipStreamIsCapturing(stream, &status) == hipSuccess && status == hipStreamCaptureStatusActive;
+}
+
+// Whether a native write issued under capture is recorded as a graph node (measured once, not read from the version).
+bool records_native_memops() {
+  static const bool native = [] {
+    int64_t *word = nullptr;
+    hipStream_t stream = nullptr;
+    hipGraph_t graph = nullptr;
+    hipError_t rc = alloc_signal(&word);
+    if (rc == hipSuccess) rc = hipStreamCreateWithFlags(&stream, hipStreamNonBlocking);
+    if (rc == hipSuccess) rc = hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed);
+    const bool started = rc == hipSuccess;
+    if (rc == hipSuccess) rc = hipStreamWriteValue64(stream, word, 1, hipStreamWriteValueDefault);
+    if (started) {
+      const hipError_t end_rc = hipStreamEndCapture(stream, &graph);
+      if (rc == hipSuccess) rc = end_rc;
+    }
+    size_t nodes = 0;
+    if (rc == hipSuccess) rc = hipGraphGetNodes(graph, nullptr, &nodes);
+    if (graph != nullptr) (void)hipGraphDestroy(graph);
+    if (stream != nullptr) {
+      (void)hipStreamSynchronize(stream);
+      (void)hipStreamDestroy(stream);
+    }
+    if (word != nullptr) (void)hipFree(word);
+    (void)hipGetLastError();
+    return rc == hipSuccess && nodes == 1;
+  }();
+  return native;
+}
+
+// Appends one batch-memop node to the capture of `stream`; the node keeps a pointer to `ops`, which must outlive the graph.
+hipError_t add_capture_memop_node(hipStream_t stream, hipStreamBatchMemOpParams *ops, unsigned int count) {
+  hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+  hipGraph_t graph = nullptr;
+  const hipGraphNode_t *dependencies = nullptr;
+  size_t dependency_count = 0;
+  hipError_t rc = hipStreamGetCaptureInfo_v2(stream, &status, nullptr, &graph, &dependencies, &dependency_count);
+  if (rc != hipSuccess) return rc;
+  if (status != hipStreamCaptureStatusActive || graph == nullptr) return hipErrorIllegalState;
+  hipCtx_t context = nullptr;
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+  rc = hipCtxGetCurrent(&context);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+  if (rc != hipSuccess) return rc;
+  hipBatchMemOpNodeParams params{};
+  params.ctx = context;
+  params.count = count;
+  params.paramArray = ops;
+  hipGraphNode_t node = nullptr;
+  rc = hipGraphAddBatchMemOpNode(&node, graph, dependencies, dependency_count, &params);
+  if (rc != hipSuccess) return rc;
+  rc = hipStreamUpdateCaptureDependencies(stream, &node, 1, hipStreamSetCaptureDependencies);
+  // EndCapture rejects a node that was added but never joined to the stream.
+  if (rc != hipSuccess && node != nullptr) (void)hipGraphDestroyNode(node);
+  return rc;
+}
+
+// One parameter slot per distinct memop, never moved (the nodes point at them).
+hipStreamBatchMemOpParams *memop_slot(bool is_wait, uintptr_t addr, uint64_t value) {
+  static std::mutex mu;
+  static std::unordered_map<std::string, std::unique_ptr<hipStreamBatchMemOpParams>> slots;
+  std::lock_guard<std::mutex> lock(mu);
+  auto &slot = slots[std::to_string(is_wait) + ":" + std::to_string(addr) + ":" + std::to_string(value)];
+  if (!slot) {
+    slot = std::make_unique<hipStreamBatchMemOpParams>();
+    *slot = hipStreamBatchMemOpParams{};
+    if (is_wait) {
+      slot->waitValue.operation = hipStreamMemOpWaitValue64;
+      slot->waitValue.address = reinterpret_cast<hipDeviceptr_t>(addr);
+      slot->waitValue.value64 = value;
+      slot->waitValue.flags = hipStreamWaitValueGte;
+    } else {
+      slot->writeValue.operation = hipStreamMemOpWriteValue64;
+      slot->writeValue.address = reinterpret_cast<hipDeviceptr_t>(addr);
+      slot->writeValue.value64 = value;
+    }
+  }
+  return slot.get();
+}
+
 int memop_write(uintptr_t stream, uintptr_t addr, uint64_t value) {
-  return hipStreamWriteValue64(reinterpret_cast<hipStream_t>(stream),
-                               reinterpret_cast<void *>(addr), value, hipStreamWriteValueDefault);
+  const auto s = reinterpret_cast<hipStream_t>(stream);
+  if (stream_capturing(s) && !records_native_memops()) return add_capture_memop_node(s, memop_slot(false, addr, value), 1);
+  return hipStreamWriteValue64(s, reinterpret_cast<void *>(addr), value, hipStreamWriteValueDefault);
 }
 
 int memop_wait_geq(uintptr_t stream, uintptr_t addr, uint64_t value) {
-  return hipStreamWaitValue64(reinterpret_cast<hipStream_t>(stream),
-                              reinterpret_cast<void *>(addr), value, hipStreamWaitValueGte, UINT64_MAX);
+  const auto s = reinterpret_cast<hipStream_t>(stream);
+  if (stream_capturing(s) && !records_native_memops()) return add_capture_memop_node(s, memop_slot(true, addr, value), 1);
+  return hipStreamWaitValue64(s, reinterpret_cast<void *>(addr), value, hipStreamWaitValueGte, UINT64_MAX);
 }
 
 // Capability failures must not poison gating fallback or hide a caller's earlier error.

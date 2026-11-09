@@ -33,7 +33,7 @@ from freetoken.moe.offload_cache import iter_offload_moe_layers
 from freetoken.mm.config import ENCODER_SECTIONS
 from freetoken.models import create_model, load_weight
 from freetoken.models.weight import ftw_lacks_vision
-from freetoken.moe import is_offload_moe_strategy
+from freetoken.moe import cache_probe, is_offload_moe_strategy
 from freetoken.moe.expert_banks import attach_resident_banks, load_expert_banks, pin_probe_enabled
 from freetoken.moe.host_banks import PinFailed
 from freetoken.moe.locked_fetch import attach_locked_fetch, check_locked_fetch_config, locked_pool_tags, settle_banks, staging_reserve
@@ -41,7 +41,7 @@ from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cach
 from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, resolve_profile, split_slots, stage_floor
 from freetoken.utils import align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
 
-from .config import EngineConfig
+from .config import EngineConfig, in_tree_mtp
 from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
 from .sample import BatchSamplingArgs, Sampler
 from .spec_protocol import SpecRuntime
@@ -531,6 +531,8 @@ class ForwardOutput(NamedTuple):
 
 
 class Engine:
+    moe_offload_cache: OffloadMoeCache | None = None
+
     def __init__(self, config: EngineConfig):
         assert not torch.cuda.is_initialized()
         tp = ParallelGroup(rank=config.tp_info.rank, size=config.tp_info.size)
@@ -726,6 +728,11 @@ class Engine:
         if config.attention_backend.split(",")[0] == "triton":
             # Prefill runs on the first comma part; warm its autotune cache.
             self._warmup_prefill()
+        # the prefill chunk the scheduler may run; None keeps its configured budget
+        self.prefill_chunk_cap: int | None = None
+        want = int(getattr(config, "max_extend_tokens", 0) or 0)
+        if os.environ.get("FT_PREFILL_FIT", "0") == "1" and want > self._PREFILL_FIT_MIN:
+            self.prefill_chunk_cap = self._fit_prefill_chunk(want)
 
     def _place_experts(self, config: EngineConfig):
         """Place split routed experts (``moe/split_experts.py``) and record this rank's interval on ``ParallelState``."""
@@ -877,6 +884,7 @@ class Engine:
 
         cache_per_page, fixed_cache_size, page_tokens, min_reserve = self._pool_cls.kv_cost(config)
         fixed_cache_size += state_pool_bytes(config)  # sibling GDN state pool, engine-summed
+        fixed_cache_size += _prefill_reserve_bytes()
         spec_fixed, draft_page = self._spec_budget(config)
         fixed_cache_size += spec_fixed
         cache_per_page += draft_page
@@ -922,7 +930,12 @@ class Engine:
         check_locked_fetch_config(config)
         # --moe-cpu-layers auto without a manual pin budget: load unpinned, then pin layers until the driver refuses (settle_banks)
         # a model the CPU executor cannot serve takes the estimate path, which rejects it before the load when layers must lock
-        probe = pin_probe_enabled(config, mixed_formats=layer_methods is not None) and _cpu_moe_executor_viable(config.model_config)
+        # --moe-disk-tier keeps the experts in the checkpoint files: no host banks to pin or probe
+        probe = (
+            not config.moe_disk_tier
+            and pin_probe_enabled(config, mixed_formats=layer_methods is not None)
+            and _cpu_moe_executor_viable(config.model_config)
+        )
         if probe:
             from freetoken.moe.host_banks import HostResidency
 
@@ -931,10 +944,11 @@ class Engine:
         else:
             reserved = self._host_tables_bytes + staging_reserve(config, lambda: self._pinned_bank_bytes(config, method, layer_methods))
             cpu_layer_ids = _resolve_cpu_layers(config, num_moe_layers, reserved=reserved, method=method)
-            _check_pin_budget(
-                config, reserved=reserved, bank_bytes=lambda: self._pinned_bank_bytes(config, method, layer_methods),
-                hint=self.split_experts.pin_hint() if self.split_experts else None,
-            )
+            if not config.moe_disk_tier:
+                _check_pin_budget(
+                    config, reserved=reserved, bank_bytes=lambda: self._pinned_bank_bytes(config, method, layer_methods),
+                    hint=self.split_experts.pin_hint() if self.split_experts else None,
+                )
             decode_target, split_residency = self._residency_split(
                 config, cpu_layer_ids, method, capped=_pin_budget_bytes(reserved) is not None, layer_methods=layer_methods
             )
@@ -968,6 +982,7 @@ class Engine:
                         parallel=expert_parallel,
                         layer_residency=requested_residency,
                         layer_methods=layer_methods,
+                        on_disk=config.moe_disk_tier,
                     )
         except PinFailed as exc:
             hint = self.split_experts.pin_hint() if self.split_experts else _pin_hint(self._host_tables_bytes)
@@ -1005,12 +1020,14 @@ class Engine:
         # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's decode step
         pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
         size_cap = sum(p.max_num_slots for p in pools)
+        moe_budget = None  # bytes the resolved slot count was planned to fill
         if config.moe_cache_auto:
             # experts of several formats: the cache must still stage one whole layer of each through the shared bank bytes
             floor = stage_floor(layer_bank_bytes(slot_sources), pools, config.model_config.num_experts, self._moe_expert_counts)
             size, pages, overlap = self._resolve_auto_moe_cache_size(
                 config, banks, method, max_slots=size_cap, slot_sources=slot_sources, min_slots=floor
             )
+            moe_budget = size * expert_bytes_per_slot(slot_sources)
             object.__setattr__(config, "moe_cache_size", size)
             object.__setattr__(config, "moe_prefill_overlap", overlap)
             if config.num_page_override is None:
@@ -1028,6 +1045,7 @@ class Engine:
             )
         elif config.moe_cache_mem is not None:
             per_slot = expert_bytes_per_slot(slot_sources)
+            moe_budget = config.moe_cache_mem
             size = min(config.moe_cache_mem // per_slot, size_cap)
             # per_slot is a mean over layers, so with pools of different slot sizes the split can exceed the budget: shrink until it fits
             while size > 0 and self._moe_pool_bytes(split_slots(size, pools, self._moe_expert_counts)) > config.moe_cache_mem:
@@ -1096,6 +1114,8 @@ class Engine:
         cache.cpu_layer_ids = cpu_layer_ids
         if locked_fetch:
             cache.locked_hybrid = cpu_layer_ids
+        if banks.on_disk:
+            self._attach_disk_tier(config, cache)
         cache.set_bank_sources(
             banks.sources, layer_residency=banks.layer_residency, layer_tags=layer_tags, row_tail_bytes=banks.row_tail_bytes,
             source_runs=source_runs,
@@ -1103,8 +1123,7 @@ class Engine:
         cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
         # Must be set before CUDA graph capture so the (device-side) accumulation ops are
         # captured and re-run on every decode replay.
-        cache.collect_stats = config.moe_collect_stats
-        cache.collect_stats = config.moe_collect_stats or cache.stats_every > 0
+        cache.collect_stats = config.moe_collect_stats or cache.stats_every > 0 or cache_probe.enabled()
         layers = attach_offload_moe_cache(self.model, cache)
         assert len(layers) == config.model_config.num_moe_layers
         if cache.decode_target in ("cpu", "hybrid"):
@@ -1115,6 +1134,16 @@ class Engine:
             attach_locked_fetch(cache, config, staging, self._profile_layer_rows)
         self.moe_offload_cache = cache
         return cache
+    def _attach_disk_tier(self, config: EngineConfig, cache: OffloadMoeCache) -> None:
+        from freetoken.moe.disk_tier import GgufExpertStore
+
+        mc = config.model_config
+        host_bytes = config.moe_host_cache_mem
+        if host_bytes is None:
+            host_bytes = _mem_available_bytes() // 4
+            logger.info_rank0(f"--moe-disk-tier: host expert cache of {host_bytes / 2**30:.1f} GiB (a quarter of the available RAM; --moe-host-cache-mem sets it)")
+        min_slots = min(mc.num_experts, mc.num_experts_per_tok * config.max_running_req)
+        cache.attach_disk_tier(GgufExpertStore(config.model_path, mc.num_moe_layers), host_bytes, min_slots)
 
     def _pinned_bank_bytes(self, config: EngineConfig, method, layer_methods=None) -> int | None:
         """Host bytes of the expert banks this process pins. Split experts pin the whole bank they fetch from, their NUMA
@@ -1162,6 +1191,19 @@ class Engine:
             )
             object.__setattr__(config, "moe_prefill_overlap", False)
         return decode_target, split_residency
+
+    def _fit_moe_slots_to_budget(self, config: EngineConfig, pools: list, budget: int, size_cap: int) -> None:
+        """Re-size ``config.moe_cache_size`` so the split pools' real bytes fill ``budget``.
+
+        The planner divides the budget by the mean slot size over layers, which is exact only when each pool
+        gets slots in proportion to its layers; a use-weighted split gives the pools other bytes."""
+        from freetoken.engine.cache_budget import fit_slot_count
+
+        floor = max(sum(p.min_num_slots for p in pools), 2 * config.model_config.num_experts if config.moe_prefill_overlap else 0)
+        size = fit_slot_count(budget, min(floor, size_cap), size_cap, lambda n: self._moe_pool_bytes(split_slots(n, pools, self._moe_expert_counts)))
+        if size != config.moe_cache_size:
+            logger.info_rank0(f"MoE exact slot fit: moe_cache_size {config.moe_cache_size} -> {size} for {mem_GB(budget)}")
+            object.__setattr__(config, "moe_cache_size", size)
 
     def _moe_pool_bytes(self, pool_sizes: list[int]) -> int:
         return sum(s * self._moe_layer_slot_bytes[g[0]] for g, s in zip(self._moe_pool_groups, pool_sizes))
@@ -1558,6 +1600,11 @@ class Engine:
         fixed, per_token = self.spec.budget(config)
         return fixed, per_token * config.page_size
 
+    def raise_if_admission_failed(self) -> None:
+        """Surface a disk-tier admission that failed on the host thread inside a graph replay."""
+        if self.moe_offload_cache is not None:
+            self.moe_offload_cache.raise_admission_error()
+
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits."""
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
@@ -1571,6 +1618,7 @@ class Engine:
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
+        self.raise_if_admission_failed()
         if batch.mm_gather_plan:
             self._run_mm_encoder(batch)
         spec_prefill = self.spec is not None and batch.is_prefill
@@ -1589,7 +1637,93 @@ class Engine:
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+    def _dummy_prefill(self, length: int) -> None:
+        """One ``length``-token prefill forward on the dummy request's row (restored after), token id 0 throughout.
+
+        Token 0 routes to a handful of experts, so on a disk tier it reads little; the model's host context stages it like a real prefill."""
+        dummy_row = self.page_table[self.dummy_req.table_idx]
+        dummy_slot = int(dummy_row[0].item())
+        try:
+            dummy_row[:length] = torch.arange(length, dtype=torch.int32, device=self.device)
+            warm_req = Req(
+                input_ids=torch.zeros(length, dtype=torch.int32, device="cpu"),
+                table_idx=self.dummy_req.table_idx,
+                cached_len=0,
+                output_len=1,
+                uid=-1,
+                sampling_params=None,  # type: ignore[arg-type]
+                cache_handle=None,  # type: ignore[arg-type]
+            )
+            batch = Batch(reqs=[warm_req], phase="prefill")
+            batch.padded_reqs = batch.reqs
+            batch.input_ids = torch.zeros(length, dtype=torch.int32, device=self.device)
+            batch.positions = torch.arange(length, dtype=torch.int32, device=self.device)
+            if self.config.model_config.model_is_mrope:
+                batch.mrope_positions = batch.positions.unsqueeze(0).expand(3, -1).contiguous()
+            batch.out_loc = dummy_row[:length]
+            self.attn_backend.prepare_metadata(batch)
+            with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, False):
+                self.model.forward()
+        finally:
+            dummy_row.fill_(dummy_slot)
+            if self.moe_offload_cache is not None:
+                self.moe_offload_cache.reset()
+
+    # kept free at the chosen chunk: allocator fragmentation, library workspaces (hipBLASLt allocates its own), a request's own tensors
+    _PREFILL_FIT_SLACK = 128 << 20
+    _PREFILL_FIT_MIN = 256
+    _PREFILL_FIT_STEP = 128
+    _PREFILL_FIT_MARGIN = 1.2
+
+    @torch.inference_mode()
+    def _prefill_peak_bytes(self, length: int) -> int:
+        """Peak torch-allocated bytes a ``length``-token dummy prefill adds."""
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
+        base = torch.cuda.memory_allocated(self.device)
+        torch.cuda.reset_peak_memory_stats(self.device)
+        self._dummy_prefill(length)
+        torch.cuda.synchronize(self.device)
+        return torch.cuda.max_memory_allocated(self.device) - base
+
+    def _fit_prefill_chunk(self, want: int) -> int:
+        """The largest prefill chunk (at most ``want``, a multiple of 128) whose activations fit what is left after the caches,
+        the weights and the graphs (FT_PREFILL_FIT).
+
+        --moe-cache-auto fills VRAM to --memory-ratio and leaves the rest for graphs; nothing sized that against the prefill chunk,
+        so an 8192-token chunk OOMed in Flash-Next's first GDN layer. OOM cannot be probed for (hipBLASLt aborts the process on
+        its own workspace allocation failure), so dummy prefills of 256 up to 2048 tokens, each only while its predicted peak is
+        under half the free memory, measure the activation slope and the chunk is extrapolated from the last two with a margin
+        (from 256/512 alone the slope came out ~25% low against a 7k-token chunk: GDN's chunked intermediates grow faster)."""
+        lo = self._PREFILL_FIT_MIN
+        free, _total = torch.cuda.mem_get_info(self.device)
+        peaks: list[tuple[int, int]] = []
+        for n in (lo, 2 * lo, 1024, 2048):
+            if n > want:
+                break
+            if len(peaks) >= 2:
+                (n1, p1), (n2, p2) = peaks[-2:]
+                if self._PREFILL_FIT_SLACK + p2 + (p2 - p1) / (n2 - n1) * (n - n2) > free / 2:
+                    break
+            peaks.append((n, self._prefill_peak_bytes(n)))
+        if len(peaks) < 2:
+            return lo
+        (n1, p1), (n2, p2) = peaks[-2:]
+        per_token = max(1, int((p2 - p1) / (n2 - n1) * self._PREFILL_FIT_MARGIN))
+        fixed = max(0, p2 - per_token * n2)
+        torch.cuda.empty_cache()
+        free, _total = torch.cuda.mem_get_info(self.device)
+        usable = free - self._PREFILL_FIT_SLACK - fixed
+        if not _expandable_segments():
+            # the caching allocator keeps freed blocks of other sizes reserved: a 32k-token prompt's 8k chunk on Flash-Next found
+            # 356 MiB free with ~1.5 GiB reserved unused and could not place an 800 MiB MMQ scratch
+            usable //= 2
+        chunk = max(lo, min(want, int(usable // per_token) // self._PREFILL_FIT_STEP * self._PREFILL_FIT_STEP))
+        logger.info_rank0(
+            f"FT_PREFILL_FIT: prefill chunks of {chunk} tokens fit the activation headroom (asked {want}): "
+            f"{per_token / 1024:.0f} KiB/token + {fixed / 2**20:.0f} MiB, {free / 2**20:.0f} MiB free"
+        )
+        return chunk
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:
@@ -1610,41 +1744,11 @@ class Engine:
         if not warmup_lens:
             return
 
-        dummy_row = self.page_table[self.dummy_req.table_idx]
-        dummy_slot = int(dummy_row[0].item())
         started = torch.cuda.Event(enable_timing=True)
         ended = torch.cuda.Event(enable_timing=True)
         started.record(self.stream)
-        try:
-            for length in warmup_lens:
-                dummy_row[:length] = torch.arange(
-                    length, dtype=torch.int32, device=self.device
-                )
-                warm_req = Req(
-                    input_ids=torch.zeros(length, dtype=torch.int32, device="cpu"),
-                    table_idx=self.dummy_req.table_idx,
-                    cached_len=0,
-                    output_len=1,
-                    uid=-1,
-                    sampling_params=None,  # type: ignore[arg-type]
-                    cache_handle=None,  # type: ignore[arg-type]
-                )
-                batch = Batch(reqs=[warm_req], phase="prefill")
-                batch.padded_reqs = batch.reqs
-                batch.input_ids = torch.zeros(length, dtype=torch.int32, device=self.device)
-                batch.positions = torch.arange(length, dtype=torch.int32, device=self.device)
-                if self.config.model_config.model_is_mrope:
-                    batch.mrope_positions = (
-                        batch.positions.unsqueeze(0).expand(3, -1).contiguous()
-                    )
-                batch.out_loc = dummy_row[:length]
-                self.attn_backend.prepare_metadata(batch)
-                with self.ctx.forward_batch(batch):
-                    self.model.forward()
-        finally:
-            dummy_row.fill_(dummy_slot)
-            if self.moe_offload_cache is not None:
-                self.moe_offload_cache.reset()
+        for length in warmup_lens:
+            self._dummy_prefill(length)
         ended.record(self.stream)
         torch.cuda.synchronize(self.device)
         logger.info_rank0(
@@ -1695,6 +1799,23 @@ def _fused_resident_ok(model_config) -> bool:
     if getattr(model_config, "expert_quant", "none") not in _RESIDENT_EXPERT_QUANTS:
         return False
     return getattr(model_config, "moe_weight_format", None) in (None, "bf16", "mxfp4")
+
+
+def _expandable_segments() -> bool:
+    """Whether the CUDA allocator runs with expandable segments (_ensure_expandable_segments' choice, or the user's)."""
+    conf = (os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or "").lower()
+    if conf:
+        return "expandable_segments:true" in conf
+    return not torch.version.hip
+
+
+def _prefill_reserve_bytes() -> int:
+    """VRAM --moe-cache-auto keeps out of the caches for prefill activations (FT_PREFILL_RESERVE_MB, default 0).
+
+    The (1 - memory_ratio) headroom is sized for CUDA graphs, not for a prefill chunk. On a disk tier every chunk re-streams the experts
+    it routes to, so the chunk size is the prefill speed: on the RX 6800 (Qwen3.8-Flash-Next, 7.5k-token prompt) 0 MB gave 384-token
+    chunks at 36 tok/s, 512 MB 2432 at 93, 2 GB 8192 at 134, decode unchanged."""
+    return int(os.environ.get("FT_PREFILL_RESERVE_MB", "0") or 0) << 20
 
 
 def _ensure_expandable_segments() -> None:
@@ -1911,6 +2032,17 @@ def _cpu_moe_executor_viable(model_config) -> bool:
     return fmt == "mxfp4" or fmt in _cpu_moe.weight_formats()
 
 
+def _mem_available_bytes() -> int:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 8 << 30
+
+
 def _pin_budget_bytes(reserved: int = 0) -> int | None:
     """Bytes this process can still safely cudaHostRegister, or None when the platform does not cap pinning (plain Linux).
 
@@ -1997,6 +2129,8 @@ _DENSE_MOE_SETTINGS = {
     "moe_prefill_overlap": True,
     "moe_prefill_hit_d2d": False,
     "expert_load": "auto",
+    "moe_disk_tier": False,
+    "moe_host_cache_mem": None,
 }
 
 

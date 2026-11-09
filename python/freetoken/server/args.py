@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
@@ -124,6 +125,24 @@ def _json_object(text: str) -> dict:
     return value
 
 
+def _gpu_lacks_bf16_hardware() -> bool:
+    """True on a GPU where bf16 exists only in software.
+
+    RDNA1/RDNA2 (gfx10xx) have no bf16 ALU -- no conversion, no dot, no packed math. Nothing
+    announces this: torch reports bf16 as available and every kernel compiles and is correct;
+    the compiler just open-codes each bf16 operation. On an RX 6800 (gfx1030) that cost ~4.8x
+    end to end serving Qwen3.6-35B-A3B (5.1 tok/s in bf16 against 24.1 in fp16) and ~4.4x on
+    Qwen3.8-Flash-Next (4.1 against 18.2). gfx11/gfx12 and gfx90a+ have the instructions.
+    """
+    if getattr(torch.version, "hip", None) is None:
+        return False
+    try:
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    except Exception:
+        return False
+    return re.fullmatch(r"gfx10\d\d", arch) is not None
+
+
 def parse_args(
     args: List[str],
     run_shell: bool = False,
@@ -140,6 +159,7 @@ def parse_args(
     """
     from freetoken.attention import validate_attn_backend
     from freetoken.kvcache import SUPPORTED_CACHE_MANAGER
+    from freetoken.engine.config import IN_TREE_KV_DTYPES
     from freetoken.kvcache.format import KV_FORMATS, NONE
     from freetoken.moe import MOE_STRATEGIES
     from freetoken.moe.pool_policy import SCOPES
@@ -1046,7 +1066,22 @@ def parse_args(
             "--moe-cache-size > 2 * num_experts."
         ),
     )
-
+    parser.add_argument(
+        "--moe-disk-tier",
+        action="store_true",
+        default=ServerArgs.moe_disk_tier,
+        help=(
+            "GGUF only, --moe-strategy offload: keep the routed experts in the GGUF files and read them on demand into a bounded "
+            "pinned host cache (--moe-host-cache-mem) instead of loading every expert into host RAM, for models bigger than RAM. "
+            "Decode runs without CUDA graphs and prefill without overlap."
+        ),
+    )
+    parser.add_argument(
+        "--moe-host-cache-mem",
+        type=_parse_mem_size,
+        default=ServerArgs.moe_host_cache_mem,
+        help="Pinned host RAM for the --moe-disk-tier expert cache, e.g. 8GiB (default: a quarter of the available RAM).",
+    )
     parser.add_argument(
         "--speculative-algorithm",
         "--spec-algo",
@@ -1215,6 +1250,14 @@ def parse_args(
             cfg.get("torch_dtype") or cfg.get("dtype")
             or text_cfg.get("torch_dtype") or text_cfg.get("dtype") or "bfloat16"
         )
+        # Only "auto" is redirected: an explicit --dtype bfloat16 is still honored, the escape
+        # hatch for a checkpoint that needs bf16's exponent range.
+        if dtype_str == "bfloat16" and _gpu_lacks_bf16_hardware():
+            init_logger(__name__).warning(
+                "This GPU has no bf16 hardware, so bf16 would run emulated (~4-5x slower). "
+                "Resolving --dtype auto to float16; pass --dtype bfloat16 to override."
+            )
+            dtype_str = "float16"
 
     DTYPE_MAP = {
         "float16": torch.float16,

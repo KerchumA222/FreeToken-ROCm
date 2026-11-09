@@ -6,7 +6,7 @@ measured quantities, so it is unit-testable without a device.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from freetoken.utils import div_ceil
 
@@ -38,6 +38,19 @@ def expert_bytes_per_slot(sources: dict[str, "list[torch.Tensor]"]) -> int:
     """Bytes one expert slot occupies on GPU, rounded up to the mean over layers when their bank layouts differ."""
     per_layer = layer_slot_bytes(sources)
     return -(-sum(per_layer) // len(per_layer))
+
+
+def fit_slot_count(budget_bytes: int, lo: int, hi: int, bytes_of: "Callable[[int], int]") -> int:
+    """The largest slot count in ``[lo, hi]`` whose ``bytes_of(count)`` fits ``budget_bytes``, else ``lo``.
+
+    ``bytes_of`` must not decrease as the count grows (a pool split hands out one more slot at a time)."""
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if bytes_of(mid) <= budget_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
 
 
 def net_cache_budget_bytes(

@@ -8,6 +8,7 @@ Image-span tokens select experts using the checkpoint's separate ``bias_vl``.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -15,6 +16,9 @@ from freetoken.kernel.triton.dsv4.bf16_linear import bf16_linear_fp32
 from freetoken.kernel.triton.dsv4.router import router_select
 from freetoken.kernel.triton.dsv4.swiglu import fused_swiglu
 from freetoken.layers import BaseOP, LinearReplicated, make_moe_layer
+from freetoken.moe.offload_cache import prefetch_spec
+
+from freetoken.core import get_global_ctx
 
 from .args import DeepseekV41Args
 
@@ -22,6 +26,12 @@ if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
 TopK = Tuple[torch.Tensor, torch.Tensor]
+_PREFETCH_STATS = os.environ.get("FT_PREFETCH_STATS") == "1"
+_PREFETCH = prefetch_spec()
+_STATS: dict = {"pending": {}, "tot": {}, "steps": 0}
+_WIDTHS = tuple(int(w) for w in os.environ.get("FT_PREFETCH_WIDTHS", "2,4,6,8,12").split(","))
+# layer id -> MoE block, for the lookahead: kept out of the modules themselves, whose child discovery would follow references between layers
+_MOE_BY_LAYER: dict = {}
 
 
 class Router(BaseOP):
@@ -63,6 +73,8 @@ class MoE(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         args: DeepseekV41Args = config.dsv41_args
         self.dim = args.dim
+        self.layer_id = layer_id
+        _MOE_BY_LAYER[layer_id] = self
         self.gate = Router(args)
         self.shared_experts = SharedExpert(args, quant_config=config.quant, prefix=f"{prefix}.shared_experts")
         # every layer is MoE: the offload cache indexes experts by layer id directly
@@ -80,11 +92,82 @@ class MoE(BaseOP):
         shape = x.shape
         x = x.view(-1, self.dim)
         weights, indices = self.gate.forward(x, image_mask=image_mask)
+        gp = getattr(self.experts.offload_cache, "_gp", None)
         # the shared expert runs before the routed experts (same stream, so it does not overlap the
         # hybrid decode's CPU work, whose submit follows it -- reordering that is follow-up work)
         shared = self.shared_experts.forward(x)
         routed = self.experts.routed_forward(x, weights, indices)
         return (routed + shared).view(shape)
+
+    def _predict_lookahead(self, x: torch.Tensor) -> None:
+        """FT_PREFETCH=D,K: run the next D layers' routers on this layer's hidden state, as a guess of their experts, and hand the K best
+        of each (and how many the host tier does not hold) to the cache, which has the tier read them ahead of the layers that need them."""
+        from freetoken.moe.route_bias import selection_bias
+
+        cache = self.experts.offload_cache
+        tier = getattr(cache, "host_tier", None)
+        if tier is None:
+            return
+        depth, width = _PREFETCH
+        depth = min(depth, len(tier.layer_layout) - 1 - self.layer_id)
+        if depth <= 0 or any(self.layer_id + d not in _MOE_BY_LAYER for d in range(1, depth + 1)):
+            return
+        rows, pending = [], None
+        for d in range(1, depth + 1):
+            nxt = _MOE_BY_LAYER[self.layer_id + d]
+            sel = torch.sqrt(torch.nn.functional.softplus(bf16_linear_fp32(x, nxt.gate.weight))) + nxt.gate.bias
+            bias = selection_bias(nxt.experts, 1, x.device)
+            if bias is not None:
+                sel = sel + bias
+            ids = torch.topk(sel.view(-1), width).indices
+            rows.append(ids.to(torch.int32))
+            absent = (~tier.held[self.layer_id + d].to(x.device, non_blocking=True))[ids].sum()
+            pending = absent if pending is None else pending + absent
+        cache.set_lookahead(self.layer_id, torch.stack(rows), pending.to(torch.int64).view(1))
+
+    def _prefetch_stats(self, x: torch.Tensor, indices: torch.Tensor) -> None:
+        """FT_PREFETCH_STATS: how well this layer's hidden state predicts the experts layers L+1..L+3 pick, scored against
+        the experts that really were missing from the host pool when those layers ran."""
+        from freetoken.moe.route_bias import selection_bias
+
+        tier = getattr(self.experts.offload_cache, "host_tier", None)
+        if tier is None:
+            return
+        layer = self.layer_id
+        actual = set(indices.view(-1).tolist())
+        resident = tier.resident[layer]
+        host_miss = {e for e in actual if not bool(resident[e])}
+        slots = self.experts.offload_cache.slot_for_id[layer].cpu().tolist()
+        gpu_res = {e for e, slot in enumerate(slots) if slot >= 0}
+        gpu_miss = actual - gpu_res
+        for d, ranked in _STATS["pending"].pop(layer, {}).items():
+            for width in _WIDTHS:
+                top = set(ranked[:width])
+                tot = _STATS["tot"].setdefault((d, width), [0, 0, 0, 0, 0, 0, 0, 0])
+                tot[0] += len(actual)
+                tot[1] += len(host_miss)
+                tot[2] += len(top & actual)
+                tot[3] += len(top & host_miss)
+                useful = top & gpu_miss
+                tot[4] += len(gpu_miss)
+                tot[5] += len(top - gpu_res)
+                tot[6] += len(useful)
+                tot[7] += sum(1 for e in useful if bool(resident[e]))
+        for d in range(1, 4):
+            nxt = _MOE_BY_LAYER.get(layer + d)
+            if nxt is None:
+                break
+            scores = bf16_linear_fp32(x, nxt.gate.weight)
+            sel = torch.sqrt(torch.nn.functional.softplus(scores)) + nxt.gate.bias
+            bias = selection_bias(nxt.experts, 1, x.device)
+            if bias is not None:
+                sel = sel + bias
+            _STATS["pending"].setdefault(nxt.layer_id, {})[d] = torch.topk(sel.view(-1), max(_WIDTHS)).indices.tolist()
+        if layer + 1 not in _MOE_BY_LAYER:  # the last layer closes a decode step
+            _STATS["steps"] += 1
+            if _STATS["steps"] % 16 == 0:
+                for (d, width), (na, nm, ni, nc, ng, nt, nu, nh) in sorted(_STATS["tot"].items()):
+                    print(f"PREFETCH_STATS d={d} width={width} gpu_miss={ng} transfers={nt} useful={nu} ({100 * nu / max(ng, 1):.0f}% of gpu misses, precision {100 * nu / max(nt, 1):.0f}%) useful_in_host_pool={nh} ({100 * nh / max(nu, 1):.0f}%) | host_miss={nm} covered={nc}", flush=True)
 
 
 __all__ = ["MoE", "Router", "SharedExpert"]

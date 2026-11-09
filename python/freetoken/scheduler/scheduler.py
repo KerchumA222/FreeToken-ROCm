@@ -151,6 +151,9 @@ class Scheduler(SchedulerIOMixin):
         self.prefill_budget = (
             min(config.max_extend_tokens, _chunk_cap) if _chunk_cap else config.max_extend_tokens
         )
+        # ...and by what the engine measured fits its activation headroom (FT_PREFILL_FIT)
+        if getattr(self.engine, "prefill_chunk_cap", None):
+            self.prefill_budget = min(self.prefill_budget, self.engine.prefill_chunk_cap)
         self.config = config
         self.gpu_mem_reserved = 0
         self.gpu_mem_read_at = float("-inf")
@@ -221,6 +224,8 @@ class Scheduler(SchedulerIOMixin):
             min(self.config.max_extend_tokens, _chunk_cap)
             if _chunk_cap else self.config.max_extend_tokens
         )
+        if getattr(self.engine, "prefill_chunk_cap", None):
+            self.prefill_budget = min(self.prefill_budget, self.engine.prefill_chunk_cap)
         if self.config.tp_info.size > 1:
             self.sync_all_ranks()
 
@@ -340,6 +345,7 @@ class Scheduler(SchedulerIOMixin):
         batch, output = last_data[0].batch, last_data[1]
         _, next_tokens_cpu, copy_done = output[:3]
         copy_done.synchronize()
+        self.engine.raise_if_admission_failed()
         # tokens are on the host from here: the per-request timings' token stamps
         now = time.perf_counter()
         reply: List[DetokenizeMsg] = []
@@ -721,6 +727,12 @@ class Scheduler(SchedulerIOMixin):
         # page_table[req.table_idx], so free the table entry after).
         self.cache_manager.cache_req(req, finished=True)
         self.table_manager.free(req.table_idx)
+        # unit tests drive these methods on scheduler stubs without the drafters
+        dflash, mtp = getattr(self, "_dflash", None), getattr(self, "_mtp", None)
+        if dflash is not None:
+            dflash.clear(req)
+        if mtp is not None and hasattr(mtp, "clear"):
+            mtp.clear(req)
         req.table_idx = -1
 
     def _reply_rebuild(self, request_id: str, status: str, error: str | None = None) -> None:
@@ -978,6 +990,10 @@ class Scheduler(SchedulerIOMixin):
         )
         if batch is None:
             return None
+        dflash = getattr(self, "_dflash", None)
+        if getattr(self, "_mtp", None) is not None or dflash is not None:
+            if dflash is not None:
+                batch.dflash_layer_ids = dflash.target_layers
         forward_input = self._prepare_batch(batch)
         self._report_prompt_admissions(batch)
         return forward_input
