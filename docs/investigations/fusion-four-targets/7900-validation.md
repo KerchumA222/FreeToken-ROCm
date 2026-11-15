@@ -41,3 +41,28 @@ The measurement completed successfully. Raw microseconds for native, Triton,
 and ggml are saved in `7900-packed.json`. No tuning entries or serving defaults
 were changed. Repeat timing and model-shaped projections are needed before
 selecting a production schedule.
+
+
+## Requantization, PLE and scatter-add follow-up
+
+The newly added features were checked separately: 33 passed, 4 skipped with
+`tests/fusion/test_fusion_coverage.py tests/layers/test_gguf_requant.py
+ tests/models/qwen4_exp/test_ple.py` (`7900-followup.log`). The skips require
+other hardware/checkpoints; the PLE tracked-snapshot regression passed.
+
+Review found that hashing sampled rows for the requant cache allowed edits in
+unsampled rows to reuse stale weights. A regression changing row 1 of a
+256-row matrix failed before the fix. The key now hashes every packed byte
+in approximately 8 MiB chunks, bounding host staging memory. This adds a
+full GPU-to-host read at load time and invalidates the old sampled keys;
+steady-state inference does not hash tensors. Validation after the fix:
+local 3 passed / 1 GPU skip; XTX 4 passed (`7900-requant-cache.log`).
+
+`benchmarks/fusion_accumulate.py --tokens 128 512 2048` completed on the XTX
+(`7900-accumulate.log`), with 10 routes/token and hidden width 2560. Generated
+fixed-point results were identical across six repeats at each size. They
+matched the fp64 oracle rounded to fp16 at 128 and 512 tokens; at 2048 the
+reported differing fraction rounded to 0.00%, but the maximum difference was
+one fp16 step. This supports determinism for these cases, not arbitrary-input
+exactness. Documentation now states quantization and signed-range limits.
+No inference model uses this accumulating scatter path yet.

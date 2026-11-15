@@ -205,9 +205,38 @@ RX 7900 XTX.
   lean harder on the learned slots.
 - Drafts that need a confidence (`FREETOKEN_SPEC_DRAFT_MIN_P`) still use the target's head.
 - A tied LM head, or one split into several packed segments, keeps the target's head.
+
+## Requantizing the dense projections at load (2026-11-15)
+
+`FT_GGUF_REQUANT=q6_k:iq4_nl` serves every packed linear of the first format from a copy in the second, made on the GPU when
+the model loads and kept on disk (`layers/quantization/requant.py`, `FT_REQUANT_CACHE`). `FT_GGUF_REQUANT_MIN_MB` (default 4)
+skips small matrices and `FT_GGUF_REQUANT_HEAD=1` includes the output head. Targets are `iq4_nl`, `q4_0` and `q2_0`; the IQ4_NL
+quantizer searches a scale of either sign per block and refines it by least squares (7.3% relative error on Gaussian weights
+against 8.6% for Q4_0 at the same 4.5 bits). For this model the first load requantizes 76 tensors into 857 MB of cache.
+
+It works, and it is not worth turning on for this model (`dense-requant-rx6800.json`; draft head on in every arm, 16 prompts,
+fidelity is how much of the baseline's next characters a greedy window reproduces, 160 windows):
+
+| arm | greedy | sampled | drafts accepted | tokens per step | fidelity | exact windows | QA |
+|---|---:|---:|---:|---:|---:|---:|---|
+| baseline | 57.7 | 53.4 | 0.683 | 3.02 | 0.793 | 0.681 | 20/20 |
+| Q6_K to IQ4_NL | 58.0 | 52.7 | 0.650 | 2.90 | 0.771 | 0.619 | 20/20 |
+| Q6_K and Q5_K to IQ4_NL | 56.3 | 52.0 | 0.631 | 2.86 | 0.756 | 0.606 | 20/20 |
+| baseline again | 57.1 | 53.3 | 0.660 | 2.95 | 0.781 | 0.662 | 20/20 |
+
+An earlier pass of the first two arms gave the same picture (58.5 / 53.5 against 57.3 / 52.1, fidelity 0.823 against 0.746).
+
 **Correction (same day).** Tok/s is the wrong comparison for these arms. Requantizing changes the greedy text, and a later
 test showed draft acceptance moves by about 0.03 from a rounding-level change alone (`fusion-performance-gap.md`), which is the
 size of the drop here. On time per verify step the arms read: baseline 52.4 and 51.6 ms, Q6_K to IQ4_NL 50.0 ms, Q6_K and Q5_K
 to IQ4_NL 50.8 ms. So the step is 2 to 4% shorter, and whether acceptance really falls is not established by these runs. The
 fidelity drop stands. The points below were written before that and overstate the acceptance cost.
 
+- The step does get shorter, by about 1 ms of 51: the bandwidth saving is real.
+- Draft acceptance falls by three to five points, because the MTP head was trained against the original weights and the
+  requantized model's choices drift from what it predicts. That gives the saving back.
+- Fidelity moves from the baseline's own 0.78 to 0.82 down to 0.75 to 0.77: small, but outside the baseline's repeat range, and
+  in the wrong direction for no speed.
+
+The file's own quantizer already spent 6 bits where it judged them needed. A blunt requantization undoes that for a 2% shorter
+step. The mechanism stays, off by default, for a model whose dense weights are stored wider than they need to be (Q8_0, F16).
