@@ -136,6 +136,9 @@ def head_quant_config(source: MtpSource, spec: "ModelSpec"):
 class MtpDrafter:
     """The draft head of a running engine, its hidden store, and the per-step head work."""
 
+    draft_head = None  # speculative/draft_head.py: a cheaper head for drafts, and its diagnostics
+    draft_shadow = None
+
     def __init__(self, config: "EngineConfig", model, *, device: torch.device, page_table_ref):
         from freetoken.distributed import get_tp_info
         from freetoken.layers.quantization import finalize_quant
@@ -211,6 +214,7 @@ class MtpDrafter:
             raise ValueError(f"{self.source.path}: unexpected MTP token tensors {extra[:8]}")
         self._page_table = page_table_ref
         self.store: torch.Tensor | None = None
+        self.draft_head, self.draft_shadow = self._build_draft_heads()
         logger.info_rank0(
             f"MTP draft head: block {self.source.block} of {self.source.path} as layer {self.layer_id}, "
             f"{num_dense} dense tensors, up to {self.depth} drafts per step"
@@ -236,13 +240,24 @@ class MtpDrafter:
             return lm.tied_embedding.quant_method.logits(lm.tied_embedding, x, lm.bias)
         return lm.quant_method.apply(lm, x)
 
+    def _build_draft_heads(self):
+        """``(cheaper draft head or None, shadow diagnostics or None)`` from FT_MTP_DRAFT_HEAD / FT_MTP_DRAFT_SHADOW (speculative/draft_head.py)."""
+        import os
+
+        spec, shadow_path = os.environ.get("FT_MTP_DRAFT_HEAD"), os.environ.get("FT_MTP_DRAFT_SHADOW")
+        if not spec and not shadow_path:
+            return None, None
     def _draft(self, out: torch.Tensor, with_conf: bool) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The head's greedy draft at each row and, when asked, its softmax probability at temperature 1."""
+        if self.draft_head is not None and not with_conf and self.draft_shadow is None:
+            return self.draft_head.tokens(out), None
         if self.draft_head is not None and with_conf and self.draft_shadow is None and ENV.SPEC_DRAFT_MIN_P.value is None:
             # FREETOKEN_SPEC_LAST_MIN_P: the probability within the shortlist, from the logits the draft is picked from
             return self.draft_head.tokens_and_conf(out)
         logits = self.logits(out)
         token = logits.argmax(dim=-1).to(torch.int32)
+        if self.draft_shadow is not None:
+            self.draft_shadow.observe(out, token)
         if not with_conf:
             return token, None
         logits = logits.float()
@@ -251,6 +266,10 @@ class MtpDrafter:
     def _head(self, hidden: torch.Tensor, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(LM-head input, state for the next chained step) at every row."""
         embed = self.embed.forward(tokens.to(torch.int64))
+        if self.draft_head is not None:  # a learning shortlist keeps a slot for every token the head is fed
+            self.draft_head.observe(tokens)
+        if self.draft_shadow is not None:
+            self.draft_shadow.learn(tokens)
         forward_chain = getattr(self.head, "forward_chain", None)
         if forward_chain is not None:
             return forward_chain(hidden, embed)
