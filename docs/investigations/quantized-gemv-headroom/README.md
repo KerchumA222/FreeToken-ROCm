@@ -92,6 +92,119 @@ The step is bandwidth-bound on packed weight bytes, so the levers are bytes, not
   A smaller draft-only head (a lower-bit copy, or a vocabulary shortlist) attacks that directly; a wrong draft only costs
   acceptance, not correctness.
 - **Expert bytes.** Already the target of route skip and the residency work.
+
+
+## A cheaper head for drafts (2026-11-15)
+
+A draft only has to guess the target's next token, and the target's LM head is the most expensive kernel of a draft step:
+1,053 us to read 521 MB of Q6_K and pick one token, about three times per step at depth 3. `speculative/draft_head.py` gives
+drafts their own head, selected by `FT_MTP_DRAFT_HEAD`. Verification still uses the target's head, so only acceptance can
+change, never the output distribution. Everything is off by default.
+
+### What a draft head costs (RX 6800, one row)
+
+| head | size | time |
+|---|---:|---:|
+| target, Q6_K, full vocabulary | 521 MB | 1,053 us |
+| requantized Q4_0 | 358 MB | 724 us |
+| requantized Q2_0 (symmetric) | 179 MB | 436 us |
+| shortlist of 65,536 tokens, Q6_K rows | 138 MB | 163 us |
+| shortlist of 32,768 | 69 MB | 80 us |
+| shortlist of 16,384 | 34 MB | 46 us |
+
+A shortlist is a row gather of the packed matrix, so it needs no requantization and its logits are exact for the tokens it
+keeps. Past about 138 MB the time jumps (131,072 rows: 562 us), so the useful sizes are below that.
+
+### How often a cheaper head drafts the same token
+
+Shadow runs: the server drafts with the target's head while candidates run beside it on the same hidden states
+(`FT_MTP_DRAFT_SHADOW`), about 7,000 drafts over 16 generations and the QA set.
+
+| head | same draft as the target's head |
+|---|---:|
+| Q4_0 | 95.8% |
+| Q2_0 | 82.6% |
+| first 32,768 token ids | 93.5% |
+| first 65,536 token ids | 97.4% |
+| 4,096 fixed + 4,096 learned | 93.4% |
+| 16,384 fixed + 4,096 learned | 96.6% |
+| 32,768 fixed + 8,192 learned | 98.4% |
+| 32,768 fixed + 32,768 learned | 99.3% |
+| 65,536 fixed + 16,384 learned | 99.6% |
+| 98,304 fixed + 8,192 learned | 99.8% |
+
+Three things came out of this:
+
+- **Token id order is as good a starting shortlist as a corpus ranking.** A ranking built from 40 MB of code and docs
+  (`benchmarks/mtp_draft_rank.py`) covered 93.4% at 32,768 tokens; the first 32,768 ids covered 92.4% to 93.5%. BPE ids are
+  roughly frequency ordered, so no ranking file is needed (`FT_MTP_DRAFT_RANK` still accepts one).
+- **The misses are topic words** (`debounce`, `market`, `Vec`): rare in general, frequent in this conversation. So the
+  shortlist learns: `top<N>+<D>` keeps N fixed tokens and D slots refilled, oldest first, with every token the draft head is
+  fed, which is every prompt token and every generated one. One single-program kernel does the update per call.
+- **A miss cannot be predicted from the shortlist's own confidence.** Falling back to the full head on the least confident
+  10% of drafts would catch only about 40% of the misses (by lead over the runner-up or by the best logit), so there is no
+  cheap two-stage scheme; a larger shortlist is the way to raise agreement.
+
+### Serving results
+
+`benchmarks/mtp_draft_serve.py`: a fresh server per arm, 16 prompts of 200 tokens greedy and again at temperature 0.7, then
+20 QA checks; MTP depth 3. Tok/s is the mean over the prompts.
+
+RX 6800 (`draft-confirm-rx6800.json`):
+
+| arm | greedy | sampled | drafts accepted | tokens per step | QA |
+|---|---:|---:|---:|---:|---|
+| baseline | 54.6 | 50.7 | 0.640 | 2.91 | 20/20 |
+| 65,536 + 16,384 learned | 58.5 | 53.5 | 0.653 | 2.95 | 20/20 |
+| Q4_0 | 54.1 | 51.1 | 0.622 | 2.86 | 20/20 |
+| baseline again | 54.6 | 50.6 | 0.640 | 2.91 | 20/20 |
+| 65,536 + 16,384 learned again | 58.5 | 53.4 | 0.653 | 2.95 | 20/20 |
+
+The shortlist is +7.1% greedy and +5.5% sampled, and both repeats agree to 0.1 tok/s. Acceptance did not fall; it rose
+slightly, which a shortlist can do when the full head's draft would have been a rare token the target does not pick.
+
+RX 7900 XTX under WSL (`draft-confirm-rx7900xtx.json`; this box is disk bound, host-tier miss rate about 0.3, so a step is
+longer and the head is a smaller share of it):
+
+| arm | greedy | sampled | drafts accepted | QA |
+|---|---:|---:|---:|---|
+| baseline | 38.6 | 37.1 | 0.649 | 20/20 |
+| 65,536 + 16,384 learned | 40.0 | 39.3 | 0.646 | 20/20 |
+| Q4_0 | 38.1 | 36.8 | 0.645 | 20/20 |
+| baseline again | 38.8 | 36.8 | 0.649 | 20/20 |
+| 65,536 + 16,384 learned again | 38.7 | 37.9 | 0.646 | 20/20 |
+
+Here the two shortlist arms disagree with each other by more than the effect (+3.6% and -0.3% greedy, +6% and +3% sampled),
+so on this machine the result is "no loss, probably a small gain".
+
+Earlier, smaller runs on the RX 6800 (`draft-head-ab.json`, `draft-shortlist-ab.json`, 8 prompts) show the trade-off across
+sizes: 32,768 + 8,192 gave 56.3 greedy with acceptance down to 0.610, and Q2_0 lost on both (52.1 / 48.6, acceptance 0.552).
+Those shortlist arms predate the fix to bulk slot updates described below.
+
+### Requantizing at load
+
+`q4_0` and `q2_0` are made from the model's own head at load, on the GPU, a chunk of rows at a time, and kept on disk
+(`FT_MTP_DRAFT_CACHE`, default `~/.cache/freetoken/draft_head`, keyed by the tensor's shape, types and sampled bytes). For this
+head the first load takes 0.8 s (Q4_0) or 2.0 s (Q2_0, which searches a scale per block) and later loads 0.1 s. So the
+mechanism is cheap and works with any GGUF, but for a draft head it does not pay: Q4_0 saves 0.3 ms a call and gives back the
+same in rejected drafts, and Q2_0 loses more acceptance than it saves. The bandwidth saved by fewer bits is much smaller than
+the bandwidth saved by fewer rows.
+
+### Correctness of the learned slots
+
+A review found that the first, tensor-based bulk update could give one token two slots and leave stale reverse mappings when
+evictions collided. Updates are now ordered: one single-program kernel per 64 tokens on the GPU, the same sequential rule on
+the CPU. The invariant, checked by the tests after every update, is distinct shortlist ids, reciprocal slot mappings, and
+packed rows identical to the source rows. `tests/speculative/test_draft_head.py` passes on the RX 6800 (11 tests) and the
+RX 7900 XTX.
+
+### Not done
+
+- It is not on by default. `FT_MTP_DRAFT_HEAD=top65536+16384` is the setting measured above.
+- The shortlist was measured on coding and English prose. Other languages spread their tokens over higher ids and would
+  lean harder on the learned slots.
+- Drafts that need a confidence (`FREETOKEN_SPEC_DRAFT_MIN_P`) still use the target's head.
+- A tied LM head, or one split into several packed segments, keeps the target's head.
 **Correction (same day).** Tok/s is the wrong comparison for these arms. Requantizing changes the greedy text, and a later
 test showed draft acceptance moves by about 0.03 from a rounding-level change alone (`fusion-performance-gap.md`), which is the
 size of the drop here. On time per verify step the arms read: baseline 52.4 and 51.6 ms, Q6_K to IQ4_NL 50.0 ms, Q6_K and Q5_K

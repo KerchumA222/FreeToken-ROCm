@@ -2,7 +2,8 @@
 
 This report separates implemented capabilities from what was validated on the
 RX 6800. The RX 7900 XTX was not tested (ROCm under WSL was broken at the time),
-and no end-to-end speedup is claimed.
+and no end-to-end speedup is claimed. Subsequent RX 7900 XTX validation is
+recorded in [7900-validation.md](7900-validation.md).
 
 ## Reusable model wiring
 
@@ -160,7 +161,8 @@ library arithmetic exactly.
 
 ## Not done
 
-- RX 7900 XTX tuning and validation.
+- RX 7900 XTX model-level serving validation and tuning. Compiler and draft-head
+  correctness validation now passes; see [7900-validation.md](7900-validation.md).
 - A like-for-like end-to-end speed measurement (fixed text, e.g. teacher-forced
   or sampled over many prompts).
 - The DeepSeek generated-norm and compressor paths were checked on a tiny
