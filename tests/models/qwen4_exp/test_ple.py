@@ -415,7 +415,13 @@ def test_track_snapshot_equals_a_prefill_stopped_at_the_boundary():
 
     stopped = torch.zeros_like(slab)
     _forward(layer, R[:CHUNK_SIZE], _meta([tokens[:CHUNK_SIZE]], [[EOS, EOS]], slots=[live]), stopped)
-    assert torch.equal(got, stopped[live])
+    # Not bit-equal everywhere: the two runs project a different number of rows, and a CPU BLAS may sum a row's product in a
+    # different order for a different batch (OpenBLAS does at small widths, MKL does not). A snapshot taken at the wrong row
+    # would differ by whole values, not by a few float32 steps.
+    assert torch.allclose(got, stopped[live], rtol=1e-4, atol=1e-5)
+    wrong = torch.zeros_like(slab)
+    _forward(layer, R[: CHUNK_SIZE - 1], _meta([tokens[: CHUNK_SIZE - 1]], [[EOS, EOS]], slots=[live]), wrong)
+    assert not torch.allclose(got, wrong[live], rtol=1e-4, atol=1e-5)  # the tolerance still tells one row apart
 
 
 def test_prefix_hit_matches_the_uncached_run():
