@@ -67,8 +67,22 @@ class _SharedExpert(BaseOP):
             quant_config=config.quant, prefix=f"{prefix}.down_proj",
         )
 
+    def fusion_regions(self, dtype, device):
+        from freetoken.fusion.glue import shared_down_binding
+
+        binding = shared_down_binding(self.down_proj, dtype, device)
+        return [] if binding is None else [(self.down_proj.prefix, binding[0])]
+
     def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
-        return self.down_proj.forward(silu_and_mul(self.gate_up_proj.forward(x)), reduce=reduce)
+        from freetoken.fusion.glue import act_mul_then_down, native_shared_down
+
+        gate_up = self.gate_up_proj.forward(x)
+        if not reduce:  # a rank's partial sum: the fused paths below reduce like a plain forward
+            return self.down_proj.forward(silu_and_mul(gate_up), reduce=False)
+        out = native_shared_down(gate_up, self.down_proj)
+        if out is None:
+            out = act_mul_then_down(gate_up, self.down_proj, "silu")  # SiLU, mul and the down GEMV's quantize in one launch
+        return out if out is not None else self.down_proj.forward(silu_and_mul(gate_up))
 
 
 class Qwen3_5DenseMLP(_SharedExpert):

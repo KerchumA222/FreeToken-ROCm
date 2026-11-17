@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 _NORM_Q8 = os.environ.get("FT_FUSE_NORM_Q8", "0") == "1"  # FT_FUSE_NORM_Q8=1: the norm also emits the q8_1 blocks the next GEMVs quantize for
 _NORM_OUT = os.environ.get("FT_FUSE_NORM_CAST", "0") == "1"  # FT_FUSE_NORM_CAST=1: the sublayer norms write the weight dtype themselves
+_GENERATED_NORM = os.environ.get("FT_DSV41_GENERATED_NORM", "0") == "1"
 # FT_FUSE_BARRIER=1: sublayer boundary + norm (+ router) run as one persistent kernel with grid barriers (needs FT_FUSE_NORM_CAST=1 and FT_FUSE_ROUTER_BIAS=1)
 _BARRIER = os.environ.get("FT_FUSE_BARRIER", "0") == "1"
 POST_MULT = 2.0  # post gates are 2 * sigmoid (reference hc_split_sinkhorn)
@@ -70,6 +71,18 @@ def _norm_to(norm: RMSNorm, x: torch.Tensor) -> torch.Tensor:
     """``norm(x)`` in the norm weight's dtype: the kernel writes it directly instead of a cast launch after it (the mHC mix is fp32)."""
     if x.dtype == norm.weight.dtype or x.ndim != 2 or not x.is_cuda or not _NORM_OUT:
         return norm.forward(x).to(norm.weight.dtype)
+    if _GENERATED_NORM and x.stride(1) == 1 and norm.weight.is_contiguous():
+        from freetoken.fusion import glue
+
+        packed = _NORM_Q8 and x.shape[0] == 1 and x.shape[1] % 32 == 0
+        kernel = glue.norm_outputs_kernel(x.shape[1], float(norm.eps), x.dtype, norm.weight.dtype, packed)
+        choice = None if kernel is None else glue._select(kernel, x.shape[0], [glue.KernelConfig()])
+        if choice is not None:
+            out = choice[0]({"x": x, "w": norm.weight}, choice[1])
+            y = out["y"]
+            if packed:
+                y._ft_q8 = out["xq"]
+            return y
     if _NORM_Q8 and x.shape[0] == 1 and x.is_contiguous() and norm.weight.dtype == torch.float16 and x.shape[1] % 32 == 0:
         from freetoken.kernel.triton.norm_q8 import rmsnorm_q8_1
 

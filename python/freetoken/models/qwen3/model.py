@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -11,19 +12,37 @@ from freetoken.models.blocks import BaseLLMModel, GatedMLP as Qwen3MLP
 
 from .attention import Qwen3Attention as Qwen3Attn
 
+
+def _norm(size: int, eps: float) -> RMSNormFused:
+    if os.environ.get("FT_QWEN3_FUSE", "0") == "1":
+        from .fusion import TracedRMSNormFused
+
+        return TracedRMSNormFused(size, eps)
+    return RMSNormFused(size, eps)
+
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
 
 class Qwen3DecoderLayer(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
-        self.self_attn = Qwen3Attn(config, layer_id, has_qk_norm=True, prefix=f"{prefix}.self_attn")
-        self.mlp = Qwen3MLP(config, quant_config=config.quant, prefix=f"{prefix}.mlp")
-        self.input_layernorm = RMSNormFused(
+        attn_cls = Qwen3Attn
+        if os.environ.get("FT_QWEN3_FUSE", "0") == "1":
+            from .fusion import TracedQwen3Attention
+
+            attn_cls = TracedQwen3Attention
+        self.self_attn = attn_cls(config, layer_id, has_qk_norm=True, prefix=f"{prefix}.self_attn")
+        mlp_cls = Qwen3MLP
+        if os.environ.get("FT_QWEN3_FUSE", "0") == "1":
+            from .fusion import TracedMLP
+
+            mlp_cls = TracedMLP
+        self.mlp = mlp_cls(config, quant_config=config.quant, prefix=f"{prefix}.mlp")
+        self.input_layernorm = _norm(
             size=config.hidden_size,
             eps=config.rms_norm_eps,
         )
-        self.post_attention_layernorm = RMSNormFused(
+        self.post_attention_layernorm = _norm(
             size=config.hidden_size,
             eps=config.rms_norm_eps,
         )
@@ -55,7 +74,7 @@ class Qwen3Model(BaseOP):
                 for layer_id in range(config.num_layers)
             ]
         )
-        self.norm = RMSNormFused(
+        self.norm = _norm(
             size=config.hidden_size,
             eps=config.rms_norm_eps,
         )

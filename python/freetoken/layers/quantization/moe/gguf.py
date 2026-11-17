@@ -69,6 +69,21 @@ def float_mul_mat_id(w: torch.Tensor, x: torch.Tensor, ids: torch.Tensor, topk_w
 
 
 
+class RouteSum:
+    """The routed experts' output before its routing-weighted sum: ``routes [T, k, N]`` and ``weights [T, k]``. Returned in place
+    of the summed tensor only to a caller that set ``layer.defer_route_sum`` for the call; ``sum()`` is the tensor it stands for."""
+
+    __slots__ = ("routes", "weights")
+
+    def __init__(self, routes: torch.Tensor, weights: torch.Tensor) -> None:
+        self.routes, self.weights = routes, weights
+
+    def sum(self) -> torch.Tensor:
+        from freetoken.kernel import ggml
+
+        return ggml.moe_weighted_sum(self.routes, self.weights)
+
+
 class GgmlMoEKernel(MoEKernel):
     name = "ggml"
     cpu_format = "gguf"
@@ -154,11 +169,13 @@ class GgmlMoEKernel(MoEKernel):
         down_bias = view.tensors.get("down_bias")
         glu = fused_glu(layer)
         small = x.shape[0] <= min(ggml.mmvq_max_tokens(t) for t in (gate_up_type, down_type) if is_quantized(t))
+        # the activation's q8_1 blocks, shared with whatever else reads it (the shared expert's GEMV, for one)
+        xq = ggml.q8_of(x) if small and is_quantized(gate_up_type) and x.dim() == 2 and x.stride(1) == 1 else None
         if glu is not None and small and is_quantized(gate_up_type) and gate_up_bias is None:
             gu = (None, None) if gate_up_scales is None else (gate_up_scales[:, 0], gate_up_scales[:, 1])
-            inter = ggml.mul_mat_id_glu(gate_up, gate_up_type, x, ids, *glu, *gu)
+            inter = ggml.mul_mat_id_glu(gate_up, gate_up_type, x, ids, *glu, *gu, xq=xq)
         else:
-            h = mul_mat_id(gate_up, gate_up_type, x)
+            h = ggml.mul_mat_id(gate_up, gate_up_type, x, ids, inactive=inactive, xq=xq) if xq is not None else mul_mat_id(gate_up, gate_up_type, x)
             t, k, two_i = h.shape
             if gate_up_scales is not None:
                 h.view(t, k, 2, two_i // 2).mul_(gate_up_scales[ids, :2].unsqueeze(-1))
@@ -178,6 +195,8 @@ class GgmlMoEKernel(MoEKernel):
                 topk_weights = topk_weights * down_scales[ids, 2]
         if down_bias is not None:
             y.add_(down_bias[ids])
+        if getattr(layer, "defer_route_sum", False) and not is_prefill and y.dtype == output_dtype:
+            return RouteSum(y, topk_weights)  # the caller folds the sum into its next kernel (models/qwen4_exp/hc.py)
         return ggml.moe_weighted_sum(y, topk_weights).to(output_dtype)
 
     @staticmethod

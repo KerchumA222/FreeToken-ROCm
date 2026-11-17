@@ -26,10 +26,9 @@ class GgmlLinearKernel(LinearKernel):
         segs = layer._ggml_segments
         m = x2.shape[0]
         y = torch.empty(m, sum(s.rows for s in segs), dtype=x.dtype, device=x.device)
-        # every segment reads the same x: quantize it once for all the vector-kernel segments
-        xq = ggml.quantize_q8_1(x2) if sum(is_quantized(s.ggml_type) and ggml.uses_mmvq(s.ggml_type, m) for s in segs) > 1 else None
-        if xq is None and sum(is_quantized(s.ggml_type) and ggml.uses_mmvq(s.ggml_type, m) for s in segs) > 1:
-            xq = ggml.quantize_q8_1(x2)
+        # quantize x once for every vector-kernel segment, and for any other GEMV that reads the same x (ggml.q8_of keeps it on x)
+        if xq is None and any(is_quantized(s.ggml_type) and ggml.uses_mmvq(s.ggml_type, m) for s in segs) and x2.stride(1) == 1:
+            xq = ggml.q8_of(x2)
         for i, s in enumerate(segs):
             w = getattr(layer, segment_param(i))[: s.rows]
             out = y[:, s.out_start : s.out_start + s.rows]
@@ -55,6 +54,12 @@ def apply_shared(layers: list[Any], x: torch.Tensor) -> list[torch.Tensor]:
         and all(is_quantized(s.ggml_type) and ggml.uses_mmvq(s.ggml_type, m) for s in layer._ggml_segments)
         for layer in layers
     ]
+    xq = getattr(x, "_ft_q8", None)  # made by the norm that produced x (kernel/triton/norm_q8.py)
+    if xq is not None and (xq.shape[0] != m or not any(shared)):
+        xq = None
+    if xq is None and sum(shared) > 1:
+        xq = ggml.q8_of(x2)
+    return [layer.quant_method.kernel.apply(layer, x, xq=xq) if xq is not None and use else layer.forward(x) for layer, use in zip(layers, shared)]
 
 
 @register_method(QuantKind.GGUF, LayerKind.LINEAR)

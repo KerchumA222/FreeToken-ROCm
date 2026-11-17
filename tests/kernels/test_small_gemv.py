@@ -67,6 +67,7 @@ def test_flash_next_batched_router_gemv_matches_dense_linear():
     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.02)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 def test_unquantized_linear_uses_small_gemv_only_with_the_flag(monkeypatch):
     from types import SimpleNamespace
 
@@ -76,7 +77,8 @@ def test_unquantized_linear_uses_small_gemv_only_with_the_flag(monkeypatch):
 
     calls = []
     real = sg.dense_linear
-    monkeypatch.setattr(sg, "dense_linear", lambda x, w, b=None: calls.append(x.shape) or real(x, w, b))
+    monkeypatch.setattr(sg, "dense_linear", lambda x, w, b=None, **kw: calls.append(kw.get("untuned")) or real(x, w, b, **kw))
+    monkeypatch.setattr(sg, "_measured", lambda rows, w, x: None)  # an unmeasured shape: the flag decides
     torch.manual_seed(0)
     layer = SimpleNamespace(
         weight=torch.randn(320, 2560, device="cuda", dtype=torch.float16) / 50,
@@ -85,11 +87,12 @@ def test_unquantized_linear_uses_small_gemv_only_with_the_flag(monkeypatch):
     x = torch.randn(1, 2560, device="cuda", dtype=torch.float16)
     ref = torch.nn.functional.linear(x, layer.weight)
     monkeypatch.setattr(ENV.SMALL_GEMV, "value", False)
-    torch.testing.assert_close(TorchLinearKernel().apply(layer, x), ref)
-    assert calls == []
+    monkeypatch.setattr(ENV.PREFILL_GEMM_PICK, "value", False)
+    torch.testing.assert_close(TorchLinearKernel().apply(layer, x), ref, rtol=0, atol=0)  # the library, exactly
+    assert calls == (["library"] if torch.version.hip is not None else [])
     monkeypatch.setattr(ENV.SMALL_GEMV, "value", True)
     out = TorchLinearKernel().apply(layer, x)
-    assert len(calls) == (1 if torch.version.hip is not None else 0)
+    assert calls[-1:] == (["small"] if torch.version.hip is not None else [])
     torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
 
 

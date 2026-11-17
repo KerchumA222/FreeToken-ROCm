@@ -12,6 +12,8 @@ attention layer rotates and quantizes it afterwards.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
@@ -134,9 +136,30 @@ class Compressor(BaseOP):
             ss_steps.append(s_step)
         ks, ss = torch.cat(ks_steps), torch.cat(ss_steps)
         completed = (pos + 1) % ratio == 0
+        fused = self._fused_pool_norm(ks, ss, x.dtype)
+        if fused is not None:
+            return fused, completed
         pooled = gated_pool(ks, ss, x.dtype).view(B, d)
-        completed = (pos + 1) % ratio == 0
         return self.norm.forward(pooled), completed
+
+    def _fused_pool_norm(self, ks: torch.Tensor, ss: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor | None:
+        """FT_DSV41_FUSE_POOL=1: the gated pool and the latent norm as generated kernels (fusion.glue); kernel-level parity only,
+        so it is opt-in until an end-to-end run validates it."""
+        if os.environ.get("FT_DSV41_FUSE_POOL", "0") != "1" or not ks.is_cuda or not (ks.is_contiguous() and ss.is_contiguous()):
+            return None
+        from freetoken.fusion import glue, tune
+        from freetoken.fusion.compile import KernelConfig
+
+        B, ratio, d = ks.shape
+        w = self.norm.weight
+        kernel = glue.softmax_pool_norm_kernel(ratio, d, float(self.norm.eps), ks.dtype, out_dtype, w.dtype)
+        if kernel is None:
+            return None
+        choice = tune.select((kernel,), B, glue.DEFAULT_MAX_ROWS, [KernelConfig(block_n=16, num_warps=8)] * len(kernel.built),
+                             ks.device.index)
+        if choice is None:
+            return None
+        return choice[0]({"kv": ks.view(B, -1), "score": ss.view(B, -1), "w": w}, choice[1])["output"]
 
 
 __all__ = ["Compressor"]

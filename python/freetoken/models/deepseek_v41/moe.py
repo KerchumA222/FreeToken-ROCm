@@ -142,8 +142,11 @@ class MoE(BaseOP):
             gp.predict(x, _MOE_BY_LAYER[self.layer_id + 1])
         # the shared expert runs before the routed experts (same stream, so it does not overlap the
         # hybrid decode's CPU work, whose submit follows it -- reordering that is follow-up work)
-        shared = self.shared_experts.forward(x)
-        routed = self.experts.routed_forward(x, weights, indices)
+        from freetoken.kernel import ggml
+
+        with ggml.shared_q8():  # the shared and the routed experts quantize x once between them
+            shared = self.shared_experts.forward(x)
+            routed = self.experts.routed_forward(x, weights, indices)
         return (routed + shared).view(shape)
 
     def _predict_lookahead(self, x: torch.Tensor) -> None:

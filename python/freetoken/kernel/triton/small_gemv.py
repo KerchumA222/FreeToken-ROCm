@@ -138,12 +138,42 @@ def _pick_orientation(x: torch.Tensor, w: torch.Tensor) -> bool:
             and not torch.cuda.is_current_stream_capturing())
 
 
-def dense_linear(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None = None) -> torch.Tensor:
+@functools.cache
+def gemv_tunable():
+    """The small GEMV's entry in the launch-settings table (``freetoken.fusion.library``): ``backend`` (``small``: this kernel,
+    ``library``: ``F.linear``, hipBLASLt / rocBLAS) and this kernel's tiles, per weight shape and row count."""
+    from freetoken.fusion.library import Tunable
+
+    return Tunable("small_gemv", (_small_gemv_kernel,))
+
+
+def gemv_shape(w: torch.Tensor) -> tuple:
+    return (w.shape[0], w.shape[1], str(w.dtype).removeprefix("torch."))
+
+
+def gemv_default(rows: int, n: int, k: int, device_index: int | None = None) -> dict:
+    """The hand-measured policy as launch settings: where a search starts."""
+    block_n, block_k, warps = flash_next_gemv_config(rows, n, k, device_index)
+    return {"backend": "small", "block_n": block_n, "block_k": block_k, "warps": warps}
+
+
+def _measured(rows: int, w: torch.Tensor, x: torch.Tensor) -> dict | None:
+    from freetoken.fusion import library
+
+    return library.lookup(gemv_tunable(), gemv_shape(w), rows, x.device.index, warn_up_to=MAX_ROWS)
+
+
+def dense_linear(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None = None, *, untuned: str = "small",
+                 tuning: dict | None = None) -> torch.Tensor:
     """``F.linear`` for a dense weight, through :func:`small_gemv` at decode sizes on HIP.
 
     rocBLAS runs an M<=4 fp16 GEMV as a large Tensile tile on RDNA: 85-540 us for weights
     a few MB wide (Qwen3.8-Flash-Next's QSA indexer, a dense GDN out_proj). This reads
-    the weight once in a few us."""
+    the weight once in a few us.
+
+    Which of the two runs, and with which tiles, is measured per GPU, weight shape and row count (``fusion.library``, case
+    ``small_gemv``; ``FT_FUSION_MISSES`` lists the shapes a run met without a measurement). Unmeasured shapes run this kernel with
+    the hand policy (``untuned="small"``) or the library (``"library"``). ``tuning`` overrides both."""
     rows = x.numel() // x.shape[-1] if x.dim() else 0
     if rows > MAX_ROWS and _pick_orientation(x, w):
         from freetoken.kernel.gemm_pick import flipped_linear, pick, row_bucket
@@ -157,11 +187,17 @@ def dense_linear(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None = None
             or w.dim() != 2 or w.dtype != x.dtype or w.stride(1) != 1
             or w.numel() > _DENSE_MAX_ELEMS):
         return torch.nn.functional.linear(x, w, b)
-    block_n, block_k, num_warps = flash_next_gemv_config(rows, w.shape[0], w.shape[1], x.device.index)
+    s = tuning or _measured(rows, w, x)
+    if s is None:
+        if untuned == "library":
+            return torch.nn.functional.linear(x, w, b)
+        s = gemv_default(rows, w.shape[0], w.shape[1], x.device.index)
+    if s["backend"] == "library":
+        return torch.nn.functional.linear(x, w, b)
     out = small_gemv(x.reshape(rows, -1).contiguous(), w,
-                     block_n=block_n, block_k=block_k, num_warps=num_warps)
+                     block_n=s["block_n"], block_k=s["block_k"], num_warps=s["warps"])
     out = out.reshape(*x.shape[:-1], w.shape[0])
     return out + b.to(out.dtype) if b is not None else out
 
 
-__all__ = ["small_gemv", "dense_linear", "flash_next_gemv_config", "MAX_ROWS"]
+__all__ = ["small_gemv", "dense_linear", "flash_next_gemv_config", "gemv_default", "gemv_shape", "gemv_tunable", "MAX_ROWS"]

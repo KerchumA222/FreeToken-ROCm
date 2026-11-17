@@ -146,8 +146,59 @@ def uses_mmvq(ggml_type: int, m: int) -> bool:
     return _module().uses_mmvq(ggml_type, m)
 
 
+_SHARE_Q8 = __import__("os").environ.get("FT_SHARE_Q8", "1") != "0"
+_q8_scope: dict | None = None
+
+
+@__import__("contextlib").contextmanager
+def shared_q8():
+    """Inside this block, every quantized GEMV that reads the same activation shares one ``quantize_q8_1`` of it (``q8_of``): the
+    caller promises that no activation it reads changes inside the block (a MoE block's input, read by its shared expert and its
+    routed experts). The blocks are dropped when it exits. ``FT_SHARE_Q8=0`` turns the sharing off."""
+    global _q8_scope
+    outer = _q8_scope
+    if outer is None and _SHARE_Q8:
+        _q8_scope = {}
+    try:
+        yield
+    finally:
+        if outer is None:
+            _q8_scope = None
+
+
+def q8_of(x: torch.Tensor) -> torch.Tensor:
+    """``quantize_q8_1(x)`` for ``x[M, K]``; inside :func:`shared_q8`, made once per activation (keyed by address, shape, strides,
+    dtype and version) for every GEMV that reads it."""
+    made = getattr(x, "_ft_q8", None)  # blocks its producer wrote with it (kernel/triton/norm_q8.py, generated norms)
+    if made is not None and made.shape[0] == x.shape[0]:
+        return made
+    if _q8_scope is None:
+        return quantize_q8_1(x)
+    base = x._base if x._base is not None else x
+    try:
+        version = base._version
+    except RuntimeError:  # an inference-mode tensor has no version counter: the block's promise is all there is
+        version = None
+    key = (x.data_ptr(), tuple(x.shape), tuple(x.stride()), x.dtype, version)
+    xq = _q8_scope.get(key)
+    if xq is None:
+        xq = _q8_scope[key] = quantize_q8_1(x)
+    return xq
+
+
+@functools.cache
+def _has(name: str) -> bool:
+    """Whether the loaded extension exports ``name`` (a prebuilt library from before an op was added does not)."""
+    try:
+        getattr(_module(), name)
+        return True
+    except (AttributeError, RuntimeError):
+        return False
+
+
 def mul_mat_id(
-    w: torch.Tensor, ggml_type: int, x: torch.Tensor, ids: torch.Tensor, scale: torch.Tensor | None = None, inactive: bool = False
+    w: torch.Tensor, ggml_type: int, x: torch.Tensor, ids: torch.Tensor, scale: torch.Tensor | None = None, inactive: bool = False,
+    xq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-route expert GEMM over ``w[E, N, row_bytes]``: returns ``[T, k, N]`` in ``x``'s dtype; ``x`` is ``[T, K]`` (shared by the k routes) or ``[T, k, K]``.
 
@@ -160,6 +211,13 @@ def mul_mat_id(
         if not uses_mmq(ggml_type, t, w.shape[0]):
             return _mul_mat_id_dequant(w, ggml_type, x, ids, out)
         _check_mmq_tail(w, ggml_type, x.shape[-1])
+    x3 = (x.unsqueeze(1) if x.dim() == 2 else x).contiguous()
+    if xq is not None and t <= mmvq_max_tokens(ggml_type) and _has("mul_mat_id_q8"):
+        _module().mul_mat_id_q8(w, ggml_type, x3, ids, out, scale, inactive, xq)
+    else:
+        _module().mul_mat_id(w, ggml_type, x3, ids, out, scale, inactive)
+    return out
+
 
 def _mul_mat_id_dequant(w: torch.Tensor, ggml_type: int, x: torch.Tensor, ids: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     """``mul_mat_id`` for a type with no matrix kernel (IQ1_M): one dense GEMM per routed expert over its dequantized rows."""
@@ -180,6 +238,7 @@ def mul_mat_id_glu(
     limit: float = 0.0,
     gate_scale: torch.Tensor | None = None,
     up_scale: torch.Tensor | None = None,
+    xq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``glu(gate, up)`` per route in one pass for small ``T``: ``w[E, 2I, row_bytes]`` holds gate rows then up rows; returns ``[T, k, I]`` in ``x``'s dtype.
 
@@ -188,7 +247,10 @@ def mul_mat_id_glu(
     """
     t, top_k = ids.shape
     out = torch.empty(t, top_k, w.shape[1] // 2, dtype=x.dtype, device=x.device)
-    _module().mul_mat_id_glu(w, ggml_type, x.contiguous(), ids, out, glu, limit, gate_scale, up_scale)
+    if xq is not None and _has("mul_mat_id_glu_q8"):
+        _module().mul_mat_id_glu_q8(w, ggml_type, x.contiguous(), ids, out, glu, limit, gate_scale, up_scale, xq)
+    else:
+        _module().mul_mat_id_glu(w, ggml_type, x.contiguous(), ids, out, glu, limit, gate_scale, up_scale)
     return out
 
 
@@ -227,6 +289,7 @@ __all__ = [
     "mul_mat_id",
     "mul_mat_id_glu",
     "quantize_q8_1",
+    "q8_of",
     "uses_mmq",
     "uses_mmvq",
 ]

@@ -308,7 +308,23 @@ void zero_inactive_routes(TensorView ids, TensorView out, ggml_type otype, cudaS
 // out[T, k, N]: row (t, j) multiplies x[t, j or 0] by expert ids[t, j] of W[E, N, K]; the matrix kernel runs a flat grid over the tiles that hold routes
 // scale[ids[t, j]] multiplies row (t, j); only the vector kernel takes it
 // inactive: ids may hold negative (inactive) routes, which the matrix kernel then skips and zeroes; the vector kernel always does
-void op_mul_mat_id(TensorView w, int64_t type_id, TensorView x, TensorView ids, TensorView out, Optional<TensorView> scale, bool inactive) {
+namespace {
+
+// A pre-quantized activation for the vector kernel: quantize_q8_1 of x viewed as [rows, K] (rows = T, or T * k for per-route inputs)
+const void * q8_input(const Optional<TensorView> & xq, int64_t rows, int64_t k) {
+    if (!xq.has_value()) {
+        return nullptr;
+    }
+    const TensorView q = xq.value();
+    RuntimeCheck(is_dtype(q.dtype(), kDLUInt, 8) && q.IsContiguous() && q.ndim() == 2 && q.size(0) == rows && q.size(1) == q8_1_row_bytes(k),
+                 "xq must be quantize_q8_1 of x as [rows, K]");
+    return q.data_ptr();
+}
+
+}  // namespace
+
+void op_mul_mat_id_impl(TensorView w, int64_t type_id, TensorView x, TensorView ids, TensorView out, Optional<TensorView> scale, bool inactive,
+                        Optional<TensorView> xq) {
     RuntimeCheck(w.ndim() == 3, "mul_mat_id takes w[E, N, row_bytes]");
     RuntimeCheck(is_dtype(ids.dtype(), kDLInt, 32) && ids.ndim() == 2 && ids.IsContiguous(), "ids must be a contiguous int32 [T, k] tensor");
     const DeviceGuard guard(x.device());
@@ -346,7 +362,7 @@ void op_mul_mat_id(TensorView w, int64_t type_id, TensorView x, TensorView ids, 
             tscale = describe_scale(scale.value(), type, e);
             fusion.x_scale = &tscale;
         }
-        ggml_cuda_mul_mat_vec_q(ctx, &src0, &src1, &tids, &dst, scale.has_value() ? &fusion : nullptr);
+        ggml_cuda_mul_mat_vec_q(ctx, &src0, &src1, &tids, &dst, scale.has_value() ? &fusion : nullptr, q8_input(xq, t * ky, k));
     } else {
         ggml_cuda_mul_mat_q(ctx, &src0, &src1, &tids, &dst, 0, inactive);
         if (inactive) {
@@ -376,8 +392,18 @@ ggml_glu_op fused_glu_op(const String & name) {
 
 // out[T, k, I] = glu(x @ gate^T, x @ up^T) for small T in one MMVQ pass; w[E, 2I, row_bytes] holds each expert's gate rows then its up rows; limit is swiglu_clamp's
 // gate_scale / up_scale multiply the expert's gate / up results before the glu
-void op_mul_mat_id_glu(TensorView w, int64_t type_id, TensorView x, TensorView ids, TensorView out, String glu, double limit,
-                       Optional<TensorView> gate_scale, Optional<TensorView> up_scale) {
+void op_mul_mat_id(TensorView w, int64_t type_id, TensorView x, TensorView ids, TensorView out, Optional<TensorView> scale, bool inactive) {
+    op_mul_mat_id_impl(w, type_id, x, ids, out, scale, inactive, Optional<TensorView>());
+}
+
+// mul_mat_id reading xq (quantize_q8_1 of x) on the vector kernel instead of quantizing x again; the matrix kernel ignores it
+void op_mul_mat_id_q8(TensorView w, int64_t type_id, TensorView x, TensorView ids, TensorView out, Optional<TensorView> scale, bool inactive,
+                      Optional<TensorView> xq) {
+    op_mul_mat_id_impl(w, type_id, x, ids, out, scale, inactive, xq);
+}
+
+void op_mul_mat_id_glu_impl(TensorView w, int64_t type_id, TensorView x, TensorView ids, TensorView out, String glu, double limit,
+                            Optional<TensorView> gate_scale, Optional<TensorView> up_scale, Optional<TensorView> xq) {
     const ggml_glu_op glu_op = fused_glu_op(glu);
     RuntimeCheck(w.ndim() == 3 && w.size(1) % 2 == 0, "mul_mat_id_glu takes w[E, 2I, row_bytes]");
     RuntimeCheck(is_dtype(ids.dtype(), kDLInt, 32) && ids.ndim() == 2 && ids.IsContiguous(), "ids must be a contiguous int32 [T, k] tensor");
@@ -420,7 +446,18 @@ void op_mul_mat_id_glu(TensorView w, int64_t type_id, TensorView x, TensorView i
         tup_scale = describe_scale(up_scale.value(), type, e);
         fusion.x_scale = &tup_scale;
     }
-    ggml_cuda_mul_mat_vec_q(ctx, &up, &src1, &tids, &dst, &fusion);
+    ggml_cuda_mul_mat_vec_q(ctx, &up, &src1, &tids, &dst, &fusion, q8_input(xq, t, k));
+}
+
+void op_mul_mat_id_glu(TensorView w, int64_t type_id, TensorView x, TensorView ids, TensorView out, String glu, double limit,
+                       Optional<TensorView> gate_scale, Optional<TensorView> up_scale) {
+    op_mul_mat_id_glu_impl(w, type_id, x, ids, out, glu, limit, gate_scale, up_scale, Optional<TensorView>());
+}
+
+// mul_mat_id_glu reading xq (quantize_q8_1 of x [T, K]) instead of quantizing x again
+void op_mul_mat_id_glu_q8(TensorView w, int64_t type_id, TensorView x, TensorView ids, TensorView out, String glu, double limit,
+                          Optional<TensorView> gate_scale, Optional<TensorView> up_scale, Optional<TensorView> xq) {
+    op_mul_mat_id_glu_impl(w, type_id, x, ids, out, glu, limit, gate_scale, up_scale, xq);
 }
 
 namespace {
@@ -533,6 +570,8 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(mmq_tail_bytes, mmq_tail_bytes);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mul_mat, op_mul_mat);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mul_mat_id, op_mul_mat_id);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mul_mat_id_glu, op_mul_mat_id_glu);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mul_mat_id_q8, op_mul_mat_id_q8);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mul_mat_id_glu_q8, op_mul_mat_id_glu_q8);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_weighted_sum, op_moe_weighted_sum);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(dequantize, op_dequantize);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(get_rows, op_get_rows);

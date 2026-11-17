@@ -100,6 +100,7 @@ class GatedMLP(BaseOP):
         if act_fn is None:
             raise ValueError(f"Unsupported activation function: {config.hidden_act}")
         self.act_fn = act_fn
+        self._act_name = config.hidden_act
         self.down_proj = LinearRowParallel(
             intermediate_size,
             config.hidden_size,
@@ -112,6 +113,11 @@ class GatedMLP(BaseOP):
     def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
         gate_up = self.gate_up_proj.forward(x)
         del x
+        from freetoken.fusion.glue import act_mul_then_down
+
+        out = act_mul_then_down(gate_up, self.down_proj, self._act_name)  # one generated launch for act, mul and the quantize
+        if out is not None:
+            return out
         y = self.act_fn(gate_up)
         del gate_up
         return self.down_proj.forward(y, reduce=reduce)

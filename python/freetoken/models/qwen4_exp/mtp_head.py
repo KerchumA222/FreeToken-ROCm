@@ -63,11 +63,37 @@ class Qwen4ExpMTPHead(BaseOP):
         output), ``token_embed`` [T, hidden] the embedding of the token at t+1. Returns the LM-head input
         [T, hidden] and the block output [T, hc*hidden], the next chained step's ``hidden``."""
         tokens = hidden.shape[0]
+        streams = self._fused_prologue(hidden, token_embed)
+        if streams is not None:
+            out = self.layer.forward(streams.view(tokens, -1), get_global_ctx().batch)
+            return self.hyper_connection_mixer.mix(out)[0], out
         h = self.hnorm.forward(hidden).view(tokens, self.hc_count, self.hidden_size)
         e = self.enorm.forward(token_embed).unsqueeze(1).expand(-1, self.hc_count, -1)
         streams = self.eh_proj.forward(torch.cat([e, h], dim=-1).view(tokens * self.hc_count, -1))
         out = self.layer.forward(streams.view(tokens, -1), get_global_ctx().batch)
         return self.hyper_connection_mixer.mix(out)[0], out
+
+    def _fused_prologue(self, hidden: torch.Tensor, token_embed: torch.Tensor) -> torch.Tensor | None:
+        """``eh_proj(cat(enorm(e), hnorm(R)))`` with both norms, the concat and the GEMV's quantize in one generated launch."""
+        from freetoken.fusion import glue, tune
+
+        tokens = hidden.shape[0]
+        wh, we = self.hnorm.weight, self.enorm.weight
+        glue.record_use("mtp.request", None, {"R": hidden, "e": token_embed, "w_h": wh, "w_e": we})
+        if (not glue.region_enabled("mtp") or not glue.enabled(hidden) or not glue.enabled(token_embed) or token_embed.dtype != hidden.dtype
+                or (2 * self.hidden_size) % 512 or wh.dtype != we.dtype or not (wh.is_contiguous() and we.is_contiguous())
+                or not glue.vector_gemv_ready(self.eh_proj, tokens * self.hc_count)):
+            return None
+        kernel = glue.mtp_prologue_kernel(self.hc_count, self.hidden_size, float(self.hnorm.eps), float(self.enorm.eps),
+                                          hidden.dtype, wh.dtype)
+        choice = None if kernel is None else tune.select((kernel,), tokens, 0, [glue.KernelConfig(num_warps=4)], hidden.device.index)
+        if choice is None:
+            return None
+        xq = choice[0]({"R": hidden, "e": token_embed, "w_h": wh.view(-1), "w_e": we.view(-1)}, choice[1])["xq"]
+        glue.record_use("mtp.used", choice[0], {"R": hidden, "e": token_embed, "w_h": wh, "w_e": we})
+        # one row per (token, stream): with 2 * hidden a multiple of 512 values, the per-token blocks are the per-row blocks
+        xq = xq.view(tokens * self.hc_count, -1)
+        return glue.run_quantized_gemv(self.eh_proj, xq, tokens * self.hc_count, 2 * self.hidden_size, hidden.dtype)
 
     def forward(self, hidden: torch.Tensor, token_embed: torch.Tensor) -> torch.Tensor:
         return self.forward_chain(hidden, token_embed)[0]

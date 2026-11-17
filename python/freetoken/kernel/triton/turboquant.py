@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .hadamard import rotate_f32
+
 
 @triton.jit
 def _nearest_centroid(x, midpoints):
@@ -463,7 +465,7 @@ def turboquant_4bit_nc_decode(
         # the host knows the total context without a sync; aim for ~1k keys per split
         splits = max(1, min(64, indices.numel() // max(batch, 1) // 1024))
     group = q_heads // kv_heads
-    q_rot = torch.matmul(q.float(), rotation.T).contiguous()
+    q_rot = rotate_f32(q, rotation)
     part_o = torch.empty((batch, q_heads, splits, dim), device=q.device, dtype=torch.float32)
     part_lse = torch.empty((batch, q_heads, splits), device=q.device, dtype=torch.float32)
     if verify_rows > 1:
@@ -510,7 +512,10 @@ def hadamard_rotation(head_dim: int, device: torch.device) -> torch.Tensor:
     generator = torch.Generator().manual_seed(0)
     signs = torch.randint(0, 2, (head_dim,), generator=generator, dtype=torch.int32)
     signs = signs.to(torch.float32).mul_(2).sub_(1)
-    return ((signs[:, None] * h) / (head_dim**0.5)).to(device=device)
+    rotation = ((signs[:, None] * h) / (head_dim**0.5)).to(device=device)
+    # what kernel.triton.hadamard needs to apply it as a fast transform instead of a dense product
+    rotation._ft_hadamard_signs = signs.to(device=device)
+    return rotation
 
 
 def gaussian_centroids(head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -587,7 +592,7 @@ def store_turboquant_4bit_nc_cache(
 
     k32 = k.float()
     norms = torch.linalg.vector_norm(k32, dim=-1).clamp_min(1.0e-12)
-    rotated = torch.matmul(k32 / norms.unsqueeze(-1), rotation.T).contiguous()
+    rotated = rotate_f32(k32 / norms.unsqueeze(-1), rotation)
     v = v.contiguous()
     _store_turboquant_kernel[(tokens, heads)](
         k_cache,
@@ -685,7 +690,7 @@ def turboquant_4bit_nc_attention(
         or block_n & (block_n - 1)
     ):
         raise ValueError(f"block_n must be a positive power of two, got {block_n!r}")
-    q_rot = torch.matmul(q.float(), rotation.T).contiguous()
+    q_rot = rotate_f32(q, rotation)
     out = torch.empty_like(q)
     block_ends_arg = block_ends if block_ends is not None else q_positions
     sinks_arg = sinks if sinks is not None else q

@@ -62,6 +62,37 @@ def _pack_turboquant_rows_kernel(x_ptr, pool_ptr, indices, norms_ptr, midpoints_
 
 
 @triton.jit
+def _pack_turboquant_hadamard_kernel(x_ptr, signs_ptr, pool_ptr, indices, midpoints_ptr, stride_xm, scale,
+                                     D: tl.constexpr, LOG_D: tl.constexpr, ROW_BYTES: tl.constexpr, HALF_D: tl.constexpr):
+    """One program per row, for a Hadamard rotation (``turboquant.hadamard_rotation``): the norm, the normalized row through a fast
+    Walsh-Hadamard transform (``d log d`` additions, nothing read but the row), and the 4-bit codes. The dense fused kernel reads the
+    whole ``d x d`` rotation for every row."""
+    row_i = tl.program_id(0).to(tl.int64)
+    k = tl.arange(0, D)
+    x = tl.load(x_ptr + row_i * stride_xm + k).to(tl.float32)
+    norm = tl.maximum(tl.sqrt(tl.sum(x * x, axis=0)), 1.0e-12)
+    v = tl.reshape(x / norm, (1, D))
+    for _ in tl.static_range(LOG_D):  # pair j with j + D/2, interleave sum and difference: x @ H in Sylvester order
+        a, b = tl.permute(tl.reshape(v, (1, 2, D // 2)), (0, 2, 1)).split()
+        v = tl.interleave(a + b, a - b)
+    rotated = tl.reshape(v, (D,)) * scale * tl.load(signs_ptr + k)  # x @ R.T = (x @ H) * signs / sqrt(d)
+    r0, r1 = tl.reshape(rotated, (HALF_D, 2)).split()  # the even and the odd elements of each byte
+    c0_lo, c0_hi = tl.full((HALF_D,), 0, tl.int32), tl.full((HALF_D,), 15, tl.int32)
+    c1_lo, c1_hi = tl.full((HALF_D,), 0, tl.int32), tl.full((HALF_D,), 15, tl.int32)
+    for _ in range(4):
+        m0, m1 = (c0_lo + c0_hi) // 2, (c1_lo + c1_hi) // 2
+        b0, b1 = tl.load(midpoints_ptr + m0), tl.load(midpoints_ptr + m1)
+        a0, a1 = r0 >= b0, r1 >= b1
+        c0_lo, c0_hi = tl.where(a0, m0 + 1, c0_lo), tl.where(a0, c0_hi, m0)
+        c1_lo, c1_hi = tl.where(a1, m1 + 1, c1_lo), tl.where(a1, c1_hi, m1)
+    dst = pool_ptr + tl.load(indices + row_i).to(tl.int64) * ROW_BYTES
+    tl.store(dst + tl.arange(0, HALF_D), (c0_lo | (c1_lo << 4)).to(tl.uint8))
+    norm_bits = norm.to(tl.float16).to(tl.uint16, bitcast=True)
+    tl.store(dst + HALF_D, (norm_bits & 0xFF).to(tl.uint8))
+    tl.store(dst + HALF_D + 1, (norm_bits >> 8).to(tl.uint8))
+
+
+@triton.jit
 def _pack_turboquant_fused_kernel(x_ptr, rot_ptr, pool_ptr, indices, midpoints_ptr, stride_xm,
                                   D: tl.constexpr, ROW_BYTES: tl.constexpr, HALF_D: tl.constexpr, BB: tl.constexpr):
     """One program per (row, tile of ``BB`` output bytes): the row's norm, the normalized row times the rotation, and the 4-bit codes of the
@@ -237,6 +268,15 @@ def pack_turboquant_rows(
     assert row_ids.shape == (rows,) and rotation.shape == (dim, dim) and midpoints.shape == (15,)
     if not rows:
         return pool
+    from freetoken.kernel.triton.hadamard import signs_of
+
+    signs = signs_of(rotation) if x.is_cuda else None
+    if signs is not None and rows <= _FUSED_PACK_MAX_ROWS and x.stride(1) == 1:
+        _pack_turboquant_hadamard_kernel[(rows,)](
+            x, signs, pool, row_ids, midpoints, x.stride(0), dim ** -0.5, dim, dim.bit_length() - 1, row_bytes, dim // 2,
+            num_warps=4 if dim >= 512 else 1,
+        )
+        return pool
     if _FUSED_PACK and rows <= _FUSED_PACK_MAX_ROWS and x.is_cuda and rotation.dtype == torch.float32 and rotation.is_contiguous():
         bb = 16
         _pack_turboquant_fused_kernel[(rows, triton.cdiv(dim // 2, bb))](
@@ -245,6 +285,17 @@ def pack_turboquant_rows(
         return pool
     x32 = x.float()
     norms = torch.linalg.vector_norm(x32, dim=-1).clamp_min(1.0e-12)
+    from freetoken.kernel.triton.hadamard import rotate_f32  # noqa: F811
+
+    rotated = rotate_f32(x32 / norms.unsqueeze(-1), rotation)
+    norms = norms.contiguous()
+    _pack_turboquant_rows_kernel[(rows, 1)](
+        rotated, pool, row_ids, norms, midpoints, rotated.stride(0), dim, row_bytes, dim // 2,
+        triton.next_power_of_2(dim // 2), num_warps=4,
+    )
+    return pool
+
+
 def unpack_rows(
     pool: torch.Tensor, fmt: RowFormat, dim: int, row_ids: torch.Tensor | None = None,
     out_dtype: torch.dtype = torch.bfloat16, *, rotation: torch.Tensor | None = None,
