@@ -122,7 +122,7 @@ Serving the new table (`levers-round-2-decode.json`, `levers-round-2-prefill.jso
 
 The step is about 0.2 ms shorter. The new GEMV tiles add in another order, which changes the text, and on these 16 prompts the
 drafts were accepted 0.03 less often: the size of the drift a rounding-level change gives either way. A larger prompt set is needed
-before calling it systematic. These entries are kept out of `tuned.json` for now (`levers-round-2-small-gemv-tuning.json`, merge them back to use them); the live server keeps the previous table.
+before calling it systematic. They were first kept out of `tuned.json` (`levers-round-2-small-gemv-tuning.json`) and then deployed with the rest, by choice: the acceptance question is open.
 
 Time to first token, 10.6k-token prompts after warm-up: previous table 18.0-18.15 s, new table 18.0 s (the GEMM prefill path does
 most of the work), new table with `FREETOKEN_QSA_GEMM_PREFILL=0` 17.4-17.55 s (3% faster: the tuned sparse kernel now beats the
