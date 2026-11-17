@@ -1,0 +1,992 @@
+[
+ {
+  "arm": 0,
+  "name": "prev",
+  "env": {
+   "FREETOKEN_KERNEL_CACHE_DIR": "/tmp/ggml-prebuilt",
+   "FT_FUSION_TUNED": "/tmp/tuned-prev.json"
+  },
+  "runs": [
+   {
+    "temperature": 0,
+    "tok_s": 68.64750268434366,
+    "tokens": 200,
+    "seconds": 2.8988672889536247,
+    "sha": "b02c6efc"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 72.9264965091675,
+    "tokens": 200,
+    "seconds": 2.7287749929819256,
+    "sha": "31ebd2e3"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 56.76993060179404,
+    "tokens": 200,
+    "seconds": 3.5053768410580233,
+    "sha": "1733e4a2"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 63.296305695087014,
+    "tokens": 200,
+    "seconds": 3.1439433599589393,
+    "sha": "39813381"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 47.77965089458865,
+    "tokens": 200,
+    "seconds": 4.164952993043698,
+    "sha": "c515acc4"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 61.556420840564854,
+    "tokens": 200,
+    "seconds": 3.2328065420733765,
+    "sha": "5df90229"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 47.92047437437613,
+    "tokens": 200,
+    "seconds": 4.152713482035324,
+    "sha": "96dacea2"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 66.06086963619546,
+    "tokens": 200,
+    "seconds": 3.012373302015476,
+    "sha": "4067212e"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 56.600882169264096,
+    "tokens": 200,
+    "seconds": 3.5158462619874626,
+    "sha": "cb2bd77c"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 53.45768038860159,
+    "tokens": 200,
+    "seconds": 3.7225707990583032,
+    "sha": "453d563a"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 66.69856981118873,
+    "tokens": 200,
+    "seconds": 2.983572219964117,
+    "sha": "9924178b"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 54.03125178035525,
+    "tokens": 200,
+    "seconds": 3.6830536669585854,
+    "sha": "d18f4e1a"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 69.10230354486424,
+    "tokens": 200,
+    "seconds": 2.8797882240032777,
+    "sha": "8123b6ec"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 50.10420132941508,
+    "tokens": 200,
+    "seconds": 3.9717228240333498,
+    "sha": "72e468d8"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 65.1480857182896,
+    "tokens": 200,
+    "seconds": 3.0545793910278007,
+    "sha": "c6fffae9"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 51.55681338348581,
+    "tokens": 200,
+    "seconds": 3.859819623059593,
+    "sha": "bd788fed"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 62.89863682252788,
+    "tokens": 200,
+    "seconds": 3.163820554036647,
+    "sha": "c7830b35"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 63.47091051111124,
+    "tokens": 200,
+    "seconds": 3.135294553008862,
+    "sha": "b8703595"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 51.47561680660975,
+    "tokens": 200,
+    "seconds": 3.865908022969961,
+    "sha": "e6ada096"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 65.30558923530249,
+    "tokens": 200,
+    "seconds": 3.0472123799845576,
+    "sha": "c973fd1f"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 54.660866762850425,
+    "tokens": 200,
+    "seconds": 3.640630158013664,
+    "sha": "12a66e50"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 57.29240903706191,
+    "tokens": 200,
+    "seconds": 3.4734095379244536,
+    "sha": "e2ee026c"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 49.572022793844646,
+    "tokens": 200,
+    "seconds": 4.014361100969836,
+    "sha": "92e2e43c"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 53.39036433009119,
+    "tokens": 200,
+    "seconds": 3.727264320012182,
+    "sha": "17f99258"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 63.64736765987767,
+    "tokens": 200,
+    "seconds": 3.1266022039344534,
+    "sha": "8b5bbac4"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 50.23472626358844,
+    "tokens": 200,
+    "seconds": 3.961403093067929,
+    "sha": "e409e704"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 70.27576741403131,
+    "tokens": 200,
+    "seconds": 2.8317015569191426,
+    "sha": "c5a04618"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 52.819040259422195,
+    "tokens": 200,
+    "seconds": 3.7675807629711926,
+    "sha": "6816adfc"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 66.0045175485938,
+    "tokens": 200,
+    "seconds": 3.014945149072446,
+    "sha": "09f9cbed"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 55.645796727415785,
+    "tokens": 200,
+    "seconds": 3.5761910459259525,
+    "sha": "7b7727d7"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 59.23897916691708,
+    "tokens": 200,
+    "seconds": 3.359274632995948,
+    "sha": "d2d0c96b"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 47.754212472709945,
+    "tokens": 200,
+    "seconds": 4.167171641951427,
+    "sha": "014e01e5"
+   }
+  ],
+  "qa": "20/20",
+  "mtp": [
+   "\u001b[0m MTP: 1792 verify steps, 0.666 of drafts accepted, 2.99 tokens per step, draft j accepted after j-1: 0.83/0.80/0.76",
+   "\u001b[0m MTP: 2048 verify steps, 0.668 of drafts accepted, 2.99 tokens per step, draft j accepted after j-1: 0.83/0.80/0.76"
+  ],
+  "head": [
+   "\u001b[0m MTP draft head: top65536+16384, 81920 tokens, 172 MB (target head 521 MB)"
+  ],
+  "fidelity": null,
+  "ms_per_step": 49.210985027781845,
+  "tokens_per_step": {
+   "greedy": 2.9270000000000005,
+   "sampled": 2.9979999999999998
+  }
+ },
+ {
+  "arm": 1,
+  "name": "new",
+  "env": {
+   "FREETOKEN_KERNEL_CACHE_DIR": "/tmp/ggml-prebuilt"
+  },
+  "runs": [
+   {
+    "temperature": 0,
+    "tok_s": 68.62127804847789,
+    "tokens": 200,
+    "seconds": 2.8999751339433715,
+    "sha": "f7c7cb05"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 62.37704254542243,
+    "tokens": 200,
+    "seconds": 3.1902762920362875,
+    "sha": "ea992cfe"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 57.41611457063155,
+    "tokens": 200,
+    "seconds": 3.4659259249456227,
+    "sha": "06909975"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 64.81656694502385,
+    "tokens": 200,
+    "seconds": 3.0702027179067954,
+    "sha": "2c2146a0"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 41.5499490491441,
+    "tokens": 200,
+    "seconds": 4.78941622201819,
+    "sha": "5e5c1c72"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 57.80434023483105,
+    "tokens": 200,
+    "seconds": 3.4426480639958754,
+    "sha": "ab05d2cf"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 50.28634666796894,
+    "tokens": 200,
+    "seconds": 3.9573365970281884,
+    "sha": "28e81d0b"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 63.47508665810113,
+    "tokens": 200,
+    "seconds": 3.1350882760016248,
+    "sha": "4d30119b"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 53.51779327831534,
+    "tokens": 200,
+    "seconds": 3.7183894889894873,
+    "sha": "d16cf19f"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 50.81057323580763,
+    "tokens": 200,
+    "seconds": 3.916507674031891,
+    "sha": "e9f6ac81"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 69.56501637955071,
+    "tokens": 200,
+    "seconds": 2.8606332659255713,
+    "sha": "9db64e4d"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 53.51913798075047,
+    "tokens": 200,
+    "seconds": 3.718296062084846,
+    "sha": "f295fddf"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 69.879791450456,
+    "tokens": 200,
+    "seconds": 2.8477474799146876,
+    "sha": "fb0cee0e"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 55.65971294971301,
+    "tokens": 200,
+    "seconds": 3.5752969150198624,
+    "sha": "bb308e4b"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 63.95452472713632,
+    "tokens": 200,
+    "seconds": 3.111585940932855,
+    "sha": "b410e714"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 54.024982846923905,
+    "tokens": 200,
+    "seconds": 3.683481039945036,
+    "sha": "6801a95e"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 56.811501194508956,
+    "tokens": 200,
+    "seconds": 3.502811857033521,
+    "sha": "c3a16f81"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 53.869811718644385,
+    "tokens": 200,
+    "seconds": 3.6940912479767576,
+    "sha": "9cdd5b75"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 60.23619058186125,
+    "tokens": 200,
+    "seconds": 3.303661770070903,
+    "sha": "9a468a95"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 60.405895924842994,
+    "tokens": 200,
+    "seconds": 3.2943804069655016,
+    "sha": "7e85d5c2"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 37.90816088743136,
+    "tokens": 200,
+    "seconds": 5.249529266031459,
+    "sha": "fb9e0d2c"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 62.859197572094416,
+    "tokens": 200,
+    "seconds": 3.1658056050073355,
+    "sha": "fb3a0d8f"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 48.14957352642612,
+    "tokens": 200,
+    "seconds": 4.1329545710468665,
+    "sha": "deab9a05"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 63.2755283062098,
+    "tokens": 200,
+    "seconds": 3.1449757169466466,
+    "sha": "bc1238c8"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 75.69179884365786,
+    "tokens": 200,
+    "seconds": 2.6290827149059623,
+    "sha": "851b4d6d"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 44.927440174203525,
+    "tokens": 200,
+    "seconds": 4.429364308947697,
+    "sha": "65fa0a5f"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 70.02243046793699,
+    "tokens": 200,
+    "seconds": 2.841946483007632,
+    "sha": "cca41ac9"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 43.84416310381163,
+    "tokens": 200,
+    "seconds": 4.53880256600678,
+    "sha": "51422088"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 66.30697664204395,
+    "tokens": 200,
+    "seconds": 3.0011924849823117,
+    "sha": "eed16598"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 47.27974490969232,
+    "tokens": 200,
+    "seconds": 4.208990559913218,
+    "sha": "392495e8"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 57.96358428001276,
+    "tokens": 200,
+    "seconds": 3.4331900359829888,
+    "sha": "07fb5c16"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 45.81930199032774,
+    "tokens": 200,
+    "seconds": 4.343147786101326,
+    "sha": "0aa394de"
+   }
+  ],
+  "qa": "20/20",
+  "mtp": [
+   "\u001b[0m MTP: 1792 verify steps, 0.640 of drafts accepted, 2.91 tokens per step, draft j accepted after j-1: 0.81/0.77/0.77",
+   "\u001b[0m MTP: 2048 verify steps, 0.638 of drafts accepted, 2.90 tokens per step, draft j accepted after j-1: 0.81/0.77/0.77"
+  ],
+  "head": [
+   "\u001b[0m MTP draft head: top65536+16384, 81920 tokens, 172 MB (target head 521 MB)"
+  ],
+  "fidelity": null,
+  "ms_per_step": 49.12948703138641,
+  "tokens_per_step": {
+   "greedy": 2.878,
+   "sampled": 2.857
+  }
+ },
+ {
+  "arm": 2,
+  "name": "prev2",
+  "env": {
+   "FREETOKEN_KERNEL_CACHE_DIR": "/tmp/ggml-prebuilt",
+   "FT_FUSION_TUNED": "/tmp/tuned-prev.json"
+  },
+  "runs": [
+   {
+    "temperature": 0,
+    "tok_s": 68.73311297114245,
+    "tokens": 200,
+    "seconds": 2.8952566150110215,
+    "sha": "b02c6efc"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 71.82442755825083,
+    "tokens": 200,
+    "seconds": 2.770645124022849,
+    "sha": "31ebd2e3"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 55.70963763587466,
+    "tokens": 200,
+    "seconds": 3.572092880960554,
+    "sha": "1733e4a2"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 63.44305729658082,
+    "tokens": 200,
+    "seconds": 3.1366710319416597,
+    "sha": "39813381"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 47.517016146352745,
+    "tokens": 200,
+    "seconds": 4.1879734069807455,
+    "sha": "c515acc4"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 61.399285672697374,
+    "tokens": 200,
+    "seconds": 3.2410800519865006,
+    "sha": "5df90229"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 47.95302884198041,
+    "tokens": 200,
+    "seconds": 4.149894277914427,
+    "sha": "96dacea2"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 64.8357835068473,
+    "tokens": 200,
+    "seconds": 3.0692927460186183,
+    "sha": "4067212e"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 56.84429177465334,
+    "tokens": 200,
+    "seconds": 3.500791263068095,
+    "sha": "cb2bd77c"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 52.86968819403979,
+    "tokens": 200,
+    "seconds": 3.763971508014947,
+    "sha": "453d563a"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 65.40621591958606,
+    "tokens": 200,
+    "seconds": 3.042524280026555,
+    "sha": "9924178b"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 54.21232131236052,
+    "tokens": 200,
+    "seconds": 3.6707522419746965,
+    "sha": "d18f4e1a"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 68.60576236632643,
+    "tokens": 200,
+    "seconds": 2.9006309839896858,
+    "sha": "8123b6ec"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 49.88604275571898,
+    "tokens": 200,
+    "seconds": 3.9890917179873213,
+    "sha": "72e468d8"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 65.35527167390323,
+    "tokens": 200,
+    "seconds": 3.04489591892343,
+    "sha": "c6fffae9"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 51.67833452274452,
+    "tokens": 200,
+    "seconds": 3.850743291899562,
+    "sha": "bd788fed"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 63.69658320588544,
+    "tokens": 200,
+    "seconds": 3.1241864160401747,
+    "sha": "c7830b35"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 62.76422536413522,
+    "tokens": 200,
+    "seconds": 3.170595970004797,
+    "sha": "b8703595"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 50.93104468058904,
+    "tokens": 200,
+    "seconds": 3.907243632012978,
+    "sha": "e6ada096"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 65.1807434214606,
+    "tokens": 200,
+    "seconds": 3.0530489459633827,
+    "sha": "c973fd1f"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 53.90591322583843,
+    "tokens": 200,
+    "seconds": 3.6916172659257427,
+    "sha": "12a66e50"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 57.57769115791717,
+    "tokens": 200,
+    "seconds": 3.4561997189885005,
+    "sha": "e2ee026c"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 49.82986071135698,
+    "tokens": 200,
+    "seconds": 3.9935893289512023,
+    "sha": "92e2e43c"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 53.51163432904523,
+    "tokens": 200,
+    "seconds": 3.7188174589537084,
+    "sha": "17f99258"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 63.38461380482051,
+    "tokens": 200,
+    "seconds": 3.139563185046427,
+    "sha": "8b5bbac4"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 49.73206536184164,
+    "tokens": 200,
+    "seconds": 4.001442500972189,
+    "sha": "e409e704"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 71.33448942821857,
+    "tokens": 200,
+    "seconds": 2.7896744140889496,
+    "sha": "c5a04618"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 53.02099859256463,
+    "tokens": 200,
+    "seconds": 3.7532299519516528,
+    "sha": "6816adfc"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 65.7659756315334,
+    "tokens": 200,
+    "seconds": 3.025880755041726,
+    "sha": "09f9cbed"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 56.632148202508304,
+    "tokens": 200,
+    "seconds": 3.5139051990117878,
+    "sha": "7b7727d7"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 59.648267652366606,
+    "tokens": 200,
+    "seconds": 3.336224300088361,
+    "sha": "d2d0c96b"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 47.86995737636632,
+    "tokens": 200,
+    "seconds": 4.157095825998113,
+    "sha": "014e01e5"
+   }
+  ],
+  "qa": "20/20",
+  "mtp": [
+   "\u001b[0m MTP: 1792 verify steps, 0.666 of drafts accepted, 2.99 tokens per step, draft j accepted after j-1: 0.83/0.80/0.76",
+   "\u001b[0m MTP: 2048 verify steps, 0.668 of drafts accepted, 2.99 tokens per step, draft j accepted after j-1: 0.83/0.80/0.76"
+  ],
+  "head": [
+   "\u001b[0m MTP draft head: top65536+16384, 81920 tokens, 172 MB (target head 521 MB)"
+  ],
+  "fidelity": null,
+  "ms_per_step": 49.49098857742753,
+  "tokens_per_step": {
+   "greedy": 2.9270000000000005,
+   "sampled": 2.9979999999999998
+  }
+ },
+ {
+  "arm": 3,
+  "name": "new2",
+  "env": {
+   "FREETOKEN_KERNEL_CACHE_DIR": "/tmp/ggml-prebuilt"
+  },
+  "runs": [
+   {
+    "temperature": 0,
+    "tok_s": 69.13169793692208,
+    "tokens": 200,
+    "seconds": 2.878563754959032,
+    "sha": "f7c7cb05"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 61.40319827298849,
+    "tokens": 200,
+    "seconds": 3.240873530972749,
+    "sha": "ea992cfe"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 57.09033172477606,
+    "tokens": 200,
+    "seconds": 3.4857040410861373,
+    "sha": "06909975"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 65.46489176820145,
+    "tokens": 200,
+    "seconds": 3.039797281031497,
+    "sha": "2c2146a0"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 40.92255610551431,
+    "tokens": 200,
+    "seconds": 4.862843843060546,
+    "sha": "5e5c1c72"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 57.30817061982682,
+    "tokens": 200,
+    "seconds": 3.4724542390322313,
+    "sha": "ab05d2cf"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 49.580900272835045,
+    "tokens": 200,
+    "seconds": 4.013642328092828,
+    "sha": "28e81d0b"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 62.79418289717732,
+    "tokens": 200,
+    "seconds": 3.169083358021453,
+    "sha": "4d30119b"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 54.41126264138926,
+    "tokens": 200,
+    "seconds": 3.657331043970771,
+    "sha": "d16cf19f"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 49.78675030146604,
+    "tokens": 200,
+    "seconds": 3.997047382988967,
+    "sha": "e9f6ac81"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 69.58104366919119,
+    "tokens": 200,
+    "seconds": 2.859974347986281,
+    "sha": "9db64e4d"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 54.1958670242709,
+    "tokens": 200,
+    "seconds": 3.6718667109962553,
+    "sha": "f295fddf"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 69.49349036787146,
+    "tokens": 200,
+    "seconds": 2.8635775659931824,
+    "sha": "fb0cee0e"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 55.81306876380287,
+    "tokens": 200,
+    "seconds": 3.56547318410594,
+    "sha": "bb308e4b"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 64.58443063064618,
+    "tokens": 200,
+    "seconds": 3.0812379710841924,
+    "sha": "b410e714"
+   },
+   {
+    "temperature": 0,
+    "tok_s": 53.91579418588772,
+    "tokens": 200,
+    "seconds": 3.6909407160710543,
+    "sha": "6801a95e"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 56.26155595343295,
+    "tokens": 200,
+    "seconds": 3.5370511289220303,
+    "sha": "c3a16f81"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 53.94353033146122,
+    "tokens": 200,
+    "seconds": 3.689042945043184,
+    "sha": "9cdd5b75"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 61.3138402567868,
+    "tokens": 200,
+    "seconds": 3.245596739114262,
+    "sha": "9a468a95"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 60.19043621094722,
+    "tokens": 200,
+    "seconds": 3.3061730820918456,
+    "sha": "7e85d5c2"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 37.77582949437323,
+    "tokens": 200,
+    "seconds": 5.2679187370231375,
+    "sha": "fb9e0d2c"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 62.134581122702016,
+    "tokens": 200,
+    "seconds": 3.2027253810083494,
+    "sha": "fb3a0d8f"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 47.88156995042058,
+    "tokens": 200,
+    "seconds": 4.156087617971934,
+    "sha": "deab9a05"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 63.70322693048687,
+    "tokens": 200,
+    "seconds": 3.12386058899574,
+    "sha": "bc1238c8"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 74.4850483018279,
+    "tokens": 200,
+    "seconds": 2.671677128993906,
+    "sha": "851b4d6d"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 44.866721691076066,
+    "tokens": 200,
+    "seconds": 4.435358602087945,
+    "sha": "65fa0a5f"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 69.73476018627724,
+    "tokens": 200,
+    "seconds": 2.853670098935254,
+    "sha": "cca41ac9"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 43.25536086341113,
+    "tokens": 200,
+    "seconds": 4.600585823995061,
+    "sha": "51422088"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 66.40793687403043,
+    "tokens": 200,
+    "seconds": 2.9966297609498724,
+    "sha": "eed16598"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 46.86033365108775,
+    "tokens": 200,
+    "seconds": 4.246662037912756,
+    "sha": "392495e8"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 58.249951522990486,
+    "tokens": 200,
+    "seconds": 3.4163118560099974,
+    "sha": "07fb5c16"
+   },
+   {
+    "temperature": 0.7,
+    "tok_s": 45.89394785490278,
+    "tokens": 200,
+    "seconds": 4.336083716945723,
+    "sha": "0aa394de"
+   }
+  ],
+  "qa": "20/20",
+  "mtp": [
+   "\u001b[0m MTP: 1792 verify steps, 0.640 of drafts accepted, 2.91 tokens per step, draft j accepted after j-1: 0.81/0.77/0.77",
+   "\u001b[0m MTP: 2048 verify steps, 0.638 of drafts accepted, 2.90 tokens per step, draft j accepted after j-1: 0.81/0.77/0.77"
+  ],
+  "head": [
+   "\u001b[0m MTP draft head: top65536+16384, 81920 tokens, 172 MB (target head 521 MB)"
+  ],
+  "fidelity": null,
+  "ms_per_step": 49.22405215230544,
+  "tokens_per_step": {
+   "greedy": 2.878,
+   "sampled": 2.857
+  }
+ }
+]

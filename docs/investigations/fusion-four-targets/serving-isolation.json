@@ -1,0 +1,174 @@
+[
+  {
+    "arm": 0,
+    "enabled": false,
+    "region": "",
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|>",
+        "sha256": "45e904d3e4cb028de142064cc4a8af601dc7a92bdeb88db08a2a3b940e993721",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 55.74805054885735,
+        "ttft_ms": 549.6767439180985
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_end|>\n<|im_start|>assistant\n\n\n\n\n```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```python",
+        "sha256": "9961d7f92066eb0c8940a88162ccbba0be67fce1af7a1dc6fb068f837a9efafb",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 56.92466639516762,
+        "ttft_ms": 567.3458849778399
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the standard multiplication algorithm or a decomposition method for easier mental calculation.\n\n### Method 1: Decomposition (Distributive Property)\n\nWe can break down $19$ into $20 - 1$ to make the calculation simpler, as multiplying by 20 is easier than multiplying by 19.\n\n$$\n37 \\times 19 = 37 \\times (20 - 1)\n$$\n\n**Step 1:** Multiply 37 by 20.\n$$\n37 \\times 2",
+        "sha256": "a28eb0db9fbd3a957b4d7573bb960c4f1dcace5f20292bdf85be05d5c4f14afa",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 55.86202230781193,
+        "ttft_ms": 525.8232339983806
+      }
+    ]
+  },
+  {
+    "arm": 1,
+    "enabled": true,
+    "region": "qk",
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|>assistant\n\n\n\n\nA hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|>",
+        "sha256": "94e2bb995add4131a864db7e547fd7a20fefc4cc3f8f123a04fae397768bdda2",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 58.35002592454167,
+        "ttft_ms": 547.276395955123
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst: list) -> list:\n    \"\"\"\n    Reverses a list without mutating the original list.\n    \n    Args:\n        lst: The input list to reverse.\n    \n    Returns:\n        A new list that is the reverse of the input list.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>assistant\n\n\n\n\n```python\ndef reverse_list(lst: list) -> list:\n    \"\"\"\n    Reverses a list without mutating the original list.\n    \n    Args:\n        lst:",
+        "sha256": "f5c9f6be2b47afc15eb890e67b0becf1a3f4ed1528ff45901de7e97b397268dd",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 67.48788214023837,
+        "ttft_ms": 519.1371460678056
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the **decomposition method** (also known as the distributive property) to make the calculation easier.\n\n### Step-by-Step Calculation\n\n**1. Break down the number 19**\nSince 19 is close to 20, we can rewrite it as:\n$$19 = 20 - 1$$\n\n**2. Apply the distributive property**\n$$37 \\times 19 = 37 \\times (20 - 1)$$\n$$= (37 \\times 20",
+        "sha256": "ddb0e6ed21746fbf96d3370dcf675812d785f922bb98fe94633c5de7d3dfbd6e",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 55.25574883732381,
+        "ttft_ms": 526.7177450004965
+      }
+    ]
+  },
+  {
+    "arm": 2,
+    "enabled": true,
+    "region": "act",
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n\n\n\n\nA hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "sha256": "6bc34b3a728e9454df3a47c1305fa39d63cd536153151a7886dedee000bea4e3",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 61.84392518878717,
+        "ttft_ms": 542.8753069136292
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst: list) -> list:\n    \"\"\"\n    Reverses a list without mutating the original list.\n    \n    Args:\n        lst: The input list to reverse.\n    \n    Returns:\n        A new list that is the reverse of the input list.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>assistant\n\n\n\n\n```python\ndef reverse_list(lst: list) -> list:\n    \"\"\"\n    Reverses a list without mutating the original list.\n    \n    Args:\n        lst: The input list",
+        "sha256": "1231a39f2c98eaa5ec2b18b188253d008464f053555ec427cc47d46b6bd00b76",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 63.247846271409784,
+        "ttft_ms": 521.0080710239708
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the **decomposition method** (also known as the distributive property) to make the calculation easier.\n\n### Step 1: Break down the numbers\nWe can rewrite $19$ as $(20 - 1)$ because $20$ is a round number that is easier to multiply with.\n\nSo, the expression becomes:\n$$ 37 \\times 19 = 37 \\times (20 - 1) $$\n\n### Step 2: Apply the distributive property\nMultiply $37$ by each part",
+        "sha256": "5021b32cd7a1b7647b0af4fba237b82a06e485960b2721832239d9130edf3ddf",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 57.91041206262112,
+        "ttft_ms": 541.379519039765
+      }
+    ]
+  },
+  {
+    "arm": 3,
+    "enabled": true,
+    "region": "mtp",
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|>",
+        "sha256": "45e904d3e4cb028de142064cc4a8af601dc7a92bdeb88db08a2a3b940e993721",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 55.07028196212036,
+        "ttft_ms": 574.4681869400665
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_end|>\n<|im_start|>assistant\n\n\n\n\n```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```python",
+        "sha256": "9961d7f92066eb0c8940a88162ccbba0be67fce1af7a1dc6fb068f837a9efafb",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 58.6557331829945,
+        "ttft_ms": 527.8311490546912
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the standard multiplication algorithm or a decomposition method for easier mental calculation.\n\n### Method 1: Decomposition (Distributive Property)\n\nWe can break down $19$ into $20 - 1$ to make the calculation simpler, as multiplying by 20 is easier than multiplying by 19.\n\n$$\n37 \\times 19 = 37 \\times (20 - 1)\n$$\n\n**Step 1:** Multiply 37 by 20.\n$$\n37 \\times 2",
+        "sha256": "a28eb0db9fbd3a957b4d7573bb960c4f1dcace5f20292bdf85be05d5c4f14afa",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 55.83281017927578,
+        "ttft_ms": 530.3251129807904
+      }
+    ]
+  }
+]

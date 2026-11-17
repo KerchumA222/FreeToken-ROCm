@@ -1,0 +1,278 @@
+[
+ {
+  "arm": 0,
+  "mode": "norm",
+  "runs": [
+   {
+    "lines": 150,
+    "prompt_tokens": 3874,
+    "ttft_ms": 5688.889530021697,
+    "text": "5524<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nSession a0x150. Here",
+    "ok": true,
+    "sha": "9b466c05"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18324.134066933766,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nSession a1x400. Here",
+    "ok": true,
+    "sha": "5f8dd44f"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18078.88397795614,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>assistant\n\nThe user is asking about the value",
+    "ok": true,
+    "sha": "1ee89afe"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18092.712949961424,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nSession a3x400. Here",
+    "ok": true,
+    "sha": "e514332d"
+   }
+  ],
+  "qa": "20/20",
+  "glue_used": []
+ },
+ {
+  "arm": 1,
+  "mode": "graph",
+  "runs": [
+   {
+    "lines": 150,
+    "prompt_tokens": 3874,
+    "ttft_ms": 5643.706114962697,
+    "text": "5524<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nSession a0x150. Here",
+    "ok": true,
+    "sha": "9b466c05"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18138.037753058597,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nWhat value does record a1x40",
+    "ok": true,
+    "sha": "0511bb16"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18063.204725971445,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nWhat value does record a2x40",
+    "ok": true,
+    "sha": "77a28616"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18108.25367004145,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nWhat value does record a3x40",
+    "ok": true,
+    "sha": "32f932af"
+   }
+  ],
+  "qa": "20/20",
+  "glue_used": [
+   "hc.combine_norm.used rows=1024",
+   "hc.combine_norm.used rows=1214",
+   "hc.combine_norm.used rows=1826",
+   "hc.combine_norm.used rows=2048",
+   "hc.combine_norm.used rows=24",
+   "hc.combine_norm.used rows=25",
+   "hc.combine_norm.used rows=256",
+   "hc.combine_norm.used rows=26",
+   "hc.combine_norm.used rows=27",
+   "hc.combine_norm.used rows=28",
+   "hc.combine_norm.used rows=30",
+   "hc.combine_norm.used rows=32",
+   "hc.combine_norm.used rows=34",
+   "hc.combine_norm.used rows=35",
+   "hc.combine_norm.used rows=375",
+   "hc.combine_norm.used rows=42",
+   "hc.combine_norm.used rows=47",
+   "hc.combine_norm.used rows=512",
+   "hc.gate_mix.used rows=1024",
+   "hc.gate_mix.used rows=1214",
+   "hc.gate_mix.used rows=1826",
+   "hc.gate_mix.used rows=2048",
+   "hc.gate_mix.used rows=24",
+   "hc.gate_mix.used rows=25",
+   "hc.gate_mix.used rows=256",
+   "hc.gate_mix.used rows=26",
+   "hc.gate_mix.used rows=27",
+   "hc.gate_mix.used rows=28",
+   "hc.gate_mix.used rows=30",
+   "hc.gate_mix.used rows=32",
+   "hc.gate_mix.used rows=34",
+   "hc.gate_mix.used rows=35",
+   "hc.gate_mix.used rows=375",
+   "hc.gate_mix.used rows=42",
+   "hc.gate_mix.used rows=512",
+   "qk.used rows=1",
+   "qk.used rows=1024",
+   "qk.used rows=1214",
+   "qk.used rows=1826",
+   "qk.used rows=2",
+   "qk.used rows=2048",
+   "qk.used rows=24",
+   "qk.used rows=25",
+   "qk.used rows=256",
+   "qk.used rows=26",
+   "qk.used rows=27",
+   "qk.used rows=28",
+   "qk.used rows=3",
+   "qk.used rows=30",
+   "qk.used rows=32",
+   "qk.used rows=34",
+   "qk.used rows=35",
+   "qk.used rows=375",
+   "qk.used rows=4",
+   "qk.used rows=42",
+   "qk.used rows=47",
+   "qk.used rows=512"
+  ]
+ },
+ {
+  "arm": 2,
+  "mode": "graph",
+  "runs": [
+   {
+    "lines": 150,
+    "prompt_tokens": 3874,
+    "ttft_ms": 5791.056860005483,
+    "text": "5524<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nSession a0x150. Here",
+    "ok": true,
+    "sha": "9b466c05"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18312.219084007666,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nWhat value does record a1x40",
+    "ok": true,
+    "sha": "0511bb16"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18106.368088978343,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nWhat value does record a2x40",
+    "ok": true,
+    "sha": "77a28616"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18080.360771040432,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nWhat value does record a3x40",
+    "ok": true,
+    "sha": "32f932af"
+   }
+  ],
+  "qa": "20/20",
+  "glue_used": [
+   "hc.combine_norm.used rows=1024",
+   "hc.combine_norm.used rows=1214",
+   "hc.combine_norm.used rows=1826",
+   "hc.combine_norm.used rows=2048",
+   "hc.combine_norm.used rows=24",
+   "hc.combine_norm.used rows=25",
+   "hc.combine_norm.used rows=256",
+   "hc.combine_norm.used rows=26",
+   "hc.combine_norm.used rows=27",
+   "hc.combine_norm.used rows=28",
+   "hc.combine_norm.used rows=30",
+   "hc.combine_norm.used rows=32",
+   "hc.combine_norm.used rows=34",
+   "hc.combine_norm.used rows=35",
+   "hc.combine_norm.used rows=375",
+   "hc.combine_norm.used rows=42",
+   "hc.combine_norm.used rows=47",
+   "hc.combine_norm.used rows=512",
+   "hc.gate_mix.used rows=1024",
+   "hc.gate_mix.used rows=1214",
+   "hc.gate_mix.used rows=1826",
+   "hc.gate_mix.used rows=2048",
+   "hc.gate_mix.used rows=24",
+   "hc.gate_mix.used rows=25",
+   "hc.gate_mix.used rows=256",
+   "hc.gate_mix.used rows=26",
+   "hc.gate_mix.used rows=27",
+   "hc.gate_mix.used rows=28",
+   "hc.gate_mix.used rows=30",
+   "hc.gate_mix.used rows=32",
+   "hc.gate_mix.used rows=34",
+   "hc.gate_mix.used rows=35",
+   "hc.gate_mix.used rows=375",
+   "hc.gate_mix.used rows=42",
+   "hc.gate_mix.used rows=512",
+   "qk.used rows=1",
+   "qk.used rows=1024",
+   "qk.used rows=1214",
+   "qk.used rows=1826",
+   "qk.used rows=2",
+   "qk.used rows=2048",
+   "qk.used rows=24",
+   "qk.used rows=25",
+   "qk.used rows=256",
+   "qk.used rows=26",
+   "qk.used rows=27",
+   "qk.used rows=28",
+   "qk.used rows=3",
+   "qk.used rows=30",
+   "qk.used rows=32",
+   "qk.used rows=34",
+   "qk.used rows=35",
+   "qk.used rows=375",
+   "qk.used rows=4",
+   "qk.used rows=42",
+   "qk.used rows=47",
+   "qk.used rows=512"
+  ]
+ },
+ {
+  "arm": 3,
+  "mode": "norm",
+  "runs": [
+   {
+    "lines": 150,
+    "prompt_tokens": 3874,
+    "ttft_ms": 5700.867619016208,
+    "text": "5524<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nSession a0x150. Here",
+    "ok": true,
+    "sha": "9b466c05"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18172.130877966993,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nSession a1x400. Here",
+    "ok": true,
+    "sha": "5f8dd44f"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18178.33279503975,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>assistant\n\nThe user is asking about the value",
+    "ok": true,
+    "sha": "1ee89afe"
+   },
+   {
+    "lines": 400,
+    "prompt_tokens": 10615,
+    "ttft_ms": 18172.285970998928,
+    "text": "8072<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_end|>\n<|im_start|>user\nSession a3x400. Here",
+    "ok": true,
+    "sha": "e514332d"
+   }
+  ],
+  "qa": "20/20",
+  "glue_used": []
+ }
+]

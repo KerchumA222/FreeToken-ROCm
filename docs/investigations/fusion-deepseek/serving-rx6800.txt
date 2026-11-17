@@ -1,0 +1,29 @@
+base-a       n=10 mean 20.17 median 20.18 min 19.01 max 21.00  QA score 24 / 24
+stages-a     n=10 mean 20.63 median 20.58 min 19.70 max 21.49  QA score 24 / 24
+gemv-a       n=10 mean 20.99 median 21.06 min 19.77 max 21.76  QA score 24 / 24
+base-b       n=10 mean 20.15 median 20.22 min 19.20 max 20.89  QA score 24 / 24
+stages-b     n=10 mean 20.06 median 19.97 min 19.13 max 21.12  QA score 24 / 24
+gemv-b       n=10 mean 20.86 median 21.26 min 18.95 max 21.64  QA score 24 / 24
+off-a        n=10 mean 20.08 median 20.56 min 16.71 max 21.15  QA score 24 / 24
+hadamard-a   n=10 mean 21.32 median 21.81 min 17.93 max 22.03  QA score 24 / 24
+tuned-a      n=10 mean 20.66 median 20.99 min 17.50 max 22.10  QA score 24 / 24
+all-a        n=10 mean 20.56 median 20.88 min 18.04 max 22.01  QA score 24 / 24
+off-b        n=10 mean 20.25 median 20.69 min 17.21 max 21.18  QA score 24 / 24
+hadamard-b   n=10 mean 20.73 median 20.83 min 17.98 max 21.93  QA score 24 / 24
+tuned-b      n=10 mean 20.91 median 21.38 min 17.89 max 22.15  QA score 24 / 24
+all-b        n=10 mean 20.99 median 21.16 min 17.06 max 22.63  QA score 24 / 24
+graph.json span 78.1 ms/step, busy 66.6, idle 11.5, kernels 2427/step
+   host wait (BatchStreamOp)     26.59 ms
+   quantized GEMV                19.03 ms
+   expert copy                    7.91 ms
+   attention                      6.05 ms
+   other                          4.68 ms
+   dense GEMM/GEMV                2.34 ms
+all-prof.json span 73.8 ms/step, busy 62.4, idle 11.4, kernels 2418/step
+   host wait (BatchStreamOp)     25.14 ms
+   quantized GEMV                19.25 ms
+   expert copy                    8.36 ms
+   other                          4.71 ms
+   attention                      3.41 ms
+   dense GEMM/GEMV                1.54 ms
+   hadamard kernel 80.0 per step, 2.440925 us each

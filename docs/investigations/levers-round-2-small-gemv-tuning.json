@@ -1,0 +1,212 @@
+{
+ "gfx1030|lib:small_gemv:f6534b4865ba:10240x2560xfloat16|1": {
+  "default_us": 115.43,
+  "params": {
+   "backend": "small",
+   "block_k": 2048,
+   "block_n": 1,
+   "warps": 2
+  },
+  "us": 115.46
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:10240x2560xfloat16|2": {
+  "default_us": 142.3,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 2,
+   "warps": 1
+  },
+  "us": 115.77
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:10240x2560xfloat16|3": {
+  "default_us": 150.21,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 2,
+   "warps": 2
+  },
+  "us": 117.16
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:10240x2560xfloat16|4": {
+  "default_us": 154.7,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 2,
+   "warps": 2
+  },
+  "us": 117.11
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:128x512xfloat16|1": {
+  "default_us": 3.86,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 1,
+   "warps": 1
+  },
+  "us": 3.59
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:128x512xfloat16|8": {
+  "default_us": 4.77,
+  "params": {
+   "backend": "small",
+   "block_k": 256,
+   "block_n": 1,
+   "warps": 2
+  },
+  "us": 4.69
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:2560x2560xfloat16|1": {
+  "default_us": 17.07,
+  "params": {
+   "backend": "small",
+   "block_k": 1024,
+   "block_n": 2,
+   "warps": 2
+  },
+  "us": 15.49
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:2560x2560xfloat16|2": {
+  "default_us": 37.43,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 8,
+   "warps": 2
+  },
+  "us": 20.06
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:2560x2560xfloat16|3": {
+  "default_us": 37.65,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 8,
+   "warps": 2
+  },
+  "us": 20.11
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:2560x2560xfloat16|4": {
+  "default_us": 37.76,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 8,
+   "warps": 2
+  },
+  "us": 20.24
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:32x5120xfloat16|1": {
+  "default_us": 4.89,
+  "params": {
+   "backend": "small",
+   "block_k": 2048,
+   "block_n": 1,
+   "warps": 8
+  },
+  "us": 4.65
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:4096x1280xfloat16|1": {
+  "default_us": 14.1,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 1,
+   "warps": 1
+  },
+  "us": 13.23
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:512x5120xfloat16|1": {
+  "default_us": 9.88,
+  "params": {
+   "backend": "small",
+   "block_k": 1024,
+   "block_n": 1,
+   "warps": 1
+  },
+  "us": 9.08
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:640x2560xfloat16|1": {
+  "default_us": 7.88,
+  "params": {
+   "backend": "small",
+   "block_k": 1024,
+   "block_n": 2,
+   "warps": 2
+  },
+  "us": 7.89
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:640x2560xfloat16|2": {
+  "default_us": 14.1,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 4,
+   "warps": 1
+  },
+  "us": 9.38
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:640x2560xfloat16|3": {
+  "default_us": 14.27,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 4,
+   "warps": 1
+  },
+  "us": 9.46
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:640x2560xfloat16|4": {
+  "default_us": 14.21,
+  "params": {
+   "backend": "small",
+   "block_k": 512,
+   "block_n": 4,
+   "warps": 1
+  },
+  "us": 9.42
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:96x2560xfloat16|1": {
+  "default_us": 4.5,
+  "params": {
+   "backend": "small",
+   "block_k": 2048,
+   "block_n": 1,
+   "warps": 1
+  },
+  "us": 4.45
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:96x2560xfloat16|2": {
+  "default_us": 6.85,
+  "params": {
+   "backend": "small",
+   "block_k": 1024,
+   "block_n": 2,
+   "warps": 2
+  },
+  "us": 5.76
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:96x2560xfloat16|3": {
+  "default_us": 5.73,
+  "params": {
+   "backend": "small",
+   "block_k": 1024,
+   "block_n": 1,
+   "warps": 4
+  },
+  "us": 5.49
+ },
+ "gfx1030|lib:small_gemv:f6534b4865ba:96x2560xfloat16|4": {
+  "default_us": 5.73,
+  "params": {
+   "backend": "small",
+   "block_k": 2048,
+   "block_n": 1,
+   "warps": 8
+  },
+  "us": 5.61
+ }
+}

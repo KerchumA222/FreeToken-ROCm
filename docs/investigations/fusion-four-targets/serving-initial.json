@@ -1,0 +1,170 @@
+[
+  {
+    "arm": 0,
+    "enabled": false,
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|>",
+        "sha256": "45e904d3e4cb028de142064cc4a8af601dc7a92bdeb88db08a2a3b940e993721",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 55.72446454800666,
+        "ttft_ms": 546.5729460120201
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_end|>\n<|im_start|>assistant\n\n\n\n\n```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```python",
+        "sha256": "9961d7f92066eb0c8940a88162ccbba0be67fce1af7a1dc6fb068f837a9efafb",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 58.76953684018997,
+        "ttft_ms": 525.875881081447
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the standard multiplication algorithm or a decomposition method for easier mental calculation.\n\n### Method 1: Decomposition (Distributive Property)\n\nWe can break down $19$ into $20 - 1$ to make the calculation simpler, as multiplying by 20 is easier than multiplying by 19.\n\n$$\n37 \\times 19 = 37 \\times (20 - 1)\n$$\n\n**Step 1:** Multiply 37 by 20.\n$$\n37 \\times 2",
+        "sha256": "a28eb0db9fbd3a957b4d7573bb960c4f1dcace5f20292bdf85be05d5c4f14afa",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 53.93433012411927,
+        "ttft_ms": 570.6107029691339
+      }
+    ]
+  },
+  {
+    "arm": 1,
+    "enabled": true,
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case constant time complexity, or $O(1)$, for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n",
+        "sha256": "dac07f4b5749a91cc93d6a21258145a6502275efdeab33b803d3b71e9ffa0eba",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 55.79049401035506,
+        "ttft_ms": 563.7118319282308
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    \n    Args:\n        lst: A list to be reversed.\n        \n    Returns:\n        A new list that is the reverse of the input list.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_start|>assistant\n\nThe user wants a Python function that reverses a list without mutating it. I already provided a simple solution using slicing (`lst[::-1]`), which creates a new list and doesn't modify the original. Let me think about whether I should",
+        "sha256": "8ae2ed2b0a1e9adfea420256f264536de8d770355b11a5b4917956793009acaf",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 48.00103882443361,
+        "ttft_ms": 556.0639860341325
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the **decomposition method** (also known as the distributive property) to break the numbers into simpler parts. This is often easier to do mentally than standard long multiplication.\n\n### Step-by-Step Calculation\n\n**1. Break down the number 19**\nWe can rewrite $19$ as $(20 - 1)$ because 20 is a \"round\" number that is easy to multiply by.\n\nSo, the problem becomes:\n$$ 37 \\times (20 - 1) $$\n\n**2. Apply",
+        "sha256": "c3aa2d3490e395f6464bb582e4fe6e65b0e2844fa68a4ea0ef2433138be203c1",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 54.10680903430997,
+        "ttft_ms": 553.8680460304022
+      }
+    ]
+  },
+  {
+    "arm": 2,
+    "enabled": true,
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case constant time complexity, or $O(1)$, for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n",
+        "sha256": "dac07f4b5749a91cc93d6a21258145a6502275efdeab33b803d3b71e9ffa0eba",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 56.20840439633925,
+        "ttft_ms": 556.5937670180574
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    \n    Args:\n        lst: A list to be reversed.\n        \n    Returns:\n        A new list that is the reverse of the input list.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_start|>assistant\n\nThe user wants a Python function that reverses a list without mutating it. I already provided a simple solution using slicing (`lst[::-1]`), which creates a new list and doesn't modify the original. Let me think about whether I should",
+        "sha256": "8ae2ed2b0a1e9adfea420256f264536de8d770355b11a5b4917956793009acaf",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 50.897556077903594,
+        "ttft_ms": 530.2804670063779
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the **decomposition method** (also known as the distributive property) to break the numbers into simpler parts. This is often easier to do mentally than standard long multiplication.\n\n### Step-by-Step Calculation\n\n**1. Break down the number 19**\nWe can rewrite $19$ as $(20 - 1)$ because 20 is a \"round\" number that is easy to multiply by.\n\nSo, the problem becomes:\n$$ 37 \\times (20 - 1) $$\n\n**2. Apply",
+        "sha256": "c3aa2d3490e395f6464bb582e4fe6e65b0e2844fa68a4ea0ef2433138be203c1",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 53.34192733551136,
+        "ttft_ms": 549.68470800668
+      }
+    ]
+  },
+  {
+    "arm": 3,
+    "enabled": false,
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|>",
+        "sha256": "45e904d3e4cb028de142064cc4a8af601dc7a92bdeb88db08a2a3b940e993721",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 55.66290985240352,
+        "ttft_ms": 553.7924410309643
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_end|>\n<|im_start|>assistant\n\n\n\n\n```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```python",
+        "sha256": "9961d7f92066eb0c8940a88162ccbba0be67fce1af7a1dc6fb068f837a9efafb",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 58.10518071562439,
+        "ttft_ms": 530.9356159996241
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the standard multiplication algorithm or a decomposition method for easier mental calculation.\n\n### Method 1: Decomposition (Distributive Property)\n\nWe can break down $19$ into $20 - 1$ to make the calculation simpler, as multiplying by 20 is easier than multiplying by 19.\n\n$$\n37 \\times 19 = 37 \\times (20 - 1)\n$$\n\n**Step 1:** Multiply 37 by 20.\n$$\n37 \\times 2",
+        "sha256": "a28eb0db9fbd3a957b4d7573bb960c4f1dcace5f20292bdf85be05d5c4f14afa",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 55.665592115307945,
+        "ttft_ms": 527.2599270101637
+      }
+    ]
+  }
+]

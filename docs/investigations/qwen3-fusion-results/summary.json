@@ -1,0 +1,14 @@
+{
+  "passed": true,
+  "decode_tok_s": {
+    "False": 88.4621640725808,
+    "True": 88.62912808437282
+  },
+  "max_engine_logit_rms": {
+    "0": 0.01428535021841526,
+    "1": 0.014881080947816372
+  },
+  "engine_positions_per_arm": 68,
+  "matched_serving_responses_per_arm": 12,
+  "selected_regions": 12
+}

@@ -1,0 +1,430 @@
+[
+  {
+    "prompt": "The capital of France is",
+    "comparisons": [
+      {
+        "step": 0,
+        "max_abs": 0.0390625,
+        "rms": 0.009012183174490929,
+        "top1_equal": true
+      },
+      {
+        "step": 1,
+        "max_abs": 0.02978515625,
+        "rms": 0.0068419561721384525,
+        "top1_equal": true
+      },
+      {
+        "step": 2,
+        "max_abs": 0.029296875,
+        "rms": 0.0067841652780771255,
+        "top1_equal": true
+      },
+      {
+        "step": 3,
+        "max_abs": 0.023681640625,
+        "rms": 0.005517988931387663,
+        "top1_equal": true
+      },
+      {
+        "step": 4,
+        "max_abs": 0.041015625,
+        "rms": 0.007835411466658115,
+        "top1_equal": true
+      },
+      {
+        "step": 5,
+        "max_abs": 0.03515625,
+        "rms": 0.00692506181076169,
+        "top1_equal": true
+      },
+      {
+        "step": 6,
+        "max_abs": 0.046875,
+        "rms": 0.01428535021841526,
+        "top1_equal": true
+      },
+      {
+        "step": 7,
+        "max_abs": 0.0546875,
+        "rms": 0.010989435017108917,
+        "top1_equal": true
+      },
+      {
+        "step": 8,
+        "max_abs": 0.046875,
+        "rms": 0.009063540026545525,
+        "top1_equal": true
+      },
+      {
+        "step": 9,
+        "max_abs": 0.033203125,
+        "rms": 0.009085104800760746,
+        "top1_equal": true
+      },
+      {
+        "step": 10,
+        "max_abs": 0.033203125,
+        "rms": 0.007411635480821133,
+        "top1_equal": true
+      },
+      {
+        "step": 11,
+        "max_abs": 0.03515625,
+        "rms": 0.0074433134868741035,
+        "top1_equal": true
+      },
+      {
+        "step": 12,
+        "max_abs": 0.0390625,
+        "rms": 0.008189606480300426,
+        "top1_equal": true
+      },
+      {
+        "step": 13,
+        "max_abs": 0.03515625,
+        "rms": 0.008046355098485947,
+        "top1_equal": true
+      },
+      {
+        "step": 14,
+        "max_abs": 0.0546875,
+        "rms": 0.010112421587109566,
+        "top1_equal": true
+      },
+      {
+        "step": 15,
+        "max_abs": 0.04296875,
+        "rms": 0.008892533369362354,
+        "top1_equal": true
+      },
+      {
+        "step": 16,
+        "max_abs": 0.025390625,
+        "rms": 0.006033625919371843,
+        "top1_equal": true
+      }
+    ]
+  },
+  {
+    "prompt": "def fibonacci(n):",
+    "comparisons": [
+      {
+        "step": 0,
+        "max_abs": 0.03125,
+        "rms": 0.00751058105379343,
+        "top1_equal": true
+      },
+      {
+        "step": 1,
+        "max_abs": 0.056640625,
+        "rms": 0.008238270878791809,
+        "top1_equal": true
+      },
+      {
+        "step": 2,
+        "max_abs": 0.03173828125,
+        "rms": 0.007088337559252977,
+        "top1_equal": true
+      },
+      {
+        "step": 3,
+        "max_abs": 0.033203125,
+        "rms": 0.0063839806243777275,
+        "top1_equal": true
+      },
+      {
+        "step": 4,
+        "max_abs": 0.03515625,
+        "rms": 0.0074514648877084255,
+        "top1_equal": true
+      },
+      {
+        "step": 5,
+        "max_abs": 0.02734375,
+        "rms": 0.0053918925113976,
+        "top1_equal": true
+      },
+      {
+        "step": 6,
+        "max_abs": 0.0302734375,
+        "rms": 0.006322511006146669,
+        "top1_equal": true
+      },
+      {
+        "step": 7,
+        "max_abs": 0.03515625,
+        "rms": 0.006763754412531853,
+        "top1_equal": true
+      },
+      {
+        "step": 8,
+        "max_abs": 0.041015625,
+        "rms": 0.005397386848926544,
+        "top1_equal": true
+      },
+      {
+        "step": 9,
+        "max_abs": 0.037841796875,
+        "rms": 0.008100626058876514,
+        "top1_equal": true
+      },
+      {
+        "step": 10,
+        "max_abs": 0.054046630859375,
+        "rms": 0.0080293333157897,
+        "top1_equal": true
+      },
+      {
+        "step": 11,
+        "max_abs": 0.03515625,
+        "rms": 0.007075843866914511,
+        "top1_equal": true
+      },
+      {
+        "step": 12,
+        "max_abs": 0.02734375,
+        "rms": 0.005528109613806009,
+        "top1_equal": true
+      },
+      {
+        "step": 13,
+        "max_abs": 0.04296875,
+        "rms": 0.00918632373213768,
+        "top1_equal": true
+      },
+      {
+        "step": 14,
+        "max_abs": 0.03515625,
+        "rms": 0.008435891009867191,
+        "top1_equal": true
+      },
+      {
+        "step": 15,
+        "max_abs": 0.0390625,
+        "rms": 0.008125788532197475,
+        "top1_equal": true
+      },
+      {
+        "step": 16,
+        "max_abs": 0.04296875,
+        "rms": 0.00951121561229229,
+        "top1_equal": true
+      }
+    ]
+  },
+  {
+    "prompt": "What is 17 plus 25?",
+    "comparisons": [
+      {
+        "step": 0,
+        "max_abs": 0.046875,
+        "rms": 0.010834100656211376,
+        "top1_equal": true
+      },
+      {
+        "step": 1,
+        "max_abs": 0.03125,
+        "rms": 0.006253617815673351,
+        "top1_equal": true
+      },
+      {
+        "step": 2,
+        "max_abs": 0.0390625,
+        "rms": 0.0067393118515610695,
+        "top1_equal": true
+      },
+      {
+        "step": 3,
+        "max_abs": 0.0255126953125,
+        "rms": 0.0060232775285840034,
+        "top1_equal": true
+      },
+      {
+        "step": 4,
+        "max_abs": 0.03533935546875,
+        "rms": 0.008544538170099258,
+        "top1_equal": true
+      },
+      {
+        "step": 5,
+        "max_abs": 0.025390625,
+        "rms": 0.0052341073751449585,
+        "top1_equal": true
+      },
+      {
+        "step": 6,
+        "max_abs": 0.03125,
+        "rms": 0.006521299947053194,
+        "top1_equal": true
+      },
+      {
+        "step": 7,
+        "max_abs": 0.01953125,
+        "rms": 0.004219019319862127,
+        "top1_equal": true
+      },
+      {
+        "step": 8,
+        "max_abs": 0.03125,
+        "rms": 0.009061834774911404,
+        "top1_equal": true
+      },
+      {
+        "step": 9,
+        "max_abs": 0.0390625,
+        "rms": 0.011084165424108505,
+        "top1_equal": true
+      },
+      {
+        "step": 10,
+        "max_abs": 0.0390625,
+        "rms": 0.007769179996103048,
+        "top1_equal": true
+      },
+      {
+        "step": 11,
+        "max_abs": 0.041015625,
+        "rms": 0.0074781738221645355,
+        "top1_equal": true
+      },
+      {
+        "step": 12,
+        "max_abs": 0.03125,
+        "rms": 0.005290941800922155,
+        "top1_equal": true
+      },
+      {
+        "step": 13,
+        "max_abs": 0.017578125,
+        "rms": 0.0038310287054628134,
+        "top1_equal": true
+      },
+      {
+        "step": 14,
+        "max_abs": 0.03125,
+        "rms": 0.004837393760681152,
+        "top1_equal": true
+      },
+      {
+        "step": 15,
+        "max_abs": 0.0205078125,
+        "rms": 0.004984110593795776,
+        "top1_equal": true
+      },
+      {
+        "step": 16,
+        "max_abs": 0.033203125,
+        "rms": 0.00604239571839571,
+        "top1_equal": true
+      }
+    ]
+  },
+  {
+    "prompt": "Explain why the sky looks blue.",
+    "comparisons": [
+      {
+        "step": 0,
+        "max_abs": 0.0390625,
+        "rms": 0.007684134412556887,
+        "top1_equal": true
+      },
+      {
+        "step": 1,
+        "max_abs": 0.02783203125,
+        "rms": 0.005731291137635708,
+        "top1_equal": true
+      },
+      {
+        "step": 2,
+        "max_abs": 0.0546875,
+        "rms": 0.010789862833917141,
+        "top1_equal": true
+      },
+      {
+        "step": 3,
+        "max_abs": 0.0546875,
+        "rms": 0.010272488929331303,
+        "top1_equal": true
+      },
+      {
+        "step": 4,
+        "max_abs": 0.0517578125,
+        "rms": 0.010756448842585087,
+        "top1_equal": true
+      },
+      {
+        "step": 5,
+        "max_abs": 0.056640625,
+        "rms": 0.013391312211751938,
+        "top1_equal": true
+      },
+      {
+        "step": 6,
+        "max_abs": 0.03515625,
+        "rms": 0.006859772372990847,
+        "top1_equal": true
+      },
+      {
+        "step": 7,
+        "max_abs": 0.03125,
+        "rms": 0.00809781439602375,
+        "top1_equal": true
+      },
+      {
+        "step": 8,
+        "max_abs": 0.03515625,
+        "rms": 0.007154823746532202,
+        "top1_equal": true
+      },
+      {
+        "step": 9,
+        "max_abs": 0.05078125,
+        "rms": 0.01026681438088417,
+        "top1_equal": true
+      },
+      {
+        "step": 10,
+        "max_abs": 0.04296875,
+        "rms": 0.012046587653458118,
+        "top1_equal": true
+      },
+      {
+        "step": 11,
+        "max_abs": 0.046875,
+        "rms": 0.009729404002428055,
+        "top1_equal": true
+      },
+      {
+        "step": 12,
+        "max_abs": 0.04296875,
+        "rms": 0.008667507208883762,
+        "top1_equal": true
+      },
+      {
+        "step": 13,
+        "max_abs": 0.0390625,
+        "rms": 0.007916045375168324,
+        "top1_equal": true
+      },
+      {
+        "step": 14,
+        "max_abs": 0.0625,
+        "rms": 0.011525174602866173,
+        "top1_equal": true
+      },
+      {
+        "step": 15,
+        "max_abs": 0.048828125,
+        "rms": 0.010100942105054855,
+        "top1_equal": true
+      },
+      {
+        "step": 16,
+        "max_abs": 0.033203125,
+        "rms": 0.0068457722663879395,
+        "top1_equal": true
+      }
+    ]
+  }
+]

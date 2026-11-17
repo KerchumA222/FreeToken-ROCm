@@ -1,0 +1,742 @@
+{
+ "segments": [
+  {
+   "kernels": [
+    "",
+    "at::native::vectorized_elementwise_kernel<4, at::native::float16_copy_kernel_cuda",
+    "at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::Half>, std::array<char*, 3ul> >",
+    "_mhc_stage1_kernel",
+    "_mhc_stage23_kernel",
+    "_rmsnorm_kernel",
+    "quantize_q8_1<__half>"
+   ],
+   "length": 7,
+   "before": "mul_mat_vec_q<ggml_type_29, 1, false, false, false, float>",
+   "after": "mul_mat_vec_q<ggml_type_8, 1, false, false, false, __half>",
+   "count_per_step": 37.0,
+   "saved_ms_per_step": 1.2057180571614585,
+   "mean_us": [
+    2.6074729729729733,
+    2.782963963963964,
+    3.5033243243243244,
+    7.037387387387387,
+    6.312527027027027,
+    2.321162162162162,
+    1.9182792792792793
+   ],
+   "first_positions": [
+    188,
+    295,
+    344
+   ],
+   "gap_us": 4.135008665892455,
+   "sites": [
+    "freetoken/kernel/ggml.py(193): moe_weighted_sum <- python/freetoken/layers/quantization/moe/gguf.py(112): apply",
+    "python/freetoken/layers/quantization/moe/gguf.py(112): apply <- python/freetoken/layers/quantization/moe/base.py(196): apply",
+    "python/freetoken/models/deepseek_v41/moe.py(127): forward <- python/freetoken/models/deepseek_v41/model.py(155): ffn_step",
+    "freetoken/kernel/triton/mhc.py(220): _mhc_fused_launch <- freetoken/kernel/triton/mhc.py(323): mhc_fused_post_pre_single_pass_triton",
+    "freetoken/kernel/triton/norm.py(123): _rmsnorm <- freetoken/kernel/triton/norm.py(154): rmsnorm",
+    "freetoken/kernel/ggml.py(119): quantize_q8_1 <- python/freetoken/layers/quantization/linear/gguf.py(97): apply_shared"
+   ]
+  },
+  {
+   "kernels": [
+    "_mhc_stage1_kernel",
+    "_mhc_stage23_kernel",
+    "_rmsnorm_kernel",
+    "_bf16_gemv_fp32_kernel",
+    "_router_select_kernel",
+    "quantize_q8_1<__half>"
+   ],
+   "length": 6,
+   "before": "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+   "after": "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+   "count_per_step": 40.0,
+   "saved_ms_per_step": 1.1252257975260416,
+   "mean_us": [
+    8.124008333333332,
+    6.4048375,
+    2.3380041666666664,
+    12.3818625,
+    8.850191666666666,
+    1.9171666666666667
+   ],
+   "first_positions": [
+    75,
+    164,
+    271
+   ],
+   "gap_us": 4.130753987630208,
+   "sites": [
+    "freetoken/kernel/triton/mhc.py(220): _mhc_fused_launch <- freetoken/kernel/triton/mhc.py(323): mhc_fused_post_pre_single_pass_triton",
+    "freetoken/kernel/triton/norm.py(123): _rmsnorm <- freetoken/kernel/triton/norm.py(154): rmsnorm",
+    "freetoken/kernel/triton/dsv4/bf16_linear.py(43): bf16_linear_fp32 <- python/freetoken/models/deepseek_v41/moe.py(62): forward",
+    "freetoken/kernel/triton/dsv4/router.py(70): router_select <- python/freetoken/models/deepseek_v41/moe.py(62): forward",
+    "freetoken/kernel/ggml.py(65): mul_mat <- python/freetoken/layers/quantization/linear/gguf.py(26): apply"
+   ],
+   "sites_approximate": true
+  },
+  {
+   "kernels": [
+    "_sparse_attn_splitk_merge_kernel",
+    "_rotate_rows_kernel",
+    "_rope_decode_kernel",
+    "quantize_q8_1<__half>"
+   ],
+   "length": 4,
+   "before": "_sparse_attn_packed_splitk_kernel",
+   "after": "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+   "count_per_step": 40.0,
+   "saved_ms_per_step": 0.6506834557291666,
+   "mean_us": [
+    3.718008333333333,
+    19.25636666666667,
+    1.8548333333333333,
+    2.229
+   ],
+   "first_positions": [
+    68,
+    157,
+    264
+   ],
+   "gap_us": 4.877851019965278,
+   "sites": [
+    "freetoken/kernel/triton/dsv41/sparse_attn.py(315): sparse_attn_packed <- freetoken/attention/dsv41_sparse.py(426): attend",
+    "freetoken/kernel/triton/dsv41/sparse_attn.py(279): rotate_rows <- freetoken/kernel/triton/dsv41/sparse_attn.py(404): _unrotate",
+    "freetoken/kernel/triton/dsv4/rope.py(61): rope_decode_inplace <- python/freetoken/models/deepseek_v41/rope.py(50): apply_rotary_emb_decode",
+    "freetoken/kernel/ggml.py(144): mul_mat_id <- python/freetoken/models/deepseek_v41/attention.py(159): _wo_a_fused"
+   ]
+  },
+  {
+   "kernels": [
+    "_rope_decode_kernel",
+    "_rmsnorm_kernel",
+    "_rope_decode_kernel",
+    "_pack_turboquant_fused_kernel",
+    "_rotate_rows_kernel"
+   ],
+   "length": 5,
+   "before": "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+   "after": "_sparse_attn_packed_splitk_kernel",
+   "count_per_step": 32.0,
+   "saved_ms_per_step": 0.5874030684895833,
+   "mean_us": [
+    1.8629635416666668,
+    2.0135833333333335,
+    1.7335833333333335,
+    10.741541666666668,
+    29.34361979166667
+   ],
+   "first_positions": [
+    62,
+    151,
+    307
+   ],
+   "gap_us": 4.190743764241536,
+   "sites": [
+    "freetoken/kernel/triton/dsv4/rope.py(61): rope_decode_inplace <- python/freetoken/models/deepseek_v41/rope.py(50): apply_rotary_emb_decode",
+    "freetoken/kernel/triton/norm.py(123): _rmsnorm <- freetoken/kernel/triton/norm.py(154): rmsnorm",
+    "freetoken/kernel/triton/dsv41/pack.py(232): pack_turboquant_rows <- freetoken/kvcache/dsv4/v41_pool.py(274): store_window",
+    "freetoken/kernel/triton/dsv41/sparse_attn.py(279): rotate_rows <- freetoken/kernel/triton/dsv41/sparse_attn.py(315): sparse_attn_packed"
+   ]
+  },
+  {
+   "kernels": [
+    "_rmsnorm_kernel",
+    "quantize_q8_1<__half>"
+   ],
+   "length": 2,
+   "before": "mul_mat_vec_q<ggml_type_8, 1, false, false, false, __half>",
+   "after": "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+   "count_per_step": 43.0,
+   "saved_ms_per_step": 0.20721504309895833,
+   "mean_us": [
+    2.32784496124031,
+    1.7650503875968993
+   ],
+   "first_positions": [
+    55,
+    59,
+    144
+   ],
+   "gap_us": 4.113120382146318,
+   "sites": [
+    "freetoken/kernel/triton/norm.py(123): _rmsnorm <- freetoken/kernel/triton/norm.py(154): rmsnorm",
+    "freetoken/kernel/ggml.py(119): quantize_q8_1 <- python/freetoken/layers/quantization/linear/gguf.py(97): apply_shared"
+   ]
+  },
+  {
+   "kernels": [
+    "at::native::vectorized_elementwise_kernel<4, at::native::float16tofloat32_copy_kernel_cuda",
+    "quantize_q8_1<float>"
+   ],
+   "length": 2,
+   "before": "fast_index_copy_multi<int, 1024ul, 8ul>",
+   "after": "mul_mat_vec_q<ggml_type_16, 1, true, false, false, float>",
+   "count_per_step": 40.0,
+   "saved_ms_per_step": 0.20025136276041666,
+   "mean_us": [
+    3.243666666666667,
+    2.1695125
+   ],
+   "first_positions": [
+    94,
+    183,
+    290
+   ],
+   "gap_us": 4.138545735677083,
+   "sites": [
+    "python/freetoken/layers/quantization/moe/gguf.py(112): apply <- python/freetoken/layers/quantization/moe/base.py(196): apply",
+    "freetoken/kernel/ggml.py(172): mul_mat_id_glu <- python/freetoken/layers/quantization/moe/gguf.py(112): apply"
+   ]
+  },
+  {
+   "kernels": [
+    "_swiglu_kernel",
+    "quantize_q8_1<__half>"
+   ],
+   "length": 2,
+   "before": "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+   "after": "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+   "count_per_step": 40.0,
+   "saved_ms_per_step": 0.19198335286458335,
+   "mean_us": [
+    2.3558375,
+    1.8071666666666668
+   ],
+   "first_positions": [
+    83,
+    172,
+    279
+   ],
+   "gap_us": 4.077583821614583,
+   "sites": [
+    "freetoken/kernel/triton/dsv4/swiglu.py(33): fused_swiglu <- python/freetoken/models/deepseek_v41/moe.py(97): forward",
+    "freetoken/kernel/ggml.py(65): mul_mat <- python/freetoken/layers/quantization/linear/gguf.py(26): apply"
+   ]
+  },
+  {
+   "kernels": [
+    "at::native::vectorized_elementwise_kernel<8, at::native::AUnaryFunctor<c10::Half, c10::Half, c10::Half, at::native::binary_internal::MulFunc",
+    "at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<long>, std::array<char*, 2ul> >",
+    "at::native::vectorized_elementwise_kernel<4, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda",
+    "at::native::elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl<at::native::direct_copy_kernel_cuda"
+   ],
+   "length": 4,
+   "before": "Cijk_H_PostGSU4",
+   "after": "_indexer_logits_packed_kernel",
+   "count_per_step": 8.0,
+   "saved_ms_per_step": 0.125747657421875,
+   "mean_us": [
+    2.9331666666666667,
+    2.3448333333333333,
+    3.069020833333333,
+    5.258166666666667
+   ],
+   "first_positions": [
+    253,
+    605,
+    997
+   ],
+   "gap_us": 4.126549614800347,
+   "sites": [
+    "python/freetoken/models/deepseek_v41/indexer.py(62): _queries <- python/freetoken/models/deepseek_v41/indexer.py(109): select_decode",
+    "python/freetoken/models/deepseek_v41/indexer.py(109): select_decode <- python/freetoken/models/deepseek_v41/attention.py(286): forward_decode"
+   ]
+  },
+  {
+   "kernels": [
+    "_rope_decode_kernel",
+    "_rmsnorm_kernel",
+    "_rope_decode_kernel",
+    "_pack_turboquant_fused_kernel"
+   ],
+   "length": 4,
+   "before": "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+   "after": "Cijk_Alik_Bljk_HHS_BH_MT32x8x16_SN_AMAS3_BL1_BS1_EPS1_GLVWA2_GLVWB2_GRVW2_GSU1_GSUASB_ISA1030_IU2_K1_KLA_LDL2_LRVW2_MMFGLC_NLCA1_NLCB1_PGR1_",
+   "count_per_step": 8.0,
+   "saved_ms_per_step": 0.11417392265625,
+   "mean_us": [
+    1.8698333333333332,
+    2.0173333333333336,
+    1.7431666666666665,
+    10.499041666666667
+   ],
+   "first_positions": [
+    200,
+    552,
+    944
+   ],
+   "gap_us": 4.187113444010417,
+   "sites": [
+    "freetoken/kernel/triton/dsv4/rope.py(61): rope_decode_inplace <- python/freetoken/models/deepseek_v41/rope.py(50): apply_rotary_emb_decode",
+    "freetoken/kernel/triton/norm.py(123): _rmsnorm <- freetoken/kernel/triton/norm.py(154): rmsnorm",
+    "freetoken/kernel/triton/dsv41/pack.py(232): pack_turboquant_rows <- freetoken/kvcache/dsv4/v41_pool.py(274): store_window"
+   ]
+  },
+  {
+   "kernels": [
+    "at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<long>, std::array<char*, 2ul> >",
+    "at::native::vectorized_elementwise_kernel<4, at::native::"
+   ],
+   "length": 2,
+   "before": "at::native::vectorized_elementwise_kernel<4, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda",
+   "after": "at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<long>, std::array<char*, 2ul> >",
+   "count_per_step": 9.0,
+   "saved_ms_per_step": 0.044518274999999996,
+   "mean_us": [
+    1.924925925925926,
+    3.3382592592592593
+   ],
+   "first_positions": [
+    15,
+    236,
+    239
+   ],
+   "gap_us": 4.17650462962963,
+   "sites": [
+    "freetoken/attention/dsv41_sparse.py(317): decode_store_rows <- python/freetoken/models/deepseek_v41/attention.py(286): forward_decode"
+   ]
+  },
+  {
+   "kernels": [
+    "_dsv41_topk_level_kernel",
+    "_dsv41_topk_final_kernel"
+   ],
+   "length": 2,
+   "before": "_indexer_logits_packed_kernel",
+   "after": "at::native::vectorized_elementwise_kernel<4, at::native::",
+   "count_per_step": 8.0,
+   "saved_ms_per_step": 0.040354410807291664,
+   "mean_us": [
+    16.394833333333334,
+    15.434041666666666
+   ],
+   "first_positions": [
+    258,
+    610,
+    1002
+   ],
+   "gap_us": 5.044301350911458,
+   "sites": [
+    "freetoken/kernel/triton/dsv41/topk.py(159): dsv41_topk <- freetoken/attention/dsv41_sparse.py(391): select_topk_in_candidates"
+   ]
+  },
+  {
+   "kernels": [
+    "_rope_decode_kernel",
+    "_act_quant_inplace_kernel"
+   ],
+   "length": 2,
+   "before": "Cijk_Alik_Bljk_HHS_BH_MT32x8x16_SN_AMAS3_BL1_BS1_EPS1_GLVWA2_GLVWB2_GRVW2_GSU1_GSUASB_ISA1030_IU2_K1_KLA_LDL2_LRVW2_MMFGLC_NLCA1_NLCB1_PGR1_",
+   "after": "Cijk_Alik_Bljk_HHS_BH_MT32x32x8_SN_AMAS3_BL1_BS1_EPS1_GLVWA2_GLVWB2_GRVW2_GSU4_GSUAMB_ISA1030_IU2_K1_KLA_LDL2_LRVW2_MMFGLC_NLCA1_NLCB1_PGR1_",
+   "count_per_step": 8.0,
+   "saved_ms_per_step": 0.03866036184895833,
+   "mean_us": [
+    1.5081666666666667,
+    3.7131666666666665
+   ],
+   "first_positions": [
+    249,
+    601,
+    993
+   ],
+   "gap_us": 4.229278564453125,
+   "sites": [
+    "freetoken/kernel/triton/dsv4/rope.py(61): rope_decode_inplace <- python/freetoken/models/deepseek_v41/rope.py(50): apply_rotary_emb_decode",
+    "freetoken/kernel/triton/dsv4/fp8_linear.py(201): fp4_act_quant_inplace <- python/freetoken/models/deepseek_v41/indexer.py(62): _queries"
+   ]
+  }
+ ],
+ "chains": [
+  {
+   "kernels": [
+    "_mhc_stage1_kernel",
+    "_mhc_stage23_kernel",
+    "_rmsnorm_kernel",
+    "_bf16_gemv_fp32_kernel",
+    "_router_select_kernel",
+    "quantize_q8_1<__half>",
+    "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+    "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+    "_swiglu_kernel",
+    "quantize_q8_1<__half>",
+    "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+    "_lru_ensure_kernel",
+    "__amd_rocclr_copyBuffer",
+    "__amd_rocclr_copyBuffer",
+    "BatchStreamOp",
+    "BatchStreamOp"
+   ],
+   "length": 16,
+   "before": "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+   "after": "BatchStreamOp",
+   "count_per_step": 40.0,
+   "saved_ms_per_step": 3.2818462022135417,
+   "mean_us": [
+    8.124008333333332,
+    6.4048375,
+    2.3380041666666664,
+    12.3818625,
+    8.850191666666666,
+    1.9171666666666667,
+    20.588195833333334,
+    20.531029166666666,
+    2.3558375,
+    1.8071666666666668,
+    20.71837916666667,
+    4.100170833333333,
+    2.866004166666667,
+    2.4828333333333332,
+    3.0753333333333335,
+    2.7571708333333333
+   ],
+   "first_positions": [
+    75,
+    164,
+    271
+   ],
+   "gap_us": 4.452764892578125,
+   "sites": [
+    "freetoken/kernel/triton/mhc.py(220): _mhc_fused_launch <- freetoken/kernel/triton/mhc.py(323): mhc_fused_post_pre_single_pass_triton",
+    "freetoken/kernel/triton/norm.py(123): _rmsnorm <- freetoken/kernel/triton/norm.py(154): rmsnorm",
+    "freetoken/kernel/triton/dsv4/bf16_linear.py(43): bf16_linear_fp32 <- python/freetoken/models/deepseek_v41/moe.py(62): forward",
+    "freetoken/kernel/triton/dsv4/router.py(70): router_select <- python/freetoken/models/deepseek_v41/moe.py(62): forward",
+    "freetoken/kernel/ggml.py(65): mul_mat <- python/freetoken/layers/quantization/linear/gguf.py(26): apply",
+    "freetoken/kernel/triton/dsv4/swiglu.py(33): fused_swiglu <- python/freetoken/models/deepseek_v41/moe.py(97): forward",
+    "freetoken/moe/offload_kernels.py(31): ensure_experts <- freetoken/moe/offload_cache.py(1205): ensure_experts"
+   ],
+   "sites_approximate": true
+  },
+  {
+   "kernels": [
+    "",
+    "at::native::vectorized_elementwise_kernel<4, at::native::float16_copy_kernel_cuda",
+    "at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::Half>, std::array<char*, 3ul> >",
+    "_mhc_stage1_kernel",
+    "_mhc_stage23_kernel",
+    "_rmsnorm_kernel",
+    "quantize_q8_1<__half>",
+    "mul_mat_vec_q<ggml_type_8, 1, false, false, false, __half>",
+    "mul_mat_vec_q<ggml_type_8, 1, false, false, false, __half>",
+    "_rmsnorm_kernel",
+    "quantize_q8_1<__half>",
+    "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+    "_rope_decode_kernel",
+    "_rmsnorm_kernel",
+    "_rope_decode_kernel",
+    "_pack_turboquant_fused_kernel"
+   ],
+   "length": 16,
+   "before": "mul_mat_vec_q<ggml_type_29, 1, false, false, false, float>",
+   "after": "_rotate_rows_kernel",
+   "count_per_step": 37.0,
+   "saved_ms_per_step": 2.9355707890624996,
+   "mean_us": [
+    2.6074729729729733,
+    2.782963963963964,
+    3.5033243243243244,
+    7.037387387387387,
+    6.312527027027027,
+    2.321162162162162,
+    1.9182792792792793,
+    17.59487837837838,
+    9.256495495495496,
+    2.3035135135135136,
+    1.7400855855855855,
+    68.20272522522522,
+    1.8622477477477477,
+    2.0126936936936937,
+    1.732153153153153,
+    10.528585585585585
+   ],
+   "first_positions": [
+    188,
+    295,
+    344
+   ],
+   "gap_us": 4.267208028340841,
+   "sites": [
+    "freetoken/kernel/ggml.py(193): moe_weighted_sum <- python/freetoken/layers/quantization/moe/gguf.py(112): apply",
+    "python/freetoken/layers/quantization/moe/gguf.py(112): apply <- python/freetoken/layers/quantization/moe/base.py(196): apply",
+    "python/freetoken/models/deepseek_v41/moe.py(127): forward <- python/freetoken/models/deepseek_v41/model.py(155): ffn_step",
+    "freetoken/kernel/triton/mhc.py(220): _mhc_fused_launch <- freetoken/kernel/triton/mhc.py(323): mhc_fused_post_pre_single_pass_triton",
+    "freetoken/kernel/triton/norm.py(123): _rmsnorm <- freetoken/kernel/triton/norm.py(154): rmsnorm",
+    "freetoken/kernel/ggml.py(119): quantize_q8_1 <- python/freetoken/layers/quantization/linear/gguf.py(97): apply_shared",
+    "freetoken/kernel/ggml.py(65): mul_mat <- python/freetoken/layers/quantization/linear/gguf.py(26): apply",
+    "freetoken/kernel/triton/dsv4/rope.py(61): rope_decode_inplace <- python/freetoken/models/deepseek_v41/rope.py(50): apply_rotary_emb_decode",
+    "freetoken/kernel/triton/dsv41/pack.py(232): pack_turboquant_rows <- freetoken/kvcache/dsv4/v41_pool.py(274): store_window"
+   ]
+  },
+  {
+   "kernels": [
+    "_rotate_rows_kernel",
+    "_sparse_attn_packed_splitk_kernel",
+    "_sparse_attn_splitk_merge_kernel",
+    "_rotate_rows_kernel",
+    "_rope_decode_kernel",
+    "quantize_q8_1<__half>",
+    "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>",
+    "quantize_q8_1<__half>",
+    "mul_mat_vec_q<ggml_type_13, 1, false, false, false, __half>"
+   ],
+   "length": 9,
+   "before": "_pack_turboquant_fused_kernel",
+   "after": "_mhc_stage1_kernel",
+   "count_per_step": 40.0,
+   "saved_ms_per_step": 1.6727382108072915,
+   "mean_us": [
+    29.484204166666665,
+    63.122904166666665,
+    3.718008333333333,
+    19.25636666666667,
+    1.8548333333333333,
+    2.229,
+    51.32792083333334,
+    1.828175,
+    62.82427916666666
+   ],
+   "first_positions": [
+    66,
+    155,
+    262
+   ],
+   "gap_us": 4.9317064921061196,
+   "sites": [
+    "freetoken/kernel/triton/dsv41/sparse_attn.py(279): rotate_rows <- freetoken/kernel/triton/dsv41/sparse_attn.py(315): sparse_attn_packed",
+    "freetoken/kernel/triton/dsv41/sparse_attn.py(315): sparse_attn_packed <- freetoken/attention/dsv41_sparse.py(426): attend",
+    "freetoken/kernel/triton/dsv41/sparse_attn.py(279): rotate_rows <- freetoken/kernel/triton/dsv41/sparse_attn.py(404): _unrotate",
+    "freetoken/kernel/triton/dsv4/rope.py(61): rope_decode_inplace <- python/freetoken/models/deepseek_v41/rope.py(50): apply_rotary_emb_decode",
+    "freetoken/kernel/ggml.py(144): mul_mat_id <- python/freetoken/models/deepseek_v41/attention.py(159): _wo_a_fused",
+    "freetoken/kernel/ggml.py(65): mul_mat <- python/freetoken/layers/quantization/linear/gguf.py(26): apply"
+   ]
+  },
+  {
+   "kernels": [
+    "BatchStreamOp",
+    "__amd_rocclr_copyBuffer",
+    "fast_index_copy_multi<int, 1024ul, 8ul>",
+    "at::native::vectorized_elementwise_kernel<4, at::native::float16tofloat32_copy_kernel_cuda",
+    "quantize_q8_1<float>"
+   ],
+   "length": 5,
+   "before": "BatchStreamOp",
+   "after": "mul_mat_vec_q<ggml_type_16, 1, true, false, false, float>",
+   "count_per_step": 40.0,
+   "saved_ms_per_step": 0.7945614776041666,
+   "mean_us": [
+    657.6292,
+    2.8668416666666667,
+    188.7707875,
+    3.243666666666667,
+    2.1695125
+   ],
+   "first_positions": [
+    91,
+    180,
+    287
+   ],
+   "gap_us": 4.146559651692709,
+   "sites": [
+    "freetoken/kernel/fast_index_copy.py(170): fast_index_copy_multi_jit <- freetoken/moe/offload_cache.py(1629): copy_missing",
+    "python/freetoken/layers/quantization/moe/gguf.py(112): apply <- python/freetoken/layers/quantization/moe/base.py(196): apply",
+    "freetoken/kernel/ggml.py(172): mul_mat_id_glu <- python/freetoken/layers/quantization/moe/gguf.py(112): apply"
+   ],
+   "sites_approximate": true
+  },
+  {
+   "kernels": [
+    "Cijk_Alik_Bljk_HHS_BH_MT32x8x16_SN_AMAS3_BL1_BS1_EPS1_GLVWA2_GLVWB2_GRVW2_GSU1_GSUASB_ISA1030_IU2_K1_KLA_LDL2_LRVW2_MMFGLC_NLCA1_NLCB1_PGR1_",
+    "_rope_decode_kernel",
+    "_act_quant_inplace_kernel",
+    "Cijk_Alik_Bljk_HHS_BH_MT32x32x8_SN_AMAS3_BL1_BS1_EPS1_GLVWA2_GLVWB2_GRVW2_GSU4_GSUAMB_ISA1030_IU2_K1_KLA_LDL2_LRVW2_MMFGLC_NLCA1_NLCB1_PGR1_",
+    "Cijk_H_PostGSU4",
+    "at::native::vectorized_elementwise_kernel<8, at::native::AUnaryFunctor<c10::Half, c10::Half, c10::Half, at::native::binary_internal::MulFunc",
+    "at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<long>, std::array<char*, 2ul> >",
+    "at::native::vectorized_elementwise_kernel<4, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda",
+    "at::native::elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl<at::native::direct_copy_kernel_cuda",
+    "_indexer_logits_packed_kernel"
+   ],
+   "length": 10,
+   "before": "_pack_turboquant_fused_kernel",
+   "after": "_dsv41_topk_level_kernel",
+   "count_per_step": 8.0,
+   "saved_ms_per_step": 0.3729607546875,
+   "mean_us": [
+    45.9858125,
+    1.5081666666666667,
+    3.7131666666666665,
+    56.13741666666667,
+    2.299,
+    2.9331666666666667,
+    2.3448333333333333,
+    3.069020833333333,
+    5.258166666666667,
+    87.94749999999999
+   ],
+   "first_positions": [
+    248,
+    600,
+    992
+   ],
+   "gap_us": 4.474794741030093,
+   "sites": [
+    "python/freetoken/layers/quantization/linear/unquantized.py(20): apply <- python/freetoken/layers/quantization/linear/base.py(63): apply",
+    "freetoken/kernel/triton/dsv4/rope.py(61): rope_decode_inplace <- python/freetoken/models/deepseek_v41/rope.py(50): apply_rotary_emb_decode",
+    "freetoken/kernel/triton/dsv4/fp8_linear.py(201): fp4_act_quant_inplace <- python/freetoken/models/deepseek_v41/indexer.py(62): _queries",
+    "python/freetoken/models/deepseek_v41/indexer.py(62): _queries <- python/freetoken/models/deepseek_v41/indexer.py(109): select_decode",
+    "python/freetoken/models/deepseek_v41/indexer.py(109): select_decode <- python/freetoken/models/deepseek_v41/attention.py(286): forward_decode",
+    "freetoken/kernel/triton/dsv41/indexer.py(134): indexer_logits_packed <- freetoken/attention/dsv41_sparse.py(371): indexer_logits"
+   ]
+  },
+  {
+   "kernels": [
+    "mul_mat_vec_q<ggml_type_29, 1, true, false, false, float>",
+    "quantize_q8_1<float>",
+    "mul_mat_vec_q<ggml_type_29, 1, false, false, false, float>"
+   ],
+   "length": 3,
+   "before": "quantize_q8_1<float>",
+   "after": "",
+   "count_per_step": 14.0,
+   "saved_ms_per_step": 0.12849495442708334,
+   "mean_us": [
+    90.59678571428572,
+    1.9704285714285714,
+    58.756726190476186
+   ],
+   "first_positions": [
+    96,
+    185,
+    292
+   ],
+   "gap_us": 4.589105515252976,
+   "sites": [
+    "freetoken/kernel/ggml.py(172): mul_mat_id_glu <- python/freetoken/layers/quantization/moe/gguf.py(112): apply",
+    "freetoken/kernel/ggml.py(144): mul_mat_id <- python/freetoken/layers/quantization/moe/gguf.py(137): mul_mat_id"
+   ]
+  },
+  {
+   "kernels": [
+    "quantize_q8_1<float>",
+    "mul_mat_vec_q<ggml_type_29, 1, false, false, false, float>"
+   ],
+   "length": 2,
+   "before": "mul_mat_vec_q<ggml_type_16, 1, true, false, false, float>",
+   "after": "",
+   "count_per_step": 14.0,
+   "saved_ms_per_step": 0.05860042317708333,
+   "mean_us": [
+    1.977095238095238,
+    57.76957142857143
+   ],
+   "first_positions": [
+    792,
+    841,
+    1086
+   ],
+   "gap_us": 4.185744512648809,
+   "sites": [
+    "freetoken/kernel/ggml.py(144): mul_mat_id <- python/freetoken/layers/quantization/moe/gguf.py(137): mul_mat_id"
+   ]
+  },
+  {
+   "kernels": [
+    "at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<long>, std::array<char*, 2ul> >",
+    "at::native::vectorized_elementwise_kernel<4, at::native::"
+   ],
+   "length": 2,
+   "before": "at::native::vectorized_elementwise_kernel<4, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda",
+   "after": "at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<long>, std::array<char*, 2ul> >",
+   "count_per_step": 9.0,
+   "saved_ms_per_step": 0.044518274999999996,
+   "mean_us": [
+    1.924925925925926,
+    3.3382592592592593
+   ],
+   "first_positions": [
+    15,
+    236,
+    239
+   ],
+   "gap_us": 4.17650462962963,
+   "sites": [
+    "freetoken/attention/dsv41_sparse.py(317): decode_store_rows <- python/freetoken/models/deepseek_v41/attention.py(286): forward_decode"
+   ]
+  },
+  {
+   "kernels": [
+    "_dsv41_topk_level_kernel",
+    "_dsv41_topk_final_kernel"
+   ],
+   "length": 2,
+   "before": "_indexer_logits_packed_kernel",
+   "after": "at::native::vectorized_elementwise_kernel<4, at::native::",
+   "count_per_step": 8.0,
+   "saved_ms_per_step": 0.040354410807291664,
+   "mean_us": [
+    16.394833333333334,
+    15.434041666666666
+   ],
+   "first_positions": [
+    258,
+    610,
+    1002
+   ],
+   "gap_us": 5.044301350911458,
+   "sites": [
+    "freetoken/kernel/triton/dsv41/topk.py(159): dsv41_topk <- freetoken/attention/dsv41_sparse.py(391): select_topk_in_candidates"
+   ]
+  },
+  {
+   "kernels": [
+    "_positions_to_rows_kernel",
+    "__amd_rocclr_copyBuffer"
+   ],
+   "length": 2,
+   "before": "at::native::elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl_nocast<at::native::",
+   "after": "_rotate_rows_kernel",
+   "count_per_step": 8.0,
+   "saved_ms_per_step": 0.03872073645833333,
+   "mean_us": [
+    3.0115,
+    1.8840208333333333
+   ],
+   "first_positions": [
+    260,
+    612,
+    1004
+   ],
+   "gap_us": 4.087483723958333,
+   "sites": [
+    "freetoken/kernel/triton/dsv41/rows.py(28): positions_to_rows_counts <- python/freetoken/models/deepseek_v41/indexer.py(109): select_decode"
+   ],
+   "sites_approximate": true
+  },
+  {
+   "kernels": [
+    "mul_mat_vec_q<ggml_type_16, 1, true, false, false, float>",
+    "quantize_q8_1<float>"
+   ],
+   "length": 2,
+   "before": "quantize_q8_1<float>",
+   "after": "mul_mat_vec_q<ggml_type_16, 1, false, false, false, float>",
+   "count_per_step": 8.0,
+   "saved_ms_per_step": 0.03600130208333333,
+   "mean_us": [
+    114.29170833333335,
+    1.9931666666666665
+   ],
+   "first_positions": [
+    742,
+    1232,
+    1477
+   ],
+   "gap_us": 4.500162760416667,
+   "sites": [
+    "freetoken/kernel/ggml.py(172): mul_mat_id_glu <- python/freetoken/layers/quantization/moe/gguf.py(112): apply",
+    "freetoken/kernel/ggml.py(144): mul_mat_id <- python/freetoken/layers/quantization/moe/gguf.py(137): mul_mat_id"
+   ]
+  }
+ ]
+}

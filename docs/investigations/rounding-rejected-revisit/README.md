@@ -119,3 +119,47 @@ step. Rough per-step arithmetic, taking 48 layers:
 - **IQ4_NL blocks per lane (schedule knob).** The packed-weight loaders cover Q8_0,
   Q4_0/1 and Q5_0/1. IQ4_NL would be one more loader, and blocks per lane one more
   tuned parameter of the native backend. At 2.5% on gfx1030 it is the lowest priority.
+
+## Prefill wiring (follow-up)
+
+The hyper-connection boundary now runs generated glue past decode sizes: combine +
+norm ahead of the down GEMM and the gate mix after the up GEMM
+(`fusion.hc.combine_norm_kernel`, `gate_mix_kernel`). `tune.select` decides per row
+count, so a generated kernel runs only where `tuned.json` holds a measurement near that
+batch size that beat the hand kernel. `FT_HC_FUSE=norm` keeps the hand kernels.
+
+The Q/K preparation kernel needed no model change, only tuning at prefill row counts,
+but that exposed a mistake: the tuning case used 16 query heads and int64 positions,
+while Flash-Next calls it with 24 heads and int32 positions. That is a different
+kernel, so its entries were never looked up and decode had been running the default
+launch configuration. The case now uses the model's shape, and the stale entries are
+removed.
+
+RX 6800, hand against generated (`prefill-glue-tuning.log`):
+
+| rows | combine + norm | gate mix | Q/K prep |
+|---:|---:|---:|---:|
+| 16 | 1.02x | 1.00x | 3.49x |
+| 64 | 1.04x | 0.97x (hand kept) | 3.26x |
+| 128 | 1.10x | 1.27x | 2.69x |
+| 256 | 1.59x | 1.16x | 2.32x |
+| 512 | 1.46x | 1.32x | 2.75x |
+| 1,024 | 1.40x | 1.01x | 2.96x |
+| 2,048 | 1.41x (311 to 220 us) | 1.00x | 2.39x (197 to 82 us) |
+
+Combine + norm leaves the residual identical and the norm at most one fp16 step apart.
+Gate mix is at most one step apart. Q/K prep is at most one step apart outside the
+rotary columns and up to 14 steps inside them, the cancellation effect measured in
+`fusion-four-targets`.
+
+Serving check (`prefill-serving.json`, `prefill_serve.py`): fresh servers in the order
+hand, generated, generated, hand, with 3.9k and 10.6k-token prompts that cannot hit
+the prefix cache. The trace shows all three kernels running at up to 2,048 rows. Time to first token
+for the 10.6k prompt was 18.08 to 18.32 s with the hand kernels and 18.06 to 18.31 s
+with the generated ones: no measurable change, as expected from savings of about
+0.2 ms a layer on a 2,048-token chunk. Every arm answered the four ledger lookups
+correctly and scored 20/20 on the QA set.
+
+`tests/models/qwen4_exp/test_ple.py::test_track_snapshot_equals_a_prefill_stopped_at_the_boundary`
+fails on the RX 6800 with and without this change (it also fails on the tree as of
+the previous commits), so it is not caused by it and was not investigated here.

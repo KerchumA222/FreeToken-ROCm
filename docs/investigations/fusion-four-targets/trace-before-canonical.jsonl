@@ -1,0 +1,26 @@
+{"region": "act.used", "key": "904d1dde8e6cd2fc19469d84", "inputs": [["gu", "torch.float16", [4, 1280]]]}
+{"region": "qk.used", "key": "b2ae88fff6cc76a0ba4226b2", "inputs": [["k", "torch.float16", [4, 512]], ["q", "torch.float16", [4, 12288]], ["wk", "torch.float16", [256]], ["wq", "torch.float16", [256]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [4, 10240]], ["e", "torch.float16", [4, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "act.used", "key": "904d1dde8e6cd2fc19469d84", "inputs": [["gu", "torch.float16", [3, 1280]]]}
+{"region": "qk.used", "key": "b2ae88fff6cc76a0ba4226b2", "inputs": [["k", "torch.float16", [3, 512]], ["q", "torch.float16", [3, 12288]], ["wk", "torch.float16", [256]], ["wq", "torch.float16", [256]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [3, 10240]], ["e", "torch.float16", [3, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "act.used", "key": "904d1dde8e6cd2fc19469d84", "inputs": [["gu", "torch.float16", [2, 1280]]]}
+{"region": "qk.used", "key": "b2ae88fff6cc76a0ba4226b2", "inputs": [["k", "torch.float16", [2, 512]], ["q", "torch.float16", [2, 12288]], ["wk", "torch.float16", [256]], ["wq", "torch.float16", [256]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [2, 10240]], ["e", "torch.float16", [2, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [1, 10240]], ["e", "torch.float16", [1, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "qk.used", "key": "b2ae88fff6cc76a0ba4226b2", "inputs": [["k", "torch.float16", [1, 512]], ["q", "torch.float16", [1, 12288]], ["wk", "torch.float16", [256]], ["wq", "torch.float16", [256]]]}
+{"region": "act.used", "key": "904d1dde8e6cd2fc19469d84", "inputs": [["gu", "torch.float16", [1, 1280]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [23, 10240]], ["e", "torch.float16", [23, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [25, 10240]], ["e", "torch.float16", [25, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [28, 10240]], ["e", "torch.float16", [28, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [32, 10240]], ["e", "torch.float16", [32, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [30, 10240]], ["e", "torch.float16", [30, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [42, 10240]], ["e", "torch.float16", [42, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [24, 10240]], ["e", "torch.float16", [24, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [26, 10240]], ["e", "torch.float16", [26, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [27, 10240]], ["e", "torch.float16", [27, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [47, 10240]], ["e", "torch.float16", [47, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [34, 10240]], ["e", "torch.float16", [34, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [35, 10240]], ["e", "torch.float16", [35, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [278, 10240]], ["e", "torch.float16", [278, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}
+{"region": "mtp.request", "key": null, "inputs": [["R", "torch.float16", [22, 10240]], ["e", "torch.float16", [22, 2560]], ["w_e", "torch.float16", [2560]], ["w_h", "torch.float16", [10240]]]}

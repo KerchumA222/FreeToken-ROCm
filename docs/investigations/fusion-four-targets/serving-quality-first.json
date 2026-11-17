@@ -1,0 +1,1194 @@
+[
+  {
+    "arm": 0,
+    "enabled": false,
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|>",
+        "sha256": "45e904d3e4cb028de142064cc4a8af601dc7a92bdeb88db08a2a3b940e993721",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 55.31887609274922,
+        "ttft_ms": 547.729108016938
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_end|>\n<|im_start|>assistant\n\n\n\n\n```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```python",
+        "sha256": "9961d7f92066eb0c8940a88162ccbba0be67fce1af7a1dc6fb068f837a9efafb",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 57.635398391955526,
+        "ttft_ms": 522.8865970857441
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the standard multiplication algorithm or a decomposition method for easier mental calculation.\n\n### Method 1: Decomposition (Distributive Property)\n\nWe can break down $19$ into $20 - 1$ to make the calculation simpler, as multiplying by 20 is easier than multiplying by 19.\n\n$$\n37 \\times 19 = 37 \\times (20 - 1)\n$$\n\n**Step 1:** Multiply 37 by 20.\n$$\n37 \\times 2",
+        "sha256": "a28eb0db9fbd3a957b4d7573bb960c4f1dcace5f20292bdf85be05d5c4f14afa",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 55.50390955424999,
+        "ttft_ms": 531.4088559243828
+      }
+    ],
+    "qa": [
+      {
+        "question": "What is 17 * 23? Answer with just the number.",
+        "answer": "391",
+        "ok": true
+      },
+      {
+        "question": "What is 1234 + 5678? Answer with just the number.",
+        "answer": "6912",
+        "ok": true
+      },
+      {
+        "question": "What is 2 to the power of 12? Answer with just the number.",
+        "answer": "4096",
+        "ok": true
+      },
+      {
+        "question": "A train travels 180 km in 2.5 hours. What is its average speed in km/h? Answer with just the number.",
+        "answer": "72",
+        "ok": true
+      },
+      {
+        "question": "If x + 7 = 19, what is x? Answer with just the number.",
+        "answer": "12",
+        "ok": true
+      },
+      {
+        "question": "What is the capital of Australia? Answer in one word.",
+        "answer": "Canberra",
+        "ok": true
+      },
+      {
+        "question": "What is the chemical symbol for gold? Answer with just the symbol.",
+        "answer": " Au",
+        "ok": true
+      },
+      {
+        "question": "Who wrote 'Pride and Prejudice'? Answer with just the name.",
+        "answer": "Jane Austen",
+        "ok": true
+      },
+      {
+        "question": "What is the largest planet in our solar system? Answer in one word.",
+        "answer": "Jupiter",
+        "ok": true
+      },
+      {
+        "question": "In what year did the first human land on the Moon? Answer with just the year.",
+        "answer": "1969",
+        "ok": true
+      },
+      {
+        "question": "What does this Python print? `print(len([x for x in range(10) if x % 3 == 0]))` Answer with just the output.",
+        "answer": "4",
+        "ok": true
+      },
+      {
+        "question": "What does this Python print? `print('-'.join(sorted('cab')))` Answer with just the output.",
+        "answer": "a-b-c",
+        "ok": true
+      },
+      {
+        "question": "What does this JavaScript print? `console.log(typeof null)` Answer with just the output.",
+        "answer": "object",
+        "ok": true
+      },
+      {
+        "question": "What HTTP status code means 'Not Found'? Answer with just the number.",
+        "answer": "404",
+        "ok": true
+      },
+      {
+        "question": "Which git command creates a new branch named feature and switches to it in one step? Answer with just the command.",
+        "answer": "```bash\ngit checkout -b feature",
+        "ok": true
+      },
+      {
+        "question": "What keyword declares an asynchronous method in C#? Answer with just the keyword.",
+        "answer": "async",
+        "ok": true
+      },
+      {
+        "question": "Reverse the string 'stressed'. Answer with just the result.",
+        "answer": "desserts",
+        "ok": true
+      },
+      {
+        "question": "List the first five prime numbers separated by commas, nothing else.",
+        "answer": "2, 3, 5, 7, 11",
+        "ok": true
+      },
+      {
+        "question": "Convert 255 to hexadecimal. Answer with just the value.",
+        "answer": "FF",
+        "ok": true
+      },
+      {
+        "question": "How many days are in a leap year? Answer with just the number.",
+        "answer": "366",
+        "ok": true
+      }
+    ],
+    "tools": [
+      {
+        "city": "Paris",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_bad71b42",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Paris\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Tokyo",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_f955f27d",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Tokyo\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Berlin",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_34f68e24",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Berlin\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Madrid",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_7a3c5137",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Madrid\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Oslo",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_54e8ec54",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Oslo\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Rome",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_dec978fd",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Rome\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Dublin",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_c1280d11",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Dublin\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Lisbon",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_0bea3da0",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Lisbon\"}"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "arm": 1,
+    "enabled": true,
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case constant time complexity, or $O(1)$, for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n",
+        "sha256": "dac07f4b5749a91cc93d6a21258145a6502275efdeab33b803d3b71e9ffa0eba",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 56.37131981656771,
+        "ttft_ms": 553.469238919206
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    \n    Args:\n        lst: A list to be reversed.\n        \n    Returns:\n        A new list that is the reverse of the input list.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_start|>assistant\n\nThe user wants a Python function that reverses a list without mutating it. I already provided a simple solution using slicing (`lst[::-1]`), which creates a new list and doesn't modify the original. Let me think about whether I should",
+        "sha256": "8ae2ed2b0a1e9adfea420256f264536de8d770355b11a5b4917956793009acaf",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 50.87328977061547,
+        "ttft_ms": 528.0491460580379
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the **decomposition method** (also known as the distributive property) to break the numbers into simpler parts. This is often easier to do mentally than standard long multiplication.\n\n### Step-by-Step Calculation\n\n**1. Break down the number 19**\nWe can rewrite $19$ as $(20 - 1)$ because 20 is a \"round\" number that is easy to multiply by.\n\nSo, the problem becomes:\n$$ 37 \\times (20 - 1) $$\n\n**2. Apply",
+        "sha256": "c3aa2d3490e395f6464bb582e4fe6e65b0e2844fa68a4ea0ef2433138be203c1",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 53.894391294836026,
+        "ttft_ms": 541.4718900574371
+      }
+    ],
+    "qa": [
+      {
+        "question": "What is 17 * 23? Answer with just the number.",
+        "answer": "391",
+        "ok": true
+      },
+      {
+        "question": "What is 1234 + 5678? Answer with just the number.",
+        "answer": "6912",
+        "ok": true
+      },
+      {
+        "question": "What is 2 to the power of 12? Answer with just the number.",
+        "answer": "4096",
+        "ok": true
+      },
+      {
+        "question": "A train travels 180 km in 2.5 hours. What is its average speed in km/h? Answer with just the number.",
+        "answer": "72",
+        "ok": true
+      },
+      {
+        "question": "If x + 7 = 19, what is x? Answer with just the number.",
+        "answer": "12",
+        "ok": true
+      },
+      {
+        "question": "What is the capital of Australia? Answer in one word.",
+        "answer": "Canberra",
+        "ok": true
+      },
+      {
+        "question": "What is the chemical symbol for gold? Answer with just the symbol.",
+        "answer": " Au",
+        "ok": true
+      },
+      {
+        "question": "Who wrote 'Pride and Prejudice'? Answer with just the name.",
+        "answer": "Jane Austen",
+        "ok": true
+      },
+      {
+        "question": "What is the largest planet in our solar system? Answer in one word.",
+        "answer": "Jupiter",
+        "ok": true
+      },
+      {
+        "question": "In what year did the first human land on the Moon? Answer with just the year.",
+        "answer": "1969",
+        "ok": true
+      },
+      {
+        "question": "What does this Python print? `print(len([x for x in range(10) if x % 3 == 0]))` Answer with just the output.",
+        "answer": "4",
+        "ok": true
+      },
+      {
+        "question": "What does this Python print? `print('-'.join(sorted('cab')))` Answer with just the output.",
+        "answer": "a-b-c",
+        "ok": true
+      },
+      {
+        "question": "What does this JavaScript print? `console.log(typeof null)` Answer with just the output.",
+        "answer": "object",
+        "ok": true
+      },
+      {
+        "question": "What HTTP status code means 'Not Found'? Answer with just the number.",
+        "answer": "404",
+        "ok": true
+      },
+      {
+        "question": "Which git command creates a new branch named feature and switches to it in one step? Answer with just the command.",
+        "answer": "```bash\ngit checkout -b feature\n```",
+        "ok": true
+      },
+      {
+        "question": "What keyword declares an asynchronous method in C#? Answer with just the keyword.",
+        "answer": "async",
+        "ok": true
+      },
+      {
+        "question": "Reverse the string 'stressed'. Answer with just the result.",
+        "answer": "desserts",
+        "ok": true
+      },
+      {
+        "question": "List the first five prime numbers separated by commas, nothing else.",
+        "answer": "2, 3, 5, 7, 11",
+        "ok": true
+      },
+      {
+        "question": "Convert 255 to hexadecimal. Answer with just the value.",
+        "answer": "FF",
+        "ok": true
+      },
+      {
+        "question": "How many days are in a leap year? Answer with just the number.",
+        "answer": "366",
+        "ok": true
+      }
+    ],
+    "tools": [
+      {
+        "city": "Paris",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_59171aac",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Paris\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Tokyo",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_2eec33db",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Tokyo\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Berlin",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_1636c8af",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Berlin\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Madrid",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_2947fa70",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Madrid\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Oslo",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_c0a2b363",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Oslo\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Rome",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_3f1a333e",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Rome\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Dublin",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_b893097a",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Dublin\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Lisbon",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_ee365f42",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Lisbon\"}"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "arm": 2,
+    "enabled": true,
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case constant time complexity, or $O(1)$, for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n",
+        "sha256": "dac07f4b5749a91cc93d6a21258145a6502275efdeab33b803d3b71e9ffa0eba",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 56.26701394494939,
+        "ttft_ms": 547.8758150711656
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    \n    Args:\n        lst: A list to be reversed.\n        \n    Returns:\n        A new list that is the reverse of the input list.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_start|>assistant\n\nThe user wants a Python function that reverses a list without mutating it. I already provided a simple solution using slicing (`lst[::-1]`), which creates a new list and doesn't modify the original. Let me think about whether I should",
+        "sha256": "8ae2ed2b0a1e9adfea420256f264536de8d770355b11a5b4917956793009acaf",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 51.09641403718661,
+        "ttft_ms": 528.1503279693425
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the **decomposition method** (also known as the distributive property) to break the numbers into simpler parts. This is often easier to do mentally than standard long multiplication.\n\n### Step-by-Step Calculation\n\n**1. Break down the number 19**\nWe can rewrite $19$ as $(20 - 1)$ because 20 is a \"round\" number that is easy to multiply by.\n\nSo, the problem becomes:\n$$ 37 \\times (20 - 1) $$\n\n**2. Apply",
+        "sha256": "c3aa2d3490e395f6464bb582e4fe6e65b0e2844fa68a4ea0ef2433138be203c1",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 54.92329302164603,
+        "ttft_ms": 540.0306959636509
+      }
+    ],
+    "qa": [
+      {
+        "question": "What is 17 * 23? Answer with just the number.",
+        "answer": "391",
+        "ok": true
+      },
+      {
+        "question": "What is 1234 + 5678? Answer with just the number.",
+        "answer": "6912",
+        "ok": true
+      },
+      {
+        "question": "What is 2 to the power of 12? Answer with just the number.",
+        "answer": "4096",
+        "ok": true
+      },
+      {
+        "question": "A train travels 180 km in 2.5 hours. What is its average speed in km/h? Answer with just the number.",
+        "answer": "72",
+        "ok": true
+      },
+      {
+        "question": "If x + 7 = 19, what is x? Answer with just the number.",
+        "answer": "12",
+        "ok": true
+      },
+      {
+        "question": "What is the capital of Australia? Answer in one word.",
+        "answer": "Canberra",
+        "ok": true
+      },
+      {
+        "question": "What is the chemical symbol for gold? Answer with just the symbol.",
+        "answer": " Au",
+        "ok": true
+      },
+      {
+        "question": "Who wrote 'Pride and Prejudice'? Answer with just the name.",
+        "answer": "Jane Austen",
+        "ok": true
+      },
+      {
+        "question": "What is the largest planet in our solar system? Answer in one word.",
+        "answer": "Jupiter",
+        "ok": true
+      },
+      {
+        "question": "In what year did the first human land on the Moon? Answer with just the year.",
+        "answer": "1969",
+        "ok": true
+      },
+      {
+        "question": "What does this Python print? `print(len([x for x in range(10) if x % 3 == 0]))` Answer with just the output.",
+        "answer": "4",
+        "ok": true
+      },
+      {
+        "question": "What does this Python print? `print('-'.join(sorted('cab')))` Answer with just the output.",
+        "answer": "a-b-c",
+        "ok": true
+      },
+      {
+        "question": "What does this JavaScript print? `console.log(typeof null)` Answer with just the output.",
+        "answer": "object",
+        "ok": true
+      },
+      {
+        "question": "What HTTP status code means 'Not Found'? Answer with just the number.",
+        "answer": "404",
+        "ok": true
+      },
+      {
+        "question": "Which git command creates a new branch named feature and switches to it in one step? Answer with just the command.",
+        "answer": "```bash\ngit checkout -b feature\n```",
+        "ok": true
+      },
+      {
+        "question": "What keyword declares an asynchronous method in C#? Answer with just the keyword.",
+        "answer": "async",
+        "ok": true
+      },
+      {
+        "question": "Reverse the string 'stressed'. Answer with just the result.",
+        "answer": "desserts",
+        "ok": true
+      },
+      {
+        "question": "List the first five prime numbers separated by commas, nothing else.",
+        "answer": "2, 3, 5, 7, 11",
+        "ok": true
+      },
+      {
+        "question": "Convert 255 to hexadecimal. Answer with just the value.",
+        "answer": "FF",
+        "ok": true
+      },
+      {
+        "question": "How many days are in a leap year? Answer with just the number.",
+        "answer": "366",
+        "ok": true
+      }
+    ],
+    "tools": [
+      {
+        "city": "Paris",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_5b33aae7",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Paris\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Tokyo",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_6a510604",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Tokyo\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Berlin",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_6436acd6",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Berlin\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Madrid",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_10a738da",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Madrid\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Oslo",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_ab3311dc",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Oslo\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Rome",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_2e9183e9",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Rome\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Dublin",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_2ccd096a",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Dublin\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Lisbon",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_421028aa",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Lisbon\"}"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "arm": 3,
+    "enabled": false,
+    "runs": [
+      {
+        "prompt": "Explain what a hash table does in two sentences.",
+        "text": "A hash table is a data structure that stores key-value pairs by using a hash function to map keys to specific indices in an array. This allows for efficient average-case $O(1)$ time complexity for searching, inserting, and deleting elements.<|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|><|im_end|>\n<|im_start|>",
+        "sha256": "45e904d3e4cb028de142064cc4a8af601dc7a92bdeb88db08a2a3b940e993721",
+        "usage": {
+          "prompt_tokens": 23,
+          "completion_tokens": 128,
+          "total_tokens": 151
+        },
+        "tok_s": 55.37495691607939,
+        "ttft_ms": 569.8221229249611
+      },
+      {
+        "prompt": "Write a Python function that reverses a list without mutating it.",
+        "text": "```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|>\n\n<|im_end|>\n<|im_start|>assistant\n\n\n\n\n```python\ndef reverse_list(lst):\n    \"\"\"\n    Reverses a list without mutating the original list.\n    Returns a new list with elements in reverse order.\n    \"\"\"\n    return lst[::-1]\n```<|im_end|>\n<|endoftext|><|im_end|>\n<|endoftext|><|im_start|><|im_start|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```python",
+        "sha256": "9961d7f92066eb0c8940a88162ccbba0be67fce1af7a1dc6fb068f837a9efafb",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 57.18359285627044,
+        "ttft_ms": 535.2316930657253
+      },
+      {
+        "prompt": "Calculate 37 times 19 and explain the calculation.",
+        "text": "To calculate $37 \\times 19$, we can use the standard multiplication algorithm or a decomposition method for easier mental calculation.\n\n### Method 1: Decomposition (Distributive Property)\n\nWe can break down $19$ into $20 - 1$ to make the calculation simpler, as multiplying by 20 is easier than multiplying by 19.\n\n$$\n37 \\times 19 = 37 \\times (20 - 1)\n$$\n\n**Step 1:** Multiply 37 by 20.\n$$\n37 \\times 2",
+        "sha256": "a28eb0db9fbd3a957b4d7573bb960c4f1dcace5f20292bdf85be05d5c4f14afa",
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 128,
+          "total_tokens": 153
+        },
+        "tok_s": 55.31538011927719,
+        "ttft_ms": 535.4538130341098
+      }
+    ],
+    "qa": [
+      {
+        "question": "What is 17 * 23? Answer with just the number.",
+        "answer": "391",
+        "ok": true
+      },
+      {
+        "question": "What is 1234 + 5678? Answer with just the number.",
+        "answer": "6912",
+        "ok": true
+      },
+      {
+        "question": "What is 2 to the power of 12? Answer with just the number.",
+        "answer": "4096",
+        "ok": true
+      },
+      {
+        "question": "A train travels 180 km in 2.5 hours. What is its average speed in km/h? Answer with just the number.",
+        "answer": "72",
+        "ok": true
+      },
+      {
+        "question": "If x + 7 = 19, what is x? Answer with just the number.",
+        "answer": "12",
+        "ok": true
+      },
+      {
+        "question": "What is the capital of Australia? Answer in one word.",
+        "answer": "Canberra",
+        "ok": true
+      },
+      {
+        "question": "What is the chemical symbol for gold? Answer with just the symbol.",
+        "answer": " Au",
+        "ok": true
+      },
+      {
+        "question": "Who wrote 'Pride and Prejudice'? Answer with just the name.",
+        "answer": "Jane Austen",
+        "ok": true
+      },
+      {
+        "question": "What is the largest planet in our solar system? Answer in one word.",
+        "answer": "Jupiter",
+        "ok": true
+      },
+      {
+        "question": "In what year did the first human land on the Moon? Answer with just the year.",
+        "answer": "1969",
+        "ok": true
+      },
+      {
+        "question": "What does this Python print? `print(len([x for x in range(10) if x % 3 == 0]))` Answer with just the output.",
+        "answer": "4",
+        "ok": true
+      },
+      {
+        "question": "What does this Python print? `print('-'.join(sorted('cab')))` Answer with just the output.",
+        "answer": "a-b-c",
+        "ok": true
+      },
+      {
+        "question": "What does this JavaScript print? `console.log(typeof null)` Answer with just the output.",
+        "answer": "object",
+        "ok": true
+      },
+      {
+        "question": "What HTTP status code means 'Not Found'? Answer with just the number.",
+        "answer": "404",
+        "ok": true
+      },
+      {
+        "question": "Which git command creates a new branch named feature and switches to it in one step? Answer with just the command.",
+        "answer": "```bash\ngit checkout -b feature",
+        "ok": true
+      },
+      {
+        "question": "What keyword declares an asynchronous method in C#? Answer with just the keyword.",
+        "answer": "async",
+        "ok": true
+      },
+      {
+        "question": "Reverse the string 'stressed'. Answer with just the result.",
+        "answer": "desserts",
+        "ok": true
+      },
+      {
+        "question": "List the first five prime numbers separated by commas, nothing else.",
+        "answer": "2, 3, 5, 7, 11",
+        "ok": true
+      },
+      {
+        "question": "Convert 255 to hexadecimal. Answer with just the value.",
+        "answer": "FF",
+        "ok": true
+      },
+      {
+        "question": "How many days are in a leap year? Answer with just the number.",
+        "answer": "366",
+        "ok": true
+      }
+    ],
+    "tools": [
+      {
+        "city": "Paris",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_c8d55419",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Paris\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Tokyo",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_862440a4",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Tokyo\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Berlin",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_694c2a08",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Berlin\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Madrid",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_75408a52",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Madrid\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Oslo",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_6e5c266f",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Oslo\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Rome",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_a43c3dfb",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Rome\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Dublin",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_a13839db",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Dublin\"}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "city": "Lisbon",
+        "ok": true,
+        "message": {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_get-weather_0_41662653",
+              "index": 0,
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Lisbon\"}"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+]

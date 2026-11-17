@@ -1,0 +1,194 @@
+[
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.float16",
+    "rows": 1,
+    "generated_us": 2.947205603122711,
+    "hand_us": 2.9466307163238525,
+    "generated_error": 0.0,
+    "hand_error": 0.0009765625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.float16",
+    "rows": 4,
+    "generated_us": 2.951005697250366,
+    "hand_us": 2.9470807313919067,
+    "generated_error": 0.0,
+    "hand_error": 0.0009765625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.float16",
+    "rows": 16,
+    "generated_us": 3.3645811676979065,
+    "hand_us": 2.948105037212372,
+    "generated_error": 6.103515625e-05,
+    "hand_error": 0.001953125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 1,
+    "generated_us": 2.948530614376068,
+    "hand_us": 2.947130501270294,
+    "generated_error": 0.0,
+    "hand_error": 0.00390625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 4,
+    "generated_us": 3.0647554993629456,
+    "hand_us": 2.9455307126045227,
+    "generated_error": 0.0,
+    "hand_error": 0.015625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 16,
+    "generated_us": 3.955181837081909,
+    "hand_us": 2.948555052280426,
+    "generated_error": 0.0,
+    "hand_error": 0.015625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.float16",
+    "rows": 1,
+    "generated_us": 2.9478806257247925,
+    "hand_us": 2.9480305314064026,
+    "generated_error": 0.0,
+    "hand_error": 0.0078125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.float16",
+    "rows": 4,
+    "generated_us": 2.9475554823875427,
+    "hand_us": 2.9492807388305664,
+    "generated_error": 0.0,
+    "hand_error": 0.00390625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.float16",
+    "rows": 16,
+    "generated_us": 2.9506048560142517,
+    "hand_us": 2.9462799429893494,
+    "generated_error": 0.0,
+    "hand_error": 0.0078125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 1,
+    "generated_us": 2.943654954433441,
+    "hand_us": 2.950280010700226,
+    "generated_error": 0.0,
+    "hand_error": 0.03125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 4,
+    "generated_us": 2.949855625629425,
+    "hand_us": 2.950880527496338,
+    "generated_error": 0.0,
+    "hand_error": 0.0625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 16,
+    "generated_us": 2.9520556330680847,
+    "hand_us": 2.9493555426597595,
+    "generated_error": 0.0,
+    "hand_error": 0.125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  }
+]

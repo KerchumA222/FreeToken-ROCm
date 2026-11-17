@@ -1,0 +1,29 @@
+AMD Radeon RX 6800 gfx1030 torch.float16 norm weights torch.float16
+dsv41_attend rows=1 shape=64x512x640x128x4x4xfloat16
+    built-in {'block_h': 16, 'block_t': 16, 'splits': 7, 'warps': 8, 'stages': 2}: 146.3 us
+    stages=1: 128.4 us  (kept)
+    stages=2: 146.4 us
+    stages=3: 145.2 us
+    splits=2: 328.5 us
+    splits=4: 181.0 us
+    splits=8: 124.4 us  (kept)
+    splits=16: 92.1 us  (kept)
+    splits=32: 116.4 us
+    warps=2: 826.3 us
+    warps=4: 143.3 us
+    block_t=32: 111.8 us
+    block_h=32: 112.3 us
+    stages=2: 105.8 us
+    stages=3: 112.9 us
+    splits=2: 328.2 us
+    splits=4: 181.0 us
+    splits=8: 124.3 us
+    splits=32: 116.2 us
+    warps=2: 824.0 us
+    warps=4: 143.3 us
+    block_t=32: 111.8 us
+    block_h=32: 112.2 us
+
+case            rows  hand us  generated us  ratio  kernels  variant; against the hand path
+(for a hand-written kernel: built-in settings us, tuned us, the settings)
+dsv41_attend       1   146.23         92.04   1.59x        1  block_h=16 block_t=16 splits=16 warps=8 stages=1; 109554 of 262144 values differ from the built-in settings' result, at most 1067 step(s)

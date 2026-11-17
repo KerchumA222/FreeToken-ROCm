@@ -1,0 +1,246 @@
+[
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.float16",
+    "rows": 1,
+    "generated_us": 2.949351966381073,
+    "hand_us": 2.9496020078659058,
+    "generated_error": 0.0,
+    "hand_error": 0.0009765625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.float16",
+    "rows": 4,
+    "generated_us": 2.9521018266677856,
+    "hand_us": 2.9490268230438232,
+    "generated_error": 0.0,
+    "hand_error": 0.0009765625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.float16",
+    "rows": 16,
+    "generated_us": 3.371577560901642,
+    "hand_us": 2.949426770210266,
+    "generated_error": 6.103515625e-05,
+    "hand_error": 0.001953125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 1,
+    "generated_us": 2.9490768909454346,
+    "hand_us": 2.948976755142212,
+    "generated_error": 0.0,
+    "hand_error": 0.00390625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 4,
+    "generated_us": 3.0616769194602966,
+    "hand_us": 2.949301302433014,
+    "generated_error": 0.0,
+    "hand_error": 0.015625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.input_layernorm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 16,
+    "generated_us": 3.9647281169891357,
+    "hand_us": 2.949426770210266,
+    "generated_error": 0.0,
+    "hand_error": 0.015625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.float16",
+    "rows": 1,
+    "generated_us": 2.9477018117904663,
+    "hand_us": 2.9480019211769104,
+    "generated_error": 0.0,
+    "hand_error": 0.0078125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.float16",
+    "rows": 4,
+    "generated_us": 2.9477769136428833,
+    "hand_us": 2.9490017890930176,
+    "generated_error": 0.0,
+    "hand_error": 0.00390625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.float16",
+    "rows": 16,
+    "generated_us": 2.9490017890930176,
+    "hand_us": 2.9477518796920776,
+    "generated_error": 0.0,
+    "hand_error": 0.0078125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 1,
+    "generated_us": 2.948426902294159,
+    "hand_us": 2.9486018419265747,
+    "generated_error": 0.0,
+    "hand_error": 0.03125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 4,
+    "generated_us": 2.950601875782013,
+    "hand_us": 2.9487019777297974,
+    "generated_error": 0.0,
+    "hand_error": 0.0625,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "weight": "model.layers.0.self_attn.q_norm.weight",
+    "dtype": "torch.bfloat16",
+    "rows": 16,
+    "generated_us": 2.951652407646179,
+    "hand_us": 2.948101758956909,
+    "generated_error": 0.0,
+    "hand_error": 0.125,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "region": "residual_norm",
+    "rows": 1,
+    "generated_us": 2.948351800441742,
+    "hand_us": 2.9490017890930176,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "region": "swiglu",
+    "rows": 1,
+    "generated_us": 2.949801981449127,
+    "hand_us": 2.947651743888855,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "region": "residual_norm",
+    "rows": 4,
+    "generated_us": 2.989501953125,
+    "hand_us": 2.948901951313019,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ]
+  },
+  {
+    "region": "swiglu",
+    "rows": 4,
+    "generated_us": 2.9530519247055054,
+    "hand_us": 2.951626777648926,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 32,
+        "num_warps": 4
+      }
+    ]
+  }
+]
