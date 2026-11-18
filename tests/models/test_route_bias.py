@@ -105,3 +105,46 @@ def test_host_bias_alone_and_without_a_disk_tier(monkeypatch):
     assert route_bias.selection_bias(_host_experts(), 1, torch.device("cpu")).tolist() == [0.0, 0.5, 0.5, 0.0]
     no_tier = SimpleNamespace(layer_id=0, offload_cache=SimpleNamespace(slot_for_id=torch.zeros((1, 4), dtype=torch.int32)))
     assert route_bias.selection_bias(no_tier, 1, torch.device("cpu")) is None
+
+
+def _prefer(monkeypatch, tmp_path, decode=0.0, prefill=0.0):
+    path = tmp_path / "prefer.json"
+    path.write_text('{"layers": {"0": [1, 3], "2": [0]}}')
+    monkeypatch.setattr(route_bias, "_PREFER_MAP", str(path))
+    monkeypatch.setattr(route_bias, "_PREFER_BIAS", decode)
+    monkeypatch.setattr(route_bias, "_PREFER_PREFILL", prefill)
+    route_bias.preferred_experts.cache_clear()
+    route_bias._prefer_rows.clear()
+
+
+def test_preferred_experts_get_the_margin_without_an_offload_cache(monkeypatch, tmp_path):
+    _prefer(monkeypatch, tmp_path, decode=1.5, prefill=0.5)
+    experts = SimpleNamespace(layer_id=0, num_experts=4)
+
+    assert route_bias.selection_bias(experts, 1, torch.device("cpu")).tolist() == [0.0, 1.5, 0.0, 1.5]
+    assert route_bias.selection_bias(experts, 9, torch.device("cpu")).tolist() == [0.0, 0.5, 0.0, 0.5]
+    assert route_bias.preferred_experts()[2] == (0,)
+    assert route_bias.active()
+    route_bias.preferred_experts.cache_clear()
+
+
+def test_layers_missing_from_the_map_and_a_zero_margin_get_no_bias(monkeypatch, tmp_path):
+    _prefer(monkeypatch, tmp_path, decode=1.0, prefill=0.0)
+    experts = SimpleNamespace(layer_id=1, num_experts=4)
+
+    assert route_bias.selection_bias(experts, 1, torch.device("cpu")) is None
+    assert route_bias.selection_bias(SimpleNamespace(layer_id=0, num_experts=4), 9, torch.device("cpu")) is None
+    route_bias.preferred_experts.cache_clear()
+
+
+def test_preference_adds_to_the_resident_bias(monkeypatch, tmp_path):
+    _prefer(monkeypatch, tmp_path, decode=2.0)
+    monkeypatch.setattr(route_bias, "_ROUTE_BIAS", 1.0)
+    experts = SimpleNamespace(
+        layer_id=0, num_experts=4,
+        offload_cache=SimpleNamespace(slot_for_id=torch.tensor([[-1, -1, 0, 3]], dtype=torch.int32)),
+    )
+
+    assert route_bias.selection_bias(experts, 1, torch.device("cpu")).tolist() == [0.0, 2.0, 1.0, 3.0]
+    assert route_bias.fused_terms(experts, 1) is None  # the kernel's cache terms cannot carry a preference
+    route_bias.preferred_experts.cache_clear()

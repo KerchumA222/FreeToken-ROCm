@@ -544,7 +544,12 @@ class OffloadMoeCache:
         if second_stage:
             stage_bytes = sum(self.num_experts * max(rows[k] for rows in self._row_bytes) for k in range(len(self.bank_schema)))
             host_bytes = max(host_bytes - stage_bytes, 1)
-        caps = split_host_capacity(host_bytes, self.layer_layout, slot_bytes, self.num_experts, min_slots)
+        from freetoken.moe import route_bias
+
+        favoured = route_bias.preferred_experts()  # FT_ROUTE_PREFER_MAP: pools are sized to hold those experts first
+        wanted = [sum(len(favoured[layer]) if layer in favoured else self.num_experts
+                      for layer in range(self.num_layers) if self.layer_layout[layer] == g) for g in range(len(slot_bytes))] if favoured else None
+        caps = split_host_capacity(host_bytes, self.layer_layout, slot_bytes, self.num_experts, min_slots, wanted)
         self.host_tier = HostExpertTier(store, self.num_experts, self.bank_schema, self.layouts, self.layer_layout, caps, pin=self.device.type == "cuda")
         if second_stage:
             self.host_tier.stage(0, 0, 1)  # allocate it now, accounted in host_bytes below
@@ -1369,6 +1374,11 @@ class OffloadMoeCache:
         """Log and reset the decode hit rates of the last ``stats_every`` steps (``FT_MOE_STATS_EVERY``)."""
         stats = self.decode_miss_stats()
         line = f"MoE decode stats over {self.stats_every} steps: GPU miss rate {stats['miss_rate']:.3f} ({stats['missing_per_layer']:.2f}/{stats['active_per_layer']:.2f} per layer)"
+        from freetoken.moe import route_bias
+
+        outside = route_bias.take_outside_stats()
+        if outside is not None:
+            line += f", routes outside the favoured experts {outside[0]}/{outside[1]} ({outside[0] / max(outside[1], 1):.3f})"
         tier = self.host_tier
         if tier is not None:
             seen = tier.hits + tier.misses - self._tier_seen[0]

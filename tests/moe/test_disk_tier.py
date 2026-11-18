@@ -227,6 +227,31 @@ def test_host_tier_lru_serves_exact_rows_through_evictions(expert_gguf):
         tier.close()
 
 
+def test_host_tier_prewarm_starts_with_the_preferred_experts(expert_gguf, monkeypatch, tmp_path):
+    from freetoken.moe import route_bias
+
+    path, layers = expert_gguf
+    ref = _resident(path, layers).sources
+    favoured = {0: [E - 1, E - 3], 1: [E - 2]}
+    prefer = tmp_path / "prefer.json"
+    prefer.write_text('{"layers": {"0": %s, "1": %s}}' % (favoured[0], favoured[1]))
+    monkeypatch.setattr(route_bias, "_PREFER_MAP", str(prefer))
+    route_bias.preferred_experts.cache_clear()
+    tier = _tier(path, layers, [2 * E, 4])  # layer 1 has room for four experts: the favoured one, then the first three
+    try:
+        tier.prewarm()
+        held = {layer: [e for e in range(E) if tier.slot_of(layer, e) >= 0] for layer in range(layers)}
+        assert held[1] == sorted([E - 2, 0, 1, 2])
+        assert E - 1 in held[0] and E - 3 in held[0]
+        for layer in (0, 1):
+            for e in favoured[layer]:
+                for k, bank in enumerate(("gate_up", "down")):
+                    assert torch.equal(tier.pool(layer, k)[tier.slot_of(layer, e)], ref[bank][layer][e])
+    finally:
+        tier.close()
+        route_bias.preferred_experts.cache_clear()
+
+
 def test_host_tier_prewarm_fills_the_free_slots_with_exact_rows(expert_gguf):
     path, layers = expert_gguf
     ref = _resident(path, layers).sources
@@ -891,3 +916,36 @@ def test_look_ahead_stage_comes_out_of_the_host_budget(expert_gguf, monkeypatch)
         assert (cache.host_tier._stage_views_2 is not None) == on
     slot = max(sum(rows) for rows in cache._row_bytes)
     assert sizes[True] <= sizes[False] + len(cache.host_tier.capacities) * slot
+
+
+def test_split_host_capacity_fills_the_wanted_experts_first():
+    from freetoken.moe.disk_tier import split_host_capacity
+
+    # pool 0 holds two layers of 100-byte slots, pool 1 one layer of 50-byte slots, 64 experts a layer; sizes are per pool.
+    # An equal split of 6000 bytes gives each layer 2000 bytes: 40 slots for pool 0, 40 for pool 1
+    assert split_host_capacity(6000, [0, 1, 0], [100, 50], 64, 2) == [40, 40]
+    # wanting 60 and 30 experts (7,500 bytes) moves bytes from the narrow pool to the wide one
+    assert split_host_capacity(7500, [0, 1, 0], [100, 50], 64, 2, wanted=[60, 30]) == [60, 30]
+    # what the wanted sets leave over goes on to more experts, up to the layers' own
+    assert split_host_capacity(9000, [0, 1, 0], [100, 50], 64, 2, wanted=[60, 30]) == [70, 40]
+    # a budget below what is wanted is still shared by the equal rule
+    assert split_host_capacity(600, [0, 1, 0], [100, 50], 64, 2, wanted=[60, 30]) == [4, 4]
+
+
+def test_host_tier_prewarm_shares_a_pool_between_its_layers(expert_gguf, monkeypatch, tmp_path):
+    from freetoken.moe import route_bias
+
+    path, layers = expert_gguf
+    prefer = tmp_path / "prefer.json"
+    prefer.write_text('{"layers": {"0": [%d, %d], "2": [%d]}}' % (E - 1, E - 2, E - 3))
+    monkeypatch.setattr(route_bias, "_PREFER_MAP", str(prefer))
+    route_bias.preferred_experts.cache_clear()
+    tier = _tier(path, layers, [E, 4])  # layers 0 and 2 share one pool of E slots: E // 2 each, their favoured experts first
+    try:
+        tier.prewarm()
+        for layer, want in ((0, (E - 1, E - 2)), (2, (E - 3,))):
+            held = [e for e in range(E) if tier.slot_of(layer, e) >= 0]
+            assert len(held) == E // 2 and all(e in held for e in want), (layer, held)
+    finally:
+        tier.close()
+        route_bias.preferred_experts.cache_clear()

@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from freetoken.moe import route_bias
 from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
@@ -519,11 +520,17 @@ class HostExpertTier:
         """Read experts into the free pool slots, layer by layer, until each pool is full, so decode never meets a cold slot; returns the experts read."""
         self.drain()
         warmed = 0
+        layers_left = {g: self.layer_layout.count(g) for g in set(self.layer_layout)}
         for layer, g in enumerate(self.layer_layout):
             lru, free = self._lru[g], self._free[g]
             claimed = []
-            for e in range(self.num_experts):
-                if not free:
+            # a pool is shared by every layer of its layout: each layer takes an equal share of the free slots, so the layers
+            # after the first are not left with an empty pool
+            quota = len(free) // layers_left[g]
+            layers_left[g] -= 1
+            favoured = route_bias.preferred_experts().get(layer, ())  # FT_ROUTE_PREFER_MAP: those experts fill the pool first
+            for e in (*favoured, *(e for e in range(self.num_experts) if e not in favoured)) if favoured else range(self.num_experts):
+                if not free or len(claimed) >= quota:
                     break
                 if self._fid(layer, e) not in lru:
                     claimed.append((e, free.pop()))
@@ -550,30 +557,40 @@ class HostExpertTier:
         self.store.close()
 
 
-def split_host_capacity(budget_bytes: int, layer_layout: list[int], slot_bytes: list[int], num_experts: int, min_slots: int) -> list[int]:
+def split_host_capacity(budget_bytes: int, layer_layout: list[int], slot_bytes: list[int], num_experts: int, min_slots: int,
+                        wanted: list[int] | None = None) -> list[int]:
     """Slots per pool for a host budget: each layer gets an equal share of the bytes, so a pool's share follows its layer count.
 
     A pool that its layers' experts fill passes the rest of its share on to the other pools (a mixed-type checkpoint's narrow layers
     would otherwise leave RAM unused that the wide ones need). A pool never gets fewer than ``min_slots`` (the distinct experts one
-    decode step can route a layer to) or more than its layers' experts."""
+    decode step can route a layer to) or more than its layers' experts.
+
+    ``wanted`` (experts a pool's layers should hold, e.g. the favoured set of ``FT_ROUTE_PREFER_MAP``) is filled first, so a pool of
+    wide experts is not left short of them by an equal split of the bytes; what is left of the budget then goes on as above."""
     layers = [layer_layout.count(g) for g in range(len(slot_bytes))]
     full = [n * num_experts for n in layers]
     caps = [0] * len(slot_bytes)
-    open_pools = [g for g in range(len(slot_bytes)) if layers[g]]
-    left = budget_bytes
-    while open_pools and left > 0:
-        weight = sum(layers[g] for g in open_pools)
-        spent, saturated = 0, set()
-        for g in open_pools:
-            add = min(left * layers[g] // weight // slot_bytes[g], full[g] - caps[g])
-            caps[g] += add
-            spent += add * slot_bytes[g]
-            if caps[g] >= full[g]:
-                saturated.add(g)
-        if not saturated:
-            break
-        left -= spent
-        open_pools = [g for g in open_pools if g not in saturated]
+
+    def spread(left: int, limit: list[int]) -> None:
+        open_pools = [g for g in range(len(slot_bytes)) if layers[g] and caps[g] < limit[g]]
+        while open_pools and left > 0:
+            weight = sum(layers[g] for g in open_pools)
+            spent, saturated = 0, set()
+            for g in open_pools:
+                add = min(left * layers[g] // weight // slot_bytes[g], limit[g] - caps[g])
+                caps[g] += add
+                spent += add * slot_bytes[g]
+                if caps[g] >= limit[g]:
+                    saturated.add(g)
+            if not saturated:
+                break
+            left -= spent
+            open_pools = [g for g in open_pools if g not in saturated]
+
+    if wanted is not None:
+        spread(budget_bytes, [min(w, f) for w, f in zip(wanted, full)])
+        budget_bytes -= sum(c * b for c, b in zip(caps, slot_bytes))
+    spread(budget_bytes, full)
     return [int(min(max(c, min_slots), f)) for c, f in zip(caps, full)]
 
 
