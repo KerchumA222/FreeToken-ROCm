@@ -243,9 +243,10 @@ def case_qk_norm_rope(rows, hq=16, hk=8):
     return {"row kernel": compile_graph(g)}, [feed] * 8, hand, g
 
 
-def case_hc_q8_0(rows):
+def case_hc_q8_0(rows, combine=True, inject=True):
     """The hyper-connection boundary over Q8_0 weights, as the MTP draft head ships them; the hand path is what that head runs:
-    combine, norm, ggml mul_mat (quantize + mul_mat_vec_q) for down, SiLU, ggml mul_mat for up, gate mix."""
+    combine, norm, ggml mul_mat (quantize + mul_mat_vec_q) for down, SiLU, ggml mul_mat for up, gate mix. The head has all three
+    boundary kinds (``hc_q8_0``, ``hc_q8_0_mix`` without the combine, ``hc_q8_0_head`` without combine or injection)."""
     import sys
     from pathlib import Path
 
@@ -256,18 +257,19 @@ def case_hc_q8_0(rows):
     from freetoken.kernel import ggml
     from freetoken.kernel.triton.hc import grouped_gemma_rmsnorm, hc_combine, hc_gate_mix, hc_silu
 
-    variants = {"row kernel first": boundary_kernels(HIDDEN, HC, LOWRANK, PAD, EPS, DT, True, True, True, "q8_0"),
-                "statistics in the GEMV": boundary_kernels(HIDDEN, HC, LOWRANK, PAD, EPS, DT, True, True, False, "q8_0")}
+    pad = PAD if inject else 0
+    variants = {"row kernel first": boundary_kernels(HIDDEN, HC, LOWRANK, pad, EPS, DT, combine, inject, True, "q8_0"),
+                "statistics in the GEMV": boundary_kernels(HIDDEN, HC, LOWRANK, pad, EPS, DT, combine, inject, False, "q8_0")}
     R, y, s = rand(rows, HC * HIDDEN), rand(rows, HIDDEN), rand(rows, HC)
     feeds = []
     for _ in range(16):
-        w_down = torch.randn(LOWRANK + HC + PAD, HC * HIDDEN, device="cuda") * 0.02
+        w_down = torch.randn(LOWRANK + (HC + PAD if inject else 0), HC * HIDDEN, device="cuda") * 0.02
         w_down[LOWRANK + HC:] = 0
-        feeds.append({"R": R, "y": y, "s_prev": s, "w_norm": rand(HC * HIDDEN, scale=0.1), "w_down": pack_q8_0(w_down),
-                      "w_up": pack_q8_0(torch.randn(HC * HIDDEN, LOWRANK, device="cuda") * 0.05)})
+        feeds.append({"R": R, "w_norm": rand(HC * HIDDEN, scale=0.1), "w_down": pack_q8_0(w_down),
+                      "w_up": pack_q8_0(torch.randn(HC * HIDDEN, LOWRANK, device="cuda") * 0.05)} | ({"y": y, "s_prev": s} if combine else {}))
 
     def hand(f):
-        R2 = hc_combine(f["R"], f["y"], f["s_prev"], HC)
+        R2 = hc_combine(f["R"], f["y"], f["s_prev"], HC) if combine else f["R"]
         rn = grouped_gemma_rmsnorm(R2, f["w_norm"], EPS, HC)
         down = ggml.mul_mat(f["w_down"], 8, rn)
         gate = ggml.mul_mat(f["w_up"], 8, hc_silu(down[:, :LOWRANK].contiguous(), HC))
@@ -338,6 +340,9 @@ CASES = {"hc": case_hc,  # a layer boundary; then the mix after PLE, the top-lev
          "hc_mix": lambda rows: case_hc(rows, False, True), "hc_top": lambda rows: case_hc(rows, True, False),
          "hc_head": lambda rows: case_hc(rows, False, False), "hc_tail": case_hc_tail,
          "hc_tail_top": lambda rows: case_hc_tail(rows, False), "gdn_tail": case_gdn_tail, "rmsnorm_q8": case_rmsnorm_q8, "combine_norm": case_combine_norm,
+         "gate_mix": case_gate_mix, "swiglu_q8": case_swiglu_q8, "grouped_norm": case_grouped_norm,
+         "qk_norm_rope": case_qk_norm_rope, "hc_q8_0": case_hc_q8_0,
+         "hc_q8_0_mix": lambda rows: case_hc_q8_0(rows, False, True), "hc_q8_0_head": lambda rows: case_hc_q8_0(rows, False, False), "mtp_prologue": case_mtp_prologue,
          "flash_qk_prep": case_flash_qk_prep, "dsv41_norm_q8": case_dsv41_norm_q8, "flash_act_q8": case_flash_act_q8, "qk_norm_rope_32x8": lambda rows: case_qk_norm_rope(rows, 32, 8)}
 
 
