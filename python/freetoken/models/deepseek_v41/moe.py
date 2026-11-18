@@ -16,6 +16,7 @@ from freetoken.kernel.triton.dsv4.bf16_linear import bf16_linear_fp32
 from freetoken.kernel.triton.dsv4.router import router_select
 from freetoken.kernel.triton.dsv4.swiglu import fused_swiglu
 from freetoken.layers import BaseOP, LinearReplicated, make_moe_layer
+from freetoken.layers.quantization.linear.gguf import apply_shared
 from freetoken.moe.offload_cache import prefetch_spec
 
 from freetoken.core import get_global_ctx
@@ -26,6 +27,11 @@ if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
 TopK = Tuple[torch.Tensor, torch.Tensor]
+
+# FT_FUSE_SHARED_Q8=1: layers that read the same activation share one q8_1 quantization of it
+_SHARED_Q8 = os.environ.get("FT_FUSE_SHARED_Q8", "0") == "1"
+# FT_FUSE_ROUTER_BIAS=1: the router kernel adds the cache-residency margins itself instead of a torch-built bias
+_FUSE_ROUTER_BIAS = os.environ.get("FT_FUSE_ROUTER_BIAS", "0") == "1"
 _PREFETCH_STATS = os.environ.get("FT_PREFETCH_STATS") == "1"
 _PREFETCH = prefetch_spec()
 _STATS: dict = {"pending": {}, "tot": {}, "steps": 0}
@@ -44,14 +50,38 @@ class Router(BaseOP):
         self.bias = torch.empty(args.n_routed_experts, dtype=torch.float32)
         self._bias_vl = None  # bound to the visual stack's per-layer routing bias after loading
 
-    def forward(self, x: torch.Tensor, *, image_mask: torch.Tensor | None = None) -> TopK:
+    def recordable(self, rows: int, experts) -> bool:
+        """Whether ``forward`` only allocates and launches Triton kernels (so it may run inside a barrier-fusion record): the cache-residency
+        bias, if any is set, must be the router kernel's own ``cache_terms``."""
+        from freetoken.moe import route_bias
+
+        if experts is None or not route_bias.active():
+            return True
+        return _FUSE_ROUTER_BIAS and route_bias.fused_terms(experts, rows) is not None
+
+    def forward(self, x: torch.Tensor, *, image_mask: torch.Tensor | None = None, experts=None) -> TopK:
         if image_mask is not None:
             assert self._bias_vl is not None, "image routing bias was not loaded"
         scores = bf16_linear_fp32(x, self.weight)
+        bias = self.bias
+        alternate_bias = self._bias_vl
+        cache_terms = None
+        if experts is not None and _FUSE_ROUTER_BIAS:
+            from freetoken.moe.route_bias import fused_terms
+
+            cache_terms = fused_terms(experts, x.shape[0])
+        if experts is not None and cache_terms is None:
+            from freetoken.moe.route_bias import selection_bias
+
+            cache_bias = selection_bias(experts, x.shape[0], x.device)
+            if cache_bias is not None:
+                bias = bias + cache_bias
+                if alternate_bias is not None:
+                    alternate_bias = alternate_bias + cache_bias
         return router_select(
-            scores.view(-1, scores.shape[-1]), self.bias, self.topk,
+            scores.view(-1, scores.shape[-1]), bias, self.topk,
             score_func=self.score_func, normalize=self.norm_topk_prob, route_scale=self.route_scale,
-            alternate_bias=self._bias_vl, alternate_mask=image_mask,
+            alternate_bias=alternate_bias, alternate_mask=image_mask, cache_terms=cache_terms,
         )
 
 
@@ -65,7 +95,11 @@ class SharedExpert(BaseOP):
         self.limit = args.swiglu_limit
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = fused_swiglu(self.w1.forward(x), self.w3.forward(x), self.limit, x.dtype)
+        if _SHARED_Q8:
+            gate, up = apply_shared([self.w1, self.w3], x)
+        else:
+            gate, up = self.w1.forward(x), self.w3.forward(x)
+        h = fused_swiglu(gate, up, self.limit, x.dtype)
         return self.w2.forward(h)
 
 
@@ -87,12 +121,25 @@ class MoE(BaseOP):
             quant_config=config.quant,
             prefix=f"{prefix}.experts",
         )
+        # fp16 expert activations overflow before the down projection (NaN router scores, then bad expert ids)
+        self.experts.use_float32_intermediates = True
 
-    def forward(self, x: torch.Tensor, *, image_mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, image_mask: torch.Tensor | None = None, routed: TopK | None = None) -> torch.Tensor:
+        """``routed`` is the router's ``(weights, ids)`` when the caller already ran it (inside a fused chain)."""
         shape = x.shape
+        q8 = getattr(x, "_ft_q8", None)
         x = x.view(-1, self.dim)
-        weights, indices = self.gate.forward(x, image_mask=image_mask)
-        gp = getattr(self.experts.offload_cache, "_gp", None)
+        if q8 is not None:
+            x._ft_q8 = q8  # a view is a new tensor object; keep the norm's q8_1 blocks with it
+        weights, indices = routed if routed is not None else self.gate.forward(x, image_mask=image_mask, experts=self.experts)
+        if (_PREFETCH_STATS or _PREFETCH) and x.shape[0] == 1 and not get_global_ctx().batch.is_prefill:
+            if _PREFETCH_STATS:
+                self._prefetch_stats(x, indices)
+            if _PREFETCH:
+                self._predict_lookahead(x)
+        gp = getattr(getattr(self.experts, "offload_cache", None), "_gp", None)
+        if gp is not None and x.shape[0] == 1 and not get_global_ctx().batch.is_prefill and self.layer_id + 1 in _MOE_BY_LAYER:
+            gp.predict(x, _MOE_BY_LAYER[self.layer_id + 1])
         # the shared expert runs before the routed experts (same stream, so it does not overlap the
         # hybrid decode's CPU work, whose submit follows it -- reordering that is follow-up work)
         shared = self.shared_experts.forward(x)

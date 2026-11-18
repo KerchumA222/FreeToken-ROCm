@@ -117,6 +117,11 @@ class GgmlMoEKernel(MoEKernel):
         gate_up_type, down_type = expert_types(cfg)
         if not is_quantized(gate_up_type) and not is_quantized(down_type):
             return self._apply_float(layer, x, topk_weights, topk_ids, view, gate_up_type, is_prefill=is_prefill)
+        output_dtype = x.dtype
+        if (getattr(layer, "use_float32_intermediates", False) and x.dtype == torch.float16
+                and is_quantized(gate_up_type) and is_quantized(down_type)):
+            # Flint's expert activations can exceed fp16 range before the down projection.
+            x = x.float()
         assert not layer.apply_router_weight_on_input, "GGUF experts apply the router weights on the output"
         ids = topk_ids.to(torch.int32)
         inactive = not is_prefill and cfg.decode_target == "hybrid"  # only hybrid decode hands over -1 routes
@@ -170,7 +175,7 @@ class GgmlMoEKernel(MoEKernel):
                 topk_weights = topk_weights * down_scales[ids, 2]
         if down_bias is not None:
             y.add_(down_bias[ids])
-        return ggml.moe_weighted_sum(y, topk_weights)
+        return ggml.moe_weighted_sum(y, topk_weights).to(output_dtype)
 
     @staticmethod
     def _apply_float(layer, x, topk_weights, topk_ids, view: ExpertView, ggml_type: int, *, is_prefill: bool):

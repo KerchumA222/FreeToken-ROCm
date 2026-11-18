@@ -99,6 +99,10 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         from .qsa_pool import QSAKVCache
 
         allowed = (MHAKVCache, HybridSWAKVCache, QSAKVCache) if kv_cache_dtype == "turboquant_4bit_nc" else (MHAKVCache,)
+        if kv_cache_dtype == "turboquant_4bit_nc" and getattr(model_config, "dsv41_args", None) is not None:
+            from .dsv4.v41_pool import DSV41PagedKVCache
+
+            allowed += (DSV41PagedKVCache,)
         if (
             (model_config.has_swa_attention and kv_cache_dtype != "turboquant_4bit_nc")
             # hybrid-linear models page only their FULL layers (one group, mapped by layer_ids); TurboQuant covers that group
@@ -106,7 +110,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
             or resolve_pool_class(model_config) not in allowed
         ):
             raise ValueError(
-                f"{kv_cache_dtype} KV cache currently supports ordinary FULL attention only"
+                f"{kv_cache_dtype} KV cache is unsupported for {type(model_config).__name__}"
             )
     if resolve_pool_class(model_config) is DSV4PagedKVCache:
         # DSV4 is driven by the generic CacheManager over the shared page table; the pool is
@@ -134,6 +138,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
             device=device,
             dtype=dtype,
             n_scratch=config.max_running_req + 1,
+            kv_cache_dtype=kv_cache_dtype,
         )
         pool._init_paged_state(config.max_running_req, config.cache_type != "naive")
         return pool

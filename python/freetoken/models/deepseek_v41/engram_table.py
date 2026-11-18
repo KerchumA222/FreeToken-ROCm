@@ -30,9 +30,9 @@ from dataclasses import dataclass
 from typing import Sequence
 
 import torch
-from freetoken.core import Batch
+from freetoken.core import Batch, VerifyRow
 from freetoken.kernel.pinned import alloc_pinned_tensor
-from freetoken.kvcache.dsv4.row_format import FP8_E8M0_B32
+from freetoken.kvcache.dsv4.v41_row_format import FP8_E8M0_B32
 from freetoken.utils import init_logger
 
 from .engram import EngramHash
@@ -66,20 +66,67 @@ def _tensor_extent(folder: str, name: str) -> _TensorExtent:
 
 @dataclass(frozen=True)
 class EngramRowSource:
-    """One layer's table in one file extent: fp8 rows with host-resident scales, or a GGUF's rows of ``ggml_type``."""
+    """The fp8 table tensor in its shard (one extent) and its host-resident scales."""
 
     path: str
     base: int
     num_rows: int
     head_dim: int
-    scales: torch.Tensor | None  # [num_rows, head_dim // 32] uint8 (e8m0 codes), CPU; None for a GGUF table
+    scales: torch.Tensor | None  # [num_rows, head_dim // 32] uint8 (e8m0 codes), CPU
     ggml_type: int | None = None
-    row_bytes: int = 0  # a GGUF row's bytes on disk
 
 
 def engram_row_source(folder: str, layer_id: int) -> EngramRowSource:
     """Locate a layer's table in whatever safetensors files the checkpoint directory holds: the HF
     shards (through the index) or the shards an FTW conversion copied next to it (through their headers)."""
+    from freetoken.models.gguf.reader import is_gguf_path
+
+    if is_gguf_path(folder):
+        import glob
+        from freetoken.third_party import gguf
+
+        candidates = glob.glob(os.path.join(os.path.dirname(folder), "*Engram*.gguf"))
+        candidates += glob.glob(os.path.join(os.path.dirname(folder), "*00006-of-00006.gguf"))
+        source = None
+        for candidate in candidates:
+            reader = gguf.GGUFReader(candidate)
+            table = next((t for t in reader.tensors if t.name == "per_layer_token_embd.weight"), None)
+            if table is not None:
+                source = (candidate, table)
+                break
+        if source is None:
+            raise FileNotFoundError(f"{folder}: GGUF Engram sidecar with per_layer_token_embd.weight was not found")
+        path, table = source
+        width, rows = table.shape
+        base, num_rows = int(table.data_offset), int(rows)
+        # one tensor holds every Engram layer's table back to back; a layer's hashed ids are relative to its own
+        # table (engram_offsets restart at 0), whose rows are the sum of that layer's bucket primes
+        import re
+
+        from freetoken.layers.quantization.ggml_types import row_bytes
+
+        layer_ids, primes = set(), None
+        for shard in sorted(glob.glob(os.path.join(os.path.dirname(folder), "*.gguf"))):
+            for tensor in gguf.GGUFReader(shard).tensors:
+                m = re.fullmatch(r"blk\.(\d+)\.engram_w?kv\.weight", tensor.name)
+                if m:
+                    layer_ids.add(int(m.group(1)))
+                elif tensor.name == "engram_primes.weight":
+                    primes = tensor.data.reshape(tensor.shape[1], -1)
+        order = sorted(layer_ids)
+        if primes is None and order:  # newer GGUFs keep the bucket primes as ple.head_vocab_sizes metadata
+            import numpy as np
+
+            fields = gguf.GGUFReader(folder).fields
+            key = next((k for k in fields if k.endswith(".ple.head_vocab_sizes")), None)
+            if key is not None:
+                primes = np.asarray(fields[key].contents(), dtype=np.int64).reshape(len(order), -1)
+        if primes is not None and layer_id in order and primes.shape[0] == len(order) and int(primes.sum()) == num_rows:
+            k = order.index(layer_id)
+            base += int(primes[:k].sum()) * row_bytes(int(table.tensor_type), int(width))
+            num_rows = int(primes[k].sum())
+        return EngramRowSource(path, base, num_rows, int(width), None, int(table.tensor_type))
+
     from safetensors import safe_open
 
     weight = _tensor_extent(folder, f"layers.{layer_id}.engram.embed.weight")
@@ -107,15 +154,19 @@ class EngramDiskTable:
         self.head_dim = source.head_dim
         self.n_cols = n_cols
         self.num_rows = source.num_rows
-        self.ggml_type = source.ggml_type
-        # staged rows: values | scales for fp8, the file's bytes for a GGUF
-        self.row_bytes = FP8_E8M0_B32.row_bytes(source.head_dim) if source.ggml_type is None else source.row_bytes
+        if source.ggml_type is None:
+            self.row_bytes = FP8_E8M0_B32.row_bytes(source.head_dim)  # values | scales
+        else:
+            from freetoken.layers.quantization.ggml_types import row_bytes
+
+            self.row_bytes = row_bytes(source.ggml_type, source.head_dim)
         self.scales = source.scales
+        self.ggml_type = source.ggml_type
         self.device = device
-        stored = source.head_dim if source.ggml_type is None else source.row_bytes
         self.store = RowStore(
             paths=[source.path], extent_file=[0], extent_base=[source.base], rows_per_extent=source.num_rows,
-            row_bytes=stored, row_stride=stored, use_io_uring=use_io_uring,
+            row_bytes=self.row_bytes if source.ggml_type is not None else source.head_dim,
+            row_stride=self.row_bytes if source.ggml_type is not None else source.head_dim, use_io_uring=use_io_uring,
         )
         # the graph staging is allocated up front (pinned alloc inside capture is illegal) and
         # outlives any one capture so a re-capture keeps the same pointers; the eager staging
@@ -173,10 +224,8 @@ class EngramDiskTable:
 
     # ----- device (EngramTable protocol) -----
     def lookup(self, num_tokens: int) -> torch.Tensor:
-        from freetoken.kernel import ggml
         from freetoken.kernel.row_store import wait_reset
         from freetoken.kernel.triton.dsv4.pack import unpack_rows
-        from freetoken.layers.quantization.ggml_types import float_dtype
 
         stream = torch.cuda.current_stream(self.device)
         capturing = torch.cuda.is_current_stream_capturing()
@@ -188,14 +237,14 @@ class EngramDiskTable:
         dev[:nbytes].copy_(pinned[:nbytes], non_blocking=True)
         if not capturing:
             self._eager_read[self._eager_slot].record(stream)
-        rows = dev[:nbytes].view(n, self.row_bytes)
-        if self.ggml_type is None:
-            values = unpack_rows(rows, FP8_E8M0_B32, self.head_dim)
-        elif (dtype := float_dtype(self.ggml_type)) is not None:
-            # copy=True: bf16 rows must not alias the staging buffer the next copy overwrites
-            values = rows.view(dtype).to(torch.bfloat16, copy=True)
+        if self.ggml_type is not None:
+            from freetoken.kernel import ggml
+
+            packed = dev[:nbytes].view(n, self.row_bytes)
+            values = ggml.get_rows(packed, self.ggml_type, self.head_dim,
+                                   torch.arange(n, dtype=torch.int32, device=self.device), torch.bfloat16)
         else:
-            values = ggml.dequantize(rows, self.ggml_type, self.head_dim)
+            values = unpack_rows(dev[:nbytes].view(n, self.row_bytes), FP8_E8M0_B32, self.head_dim)
         return values.view(num_tokens, self.n_cols * self.head_dim)
 
 
@@ -282,6 +331,20 @@ class EngramHost:
             reqs = list(batch.padded_reqs)
             # the dispatch snapshot: each row's position context, taken before anything advances
             histories = [tuple(_context(r.input_ids, r.device_len - 1, width).tolist()) for r in reqs]
+            if reqs and isinstance(reqs[0], VerifyRow):
+                # a verify row's preceding ids include the drafts of the rows before it, which only the verify's
+                # step-major input ids hold (a sequential verify keeps the whole batch's on its step batch)
+                spec = batch.spec
+                n = spec.num_reqs
+                inputs = getattr(batch, "verify_inputs", batch.input_ids).to("cpu").to(torch.int64)
+                first = (spec.step or 0) * n
+                for row, r in enumerate(reqs):
+                    base, ids = r.req.cached_len, r.req.input_ids
+                    req_index = (first + row) % n
+                    histories[row] = tuple(
+                        int(ids[q]) if q < base else int(inputs[(q - base) * n + req_index])
+                        for q in range(max(0, r.device_len - 1 - width), r.device_len - 1)
+                    )
             if use_graph and self.wait_sync:
                 bs = batch.padded_size
                 self._token_readback[:bs].copy_(batch.input_ids, non_blocking=True)

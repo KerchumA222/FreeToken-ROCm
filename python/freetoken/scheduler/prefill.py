@@ -78,7 +78,9 @@ class PrefillAdder:
 
         # TODO: consider host cache match case (it needs the same replay cap)
         replay = self.cache_manager.prefix_replay_tokens
-        mr = self.cache_manager.match_req(req, max_len=max(0, req.input_len - replay) if replay else None)
+        mr = self.cache_manager.match_req(
+            req, max_len=max(0, req.input_len - replay) if replay else None
+        )
         handle = mr.cuda_handle
         cached_len = handle.cached_len
         # TODO: better estimate policy

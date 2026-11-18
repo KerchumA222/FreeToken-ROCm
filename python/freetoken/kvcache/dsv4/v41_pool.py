@@ -58,7 +58,27 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         device: torch.device,
         dtype: torch.dtype = torch.bfloat16,
         n_scratch: int = 1,
+        kv_cache_dtype: str = "model",
     ) -> None:
+        # "model" / upstream's "auto" / "nvfp4_ds_mla" keep the reference formats; FreeToken-ROCm adds TurboQuant
+        if kv_cache_dtype not in ("model", "auto", "nvfp4_ds_mla", "turboquant_4bit_nc"):
+            raise ValueError(f"DSV41 KV cache does not support {kv_cache_dtype!r}")
+        self.kv_cache_dtype = kv_cache_dtype
+        if kv_cache_dtype == "turboquant_4bit_nc":
+            if dtype not in (torch.float16, torch.bfloat16):
+                raise ValueError("TurboQuant KV cache requires float16 or bfloat16 model compute")
+            from freetoken.kernel.triton.turboquant import gaussian_centroids, hadamard_rotation
+            from .v41_row_format import TURBOQUANT_4BIT_NC
+
+            if args.head_dim < 2 or args.head_dim & (args.head_dim - 1):
+                raise ValueError(f"TurboQuant requires an even power-of-two DSV41 head_dim, got {args.head_dim}")
+            self.win_fmt = self.main_fmt = TURBOQUANT_4BIT_NC
+            self._rotation = hadamard_rotation(args.head_dim, device)
+            centers, mids = gaussian_centroids(args.head_dim)
+            self._centroids = centers.to(device=device).contiguous()
+            self._midpoints = mids.to(device=device).contiguous()
+        else:
+            self._rotation = self._centroids = self._midpoints = None
         for fmt, dim in ((self.win_fmt, args.head_dim), (self.main_fmt, args.head_dim), (self.idx_fmt, args.index_head_dim)):
             fmt.validate_dim(dim)
         for src in args.backbone_kv_sources:
@@ -84,7 +104,7 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         # shared layers: the page-bound window pool; private layers: one ring of P slots per
         # page-table row (n_scratch rows, the dummy included), addressed row * P + pos % P
         self.window_pool: list[torch.Tensor] = [
-            torch.zeros(self.n_scratch * self.P if self.is_private_window(l) else sizes.n_win_slots, _win_row_bytes(args), dtype=torch.uint8, device=dev)
+            torch.zeros(self.n_scratch * self.P if self.is_private_window(l) else sizes.n_win_slots, self.win_fmt.row_bytes(args.head_dim), dtype=torch.uint8, device=dev)
             for l in range(args.n_layers)
         ]
         self.main_pool: dict[int, torch.Tensor] = {}
@@ -94,7 +114,7 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         for src in args.backbone_kv_sources:
             rows = sizes.main_rows[src]
             self.scratch_base[src] = rows
-            self.main_pool[src] = torch.zeros(rows + self.n_scratch, _main_row_bytes(args), dtype=torch.uint8, device=dev)
+            self.main_pool[src] = torch.zeros(rows + self.n_scratch, self.main_fmt.row_bytes(args.head_dim), dtype=torch.uint8, device=dev)
             self.idx_pool[src] = torch.zeros(sizes.idx_rows[src] + self.n_scratch, _idx_row_bytes(args), dtype=torch.uint8, device=dev)
             if src in sizes.state_slots:
                 self.state_ring[src] = CompressStateRing(
@@ -149,7 +169,8 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         args = config.model_config.dsv41_args
         P = args.window_size
         per_page, fixed, min_reserve = dsv41_auto_cost_model(
-            args, _dsv41_swa_ratio(config), _dsv41_window_floor_pages(config, args), P, n_scratch=config.max_running_req + 1
+            args, _dsv41_swa_ratio(config), _dsv41_window_floor_pages(config, args), P,
+            n_scratch=config.max_running_req + 1, kv_cache_dtype=getattr(config, "kv_cache_dtype", "model"),
         )
         return per_page, fixed, config.page_size, min_reserve
 
@@ -171,7 +192,7 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         if num_pages is None:
             sizes = dsv41_solve_num_pages(
                 available_memory, args, _dsv41_swa_ratio(config), _dsv41_window_floor_pages(config, args), P,
-                n_scratch=config.max_running_req + 1,
+                n_scratch=config.max_running_req + 1, kv_cache_dtype=getattr(config, "kv_cache_dtype", "model"),
             )
             num_pages = sizes.full_token // P - 1  # one physical page is the dummy
         else:
@@ -183,7 +204,7 @@ class DSV41PagedKVCache(WindowTierPagedPool):
                 )
             sizes = _dsv41_pool_sizes(config, num_pages + 1)
         assert num_pages > 1, "Not enough memory for KV cache, try reducing --num-pages"
-        real = dsv41_pool_bytes(sizes, args, config.max_running_req + 1)
+        real = dsv41_pool_bytes(sizes, args, config.max_running_req + 1, getattr(config, "kv_cache_dtype", "model"))
         logger.info(
             f"Allocating {num_pages * P} tokens for DSV41 KV cache ({sizes.n_win_pages} window pages), total = {mem_GB(real)}"
         )
@@ -229,7 +250,9 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         else:
             kv_sizes = self.sizes
         budget = net_cache_budget_bytes(config.memory_ratio, baseline_free, weights_bytes, 0)
-        need = target_moe * per_expert_bytes + dsv41_pool_bytes(kv_sizes, self.args, config.max_running_req + 1)
+        need = target_moe * per_expert_bytes + dsv41_pool_bytes(
+            kv_sizes, self.args, config.max_running_req + 1, self.kv_cache_dtype
+        )
         if need > budget:
             kv_part = f"kv={num_pages} P-pages" if num_pages is not None else "kv=current pool"
             raise CacheRebuildRejected(
@@ -246,18 +269,27 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         self.window_pool = self.main_pool = self.idx_pool = self.state_ring = None  # type: ignore[assignment]
 
     def unit_bytes(self) -> tuple[int, int]:
-        return dsv41_kv_unit_bytes(self.args, self.P), dsv41_window_unit_bytes(self.args, self.P)
+        return (
+            dsv41_kv_unit_bytes(self.args, self.P, self.kv_cache_dtype),
+            dsv41_window_unit_bytes(self.args, self.P, self.kv_cache_dtype),
+        )
 
     # ----- writes (quantize + scatter) -----
     def store_window(self, kv: torch.Tensor, layer_id: int, window_slot: torch.Tensor) -> None:
-        from freetoken.kernel.triton.dsv4.pack import pack_rows
+        from freetoken.kernel.triton.dsv4.pack import pack_rows, pack_turboquant_rows
 
-        pack_rows(kv, self.win_fmt, pool=self.window_pool[layer_id], row_ids=window_slot)
+        if self.kv_cache_dtype == "turboquant_4bit_nc":
+            pack_turboquant_rows(kv, self.window_pool[layer_id], window_slot, self._rotation, self._midpoints)
+        else:
+            pack_rows(kv, self.win_fmt, pool=self.window_pool[layer_id], row_ids=window_slot)
 
     def store_main(self, latent: torch.Tensor, source: int, rows: torch.Tensor) -> None:
-        from freetoken.kernel.triton.dsv4.pack import pack_rows
+        from freetoken.kernel.triton.dsv4.pack import pack_rows, pack_turboquant_rows
 
-        pack_rows(latent, self.main_fmt, pool=self.main_pool[source], row_ids=rows)
+        if self.kv_cache_dtype == "turboquant_4bit_nc":
+            pack_turboquant_rows(latent, self.main_pool[source], rows, self._rotation, self._midpoints)
+        else:
+            pack_rows(latent, self.main_fmt, pool=self.main_pool[source], row_ids=rows)
 
     def store_index(self, k: torch.Tensor, source: int, rows: torch.Tensor) -> None:
         from freetoken.kernel.triton.dsv4.pack import pack_rows
@@ -268,12 +300,18 @@ class DSV41PagedKVCache(WindowTierPagedPool):
     def read_window(self, layer_id: int, window_slot: torch.Tensor) -> torch.Tensor:
         from freetoken.kernel.triton.dsv4.pack import unpack_rows
 
-        return unpack_rows(self.window_pool[layer_id], self.win_fmt, self.head_dim, window_slot)
+        return unpack_rows(
+            self.window_pool[layer_id], self.win_fmt, self.head_dim, window_slot,
+            rotation=self._rotation, centroids=self._centroids,
+        )
 
     def read_main(self, source: int, rows: torch.Tensor) -> torch.Tensor:
         from freetoken.kernel.triton.dsv4.pack import unpack_rows
 
-        return unpack_rows(self.main_pool[source], self.main_fmt, self.head_dim, rows)
+        return unpack_rows(
+            self.main_pool[source], self.main_fmt, self.head_dim, rows,
+            rotation=self._rotation, centroids=self._centroids,
+        )
 
     def read_index(self, source: int, rows: torch.Tensor) -> torch.Tensor:
         from freetoken.kernel.triton.dsv4.pack import unpack_rows

@@ -195,7 +195,7 @@ class TritonAttentionBackend(BaseAttnBackend):
                 and rotation is not None
                 and centroids is not None
             )
-            if metadata.is_decode and _TURBOQUANT_DECODE == "split" and spec.sinks is None and block_ends is None:
+            if metadata.is_decode and _TURBOQUANT_DECODE == "split" and (spec.sinks is None or ENV.TURBOQUANT_DECODE_FAST) and block_ends is None:
                 from freetoken.kernel.triton.turboquant import turboquant_4bit_nc_decode
 
                 fast = {}
@@ -212,7 +212,7 @@ class TritonAttentionBackend(BaseAttnBackend):
                     q=q, k_cache=k_raw.view(-1, kv_heads, head_dim // 2), v_cache=v_raw.view(-1, kv_heads, head_dim // 2),
                     k_norms=k_norms, v_scales=v_scales, v_zeros=v_zeros, centroids=centroids, indptr=metadata.indptr,
                     indices=indices, q_positions=metadata.q_positions, sm_scale=scale, rotation=rotation,
-                    sliding_window=spec.sliding_window, **fast,
+                    sliding_window=spec.sliding_window, sinks=spec.sinks, **fast,
                 )
             if not metadata.is_decode or _TURBOQUANT_DECODE == "dequant":
                 return self._turboquant_dense_attention(

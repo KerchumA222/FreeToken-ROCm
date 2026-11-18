@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .row_format import FP4_E4M3_B16, FP4_E8M0_B32, FP8_E8M0_B32
+from .v41_row_format import FP4_E4M3_B16, FP4_E8M0_B32, FP8_E8M0_B32, TURBOQUANT_4BIT_NC
 from .window_tier import reserved_window_pages
 
 _INT64_BYTES = 8
@@ -26,14 +26,23 @@ _FP32_BYTES = 4
 WIN_FMT = FP8_E8M0_B32
 MAIN_FMT = FP4_E4M3_B16
 IDX_FMT = FP4_E8M0_B32
+TURBO_FMT = TURBOQUANT_4BIT_NC
 
 
-def _win_row_bytes(args) -> int:
-    return WIN_FMT.row_bytes(args.head_dim)
+def _formats(kv_cache_dtype: str):
+    if kv_cache_dtype == "turboquant_4bit_nc":
+        return TURBO_FMT, TURBO_FMT, IDX_FMT
+    return WIN_FMT, MAIN_FMT, IDX_FMT
 
 
-def _main_row_bytes(args) -> int:
-    return MAIN_FMT.row_bytes(args.head_dim)
+def _win_row_bytes(args, kv_cache_dtype: str = "model") -> int:
+    win_fmt, _, _ = _formats(kv_cache_dtype)
+    return win_fmt.row_bytes(args.head_dim)
+
+
+def _main_row_bytes(args, kv_cache_dtype: str = "model") -> int:
+    _, main_fmt, _ = _formats(kv_cache_dtype)
+    return main_fmt.row_bytes(args.head_dim)
 
 
 def _idx_row_bytes(args) -> int:
@@ -89,44 +98,44 @@ def dsv41_pool_sizes(
     return sizes
 
 
-def dsv41_pool_bytes(sizes: DSV41PoolSizes, args, n_scratch: int = 1) -> int:
+def dsv41_pool_bytes(sizes: DSV41PoolSizes, args, n_scratch: int = 1, kv_cache_dtype: str = "model") -> int:
     """Exact bytes a ``DSV41PagedKVCache`` built from ``sizes`` allocates (mirror of ``total_bytes``)."""
     n_private = len(private_window_layer_ids(args))
-    total = (args.n_layers - n_private) * sizes.n_win_slots * _win_row_bytes(args)
-    total += n_private * n_scratch * sizes.P * _win_row_bytes(args)  # per-request rings
+    total = (args.n_layers - n_private) * sizes.n_win_slots * _win_row_bytes(args, kv_cache_dtype)
+    total += n_private * n_scratch * sizes.P * _win_row_bytes(args, kv_cache_dtype)  # per-request rings
     total += (sizes.full_token + 1) * _INT64_BYTES  # full_to_window (+ sentinel row)
     for src in args.backbone_kv_sources:
-        total += (sizes.main_rows[src] + n_scratch) * _main_row_bytes(args)
+        total += (sizes.main_rows[src] + n_scratch) * _main_row_bytes(args, kv_cache_dtype)
         total += (sizes.idx_rows[src] + n_scratch) * _idx_row_bytes(args)
         if src in sizes.state_slots:
             total += (sizes.state_slots[src] + 1) * _state_bytes(args)
     return int(total)
 
 
-def dsv41_cache_per_page(args, swa_ratio: float, P: int) -> int:
+def dsv41_cache_per_page(args, swa_ratio: float, P: int, kv_cache_dtype: str = "model") -> int:
     """Marginal bytes per P-token page across all tiers (window scaled by ``swa_ratio``)."""
     n_shared = args.n_layers - len(private_window_layer_ids(args))
-    total = n_shared * round(swa_ratio * P) * _win_row_bytes(args)
+    total = n_shared * round(swa_ratio * P) * _win_row_bytes(args, kv_cache_dtype)
     for src in args.backbone_kv_sources:
         ratio = args.compress_ratios[src]
-        total += (P // ratio) * (_main_row_bytes(args) + _idx_row_bytes(args))
+        total += (P // ratio) * (_main_row_bytes(args, kv_cache_dtype) + _idx_row_bytes(args))
         if ratio > 1:
             total += round(swa_ratio * ratio) * _state_bytes(args)
     return int(total)
 
 
-def dsv41_kv_unit_bytes(args, P: int) -> int:
+def dsv41_kv_unit_bytes(args, P: int, kv_cache_dtype: str = "model") -> int:
     """FULL-tier bytes per full-history token (main + index pools + the mapping); the slider's
     ``kv_bytes_per_token``. 890 B/token for DeepSeek-V4.1-Flash before the mapping."""
     per_page = P * _INT64_BYTES
     for src in args.backbone_kv_sources:
-        per_page += (P // args.compress_ratios[src]) * (_main_row_bytes(args) + _idx_row_bytes(args))
+        per_page += (P // args.compress_ratios[src]) * (_main_row_bytes(args, kv_cache_dtype) + _idx_row_bytes(args))
     return -(-per_page // P)
 
 
-def dsv41_window_unit_bytes(args, P: int) -> int:
+def dsv41_window_unit_bytes(args, P: int, kv_cache_dtype: str = "model") -> int:
     """WINDOW-tier bytes per window token (sliding KV on every shared-window layer + the state rings)."""
-    per_page = (args.n_layers - len(private_window_layer_ids(args))) * P * _win_row_bytes(args)
+    per_page = (args.n_layers - len(private_window_layer_ids(args))) * P * _win_row_bytes(args, kv_cache_dtype)
     for src in args.backbone_kv_sources:
         ratio = args.compress_ratios[src]
         if ratio > 1:
@@ -135,7 +144,8 @@ def dsv41_window_unit_bytes(args, P: int) -> int:
 
 
 def dsv41_solve_num_pages(
-    available_bytes: int, args, swa_ratio: float, floor_win_pages: int, P: int, n_scratch: int = 1
+    available_bytes: int, args, swa_ratio: float, floor_win_pages: int, P: int, n_scratch: int = 1,
+    kv_cache_dtype: str = "model",
 ) -> DSV41PoolSizes:
     """Largest budget-respecting pool; the window floor is honored in pages and the total is
     byte-checked. Raises ``ValueError`` when even the minimal pool does not fit."""
@@ -145,29 +155,34 @@ def dsv41_solve_num_pages(
         return dsv41_pool_sizes(num, args, swa_ratio, P, n_win_pages=win)
 
     lo = max(floor_win_pages, 2)
-    if dsv41_pool_bytes(_sizes(lo), args, n_scratch) > available_bytes:
+    if dsv41_pool_bytes(_sizes(lo), args, n_scratch, kv_cache_dtype) > available_bytes:
         raise ValueError(
             f"DSV41 KV budget {available_bytes} bytes cannot fit the minimal pool ({lo} pages incl. the "
             f"window working-set floor {floor_win_pages}); raise memory_ratio or lower max_running_req/max_seq_len"
         )
-    hi = max(lo, available_bytes // max(1, dsv41_cache_per_page(args, 0.0, P)))
-    while dsv41_pool_bytes(_sizes(hi), args, n_scratch) <= available_bytes:
+    hi = max(lo, available_bytes // max(1, dsv41_cache_per_page(args, 0.0, P, kv_cache_dtype)))
+    while dsv41_pool_bytes(_sizes(hi), args, n_scratch, kv_cache_dtype) <= available_bytes:
         hi *= 2
     while lo < hi - 1:
         mid = (lo + hi) // 2
-        if dsv41_pool_bytes(_sizes(mid), args, n_scratch) <= available_bytes:
+        if dsv41_pool_bytes(_sizes(mid), args, n_scratch, kv_cache_dtype) <= available_bytes:
             lo = mid
         else:
             hi = mid
     return _sizes(lo)
 
 
-def dsv41_auto_cost_model(args, swa_ratio: float, floor_win_pages: int, P: int, n_scratch: int = 1):
+def dsv41_auto_cost_model(
+    args, swa_ratio: float, floor_win_pages: int, P: int, n_scratch: int = 1,
+    kv_cache_dtype: str = "model",
+):
     """Affine ``(cache_per_page, fixed_cache_size, min_reserve_tokens)`` for the MoE-first auto planner."""
-    per_page = dsv41_cache_per_page(args, swa_ratio, P) + P * _INT64_BYTES
+    per_page = dsv41_cache_per_page(args, swa_ratio, P, kv_cache_dtype) + P * _INT64_BYTES
     n0 = max(floor_win_pages, 2)
     win0 = max(floor_win_pages, (round(swa_ratio * n0 * P) + P - 1) // P)
-    base = dsv41_pool_bytes(dsv41_pool_sizes(n0, args, swa_ratio, P, n_win_pages=win0), args, n_scratch)
+    base = dsv41_pool_bytes(
+        dsv41_pool_sizes(n0, args, swa_ratio, P, n_win_pages=win0), args, n_scratch, kv_cache_dtype
+    )
     # The engine combines this structural floor with the configured KV reserve.
     return per_page, max(0, base - n0 * per_page), n0 * P
 

@@ -99,7 +99,7 @@ class Scheduler(SchedulerIOMixin):
                 (g.sliding_window for g in config.model_config.kv_cache_group_specs() if g.is_swa),
                 None,
             ) or getattr(self.engine.kv_cache, "sliding_window_size", None),
-            radix_lookahead=self.spec is not None and self.spec.radix_lookahead,
+            prefix_replay_tokens=(self.engine.dflash.context_window if self.engine.dflash is not None else None),
         )
         token_headroom = config.decode_rows_per_req - 1
         self.decode_manager = DecodeManager(config.page_size, token_headroom=token_headroom)
@@ -181,6 +181,7 @@ class Scheduler(SchedulerIOMixin):
         )
         # MTP speculative decoding (--speculative-algorithm mtp); None when off
         self._mtp = getattr(self.engine, "mtp", None)
+        self._dflash = getattr(self.engine, "dflash", None)
         self.spec_stats = {"rounds": 0, "drafted": 0, "accepted": 0}
         if self._mtp is not None:
             # a chunk's last row needs the next prompt token for the draft head
@@ -342,7 +343,9 @@ class Scheduler(SchedulerIOMixin):
         # backend's per-batch SNAPSHOT (staged in prepare_for_replay right before the replay, on
         # the same stream, like the generic out_loc copy_from), not the live slot maps -- so the
         # next batch's allocate_paged cannot corrupt the in-flight graph replay. DSV4 overlaps.
-        if ENV.DISABLE_OVERLAP_SCHEDULING or self.spec is not None:
+        if (self._mtp is not None or self._dflash is not None) and not ENV.DISABLE_OVERLAP_SCHEDULING:
+            logger.info_rank0("speculative decoding: scheduling without overlap so drafts use the committed target state")
+        if ENV.DISABLE_OVERLAP_SCHEDULING or self.spec is not None or self._mtp is not None or self._dflash is not None:
             with self.engine_stream_ctx:
                 self.engine.stream.wait_stream(self.stream)
                 while True:
@@ -544,9 +547,31 @@ class Scheduler(SchedulerIOMixin):
                 break
         m = len(judged)
         self._rollback_verified(req, i, spec, m)
-        req.pending_draft, req.pending_slot = int(output.draft_tokens_cpu[(m - 1) * B + i]), m - 1
-        if getattr(output, "draft_conf_cpu", None) is not None:
-            req.pending_conf = float(output.draft_conf_cpu[(m - 1) * B + i])
+        if self._dflash is not None:
+            hidden_taps = output.dflash_hidden_taps
+            if hidden_taps is None:
+                raise RuntimeError("DFlash2 verify did not return Flint target hidden taps")
+            rows = [(s * B + i) for s in range(m)]
+            source_rows = getattr(batch, "hidden_tap_source_rows", tuple(range(hidden_taps.shape[1])))
+            row_to_capture = {source: j for j, source in enumerate(source_rows)}
+            capture_rows = [row_to_capture[row] for row in rows]
+            row_idx = torch.tensor(capture_rows, dtype=torch.int64, device=self.device)
+            position_idx = torch.tensor(rows, dtype=torch.int64, device=self.device)
+            with torch.cuda.stream(self.engine.stream):
+                block = self._dflash.after_verify(
+                    req,
+                    hidden_taps.index_select(1, row_idx),
+                    batch.positions.index_select(0, position_idx),
+                    targets[m - 1],
+                    int(batch.positions[(m - 1) * B + i]) + 1,
+                )
+            req.pending_drafts = [int(token) for token in block.tolist()]
+            req.pending_draft = req.pending_drafts[0]
+            req.pending_slot = 0
+        else:
+            req.pending_draft, req.pending_slot = int(output.draft_tokens_cpu[(m - 1) * B + i]), m - 1
+            if getattr(output, "draft_conf_cpu", None) is not None:
+                req.pending_conf = float(output.draft_conf_cpu[(m - 1) * B + i])
         stats = self.spec_stats
         stats["rounds"] += 1
         stats["drafted"] += k
@@ -562,11 +587,13 @@ class Scheduler(SchedulerIOMixin):
                 at["accepted"].append(0)
             at["drafted"][j] += 1
             at["accepted"][j] += j < accepted
-        if stats["rounds"] % 256 == 0:
+        report_interval = 32 if self._dflash is not None else 256
+        if stats["rounds"] % report_interval == 0:
             # draft j's acceptance given drafts 1..j-1 were accepted
             cond = [a / (at["accepted"][j - 1] if j else d) for j, (d, a) in enumerate(zip(at["drafted"], at["accepted"])) if (at["accepted"][j - 1] if j else d)]
+            algorithm = "DSpark" if self.config.speculative_algorithm == "dspark" else "DFlash2" if self._dflash is not None else "MTP"
             logger.info_rank0(
-                f"MTP: {stats['rounds']} verify steps, {stats['accepted'] / stats['drafted']:.3f} of drafts accepted, "
+                f"{algorithm}: {stats['rounds']} verify steps, {stats['accepted'] / stats['drafted']:.3f} of drafts accepted, "
                 f"{1 + stats['accepted'] / stats['rounds']:.2f} tokens per step"
                 + (f", mean depth {stats['drafted'] / stats['rounds']:.2f}" if tracks_confidence() else "")
                 + ", draft j accepted after j-1: " + "/".join(f"{c:.2f}" for c in cond)
@@ -598,15 +625,21 @@ class Scheduler(SchedulerIOMixin):
         rows per request (``VerifyRow``), step-major; the first draft is written to the token pool
         here and the rest by the engine's chained draft steps."""
         reqs = batch.reqs
-        if self._mtp is None or not batch.is_decode or not reqs:
+        if (self._mtp is None and self._dflash is None) or not batch.is_decode or not reqs:
             return batch
         k = int(self.config.speculative_num_draft_tokens)
         for req in reqs:
             p = req.sampling_params
             if req.pending_draft is None or p.presence_penalty or p.frequency_penalty:
                 return batch
+            if self._dflash is not None and not p.is_greedy:
+                return batch
             if not p.is_greedy and not ENV.SPEC_SAMPLED:
                 return batch
+            if self._dflash is not None:
+                if req.pending_drafts is None:
+                    return batch
+                k = min(k, len(req.pending_drafts))
             k = min(k, req.remain_len - 1)
         if k < 1:
             return batch
@@ -1230,7 +1263,7 @@ class Scheduler(SchedulerIOMixin):
             # This batch's padded per-row page-table rows. Backends that snapshot the table for
             # a captured replay (DSV4) read them in prepare_metadata / prepare_for_replay.
             batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
-        if batch.capture_hidden:
+        if batch.capture_hidden and self._mtp is not None:
             batch.mtp_plan = self._mtp_plan(batch, input_mapping)
         self.engine.attn_backend.prepare_metadata(batch)
         return ForwardInput(
@@ -1269,6 +1302,7 @@ class Scheduler(SchedulerIOMixin):
             batch = self._stage_speculation(batch)
             batch.capture_hidden = True
             if dflash is not None:
+                batch.capture_hidden_taps = True
                 batch.dflash_layer_ids = dflash.target_layers
         forward_input = self._prepare_batch(batch)
         self._report_prompt_admissions(batch)

@@ -126,6 +126,8 @@ class Req:
     # MTP speculation (--speculative-algorithm mtp): the draft head's token for position
     # device_len, and which slot of the engine's hidden store holds the head state it came from.
     pending_draft: int | None = field(default=None, init=False, repr=False)
+    # DFlash2's already-computed block, beginning with pending_draft.
+    pending_drafts: list[int] | None = field(default=None, init=False, repr=False)
     pending_slot: int = field(default=0, init=False, repr=False)
     # the head's probability for pending_draft (only tracked under FREETOKEN_SPEC_DRAFT_MIN_P)
     pending_conf: float | None = field(default=None, init=False, repr=False)
@@ -308,6 +310,10 @@ class Batch:
     capture_hidden: bool = field(default=False, init=False)
     hidden_states: torch.Tensor | None = field(default=None, init=False)
     mtp_plan: MtpPlan | None = field(default=None, init=False)
+    capture_hidden_taps: bool = field(default=False, init=False)
+    dflash_layer_ids: tuple[int, ...] = field(default=(), init=False)
+    hidden_taps: torch.Tensor | None = field(default=None, init=False)
+    hidden_tap_source_rows: tuple[int, ...] = field(default=(), init=False)
     # the draft head's probability for the token it drafted at each draft row (FREETOKEN_SPEC_DRAFT_MIN_P only)
     draft_conf: torch.Tensor | None = field(default=None, init=False)
     # per-row hidden states a draft model reads from this forward; None when nothing reads them

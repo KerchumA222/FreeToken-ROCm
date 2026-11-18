@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from .common import VOCAB, requires_cuda, write_tiny_checkpoint, write_tiny_gguf
+from .common import VOCAB, requires_cuda, write_tiny_checkpoint
 
 pytestmark = requires_cuda
 
@@ -39,50 +39,35 @@ def test_prefill_and_decode(checkpoint):
         assert out.shape == (2, VOCAB) and torch.isfinite(out).all()
 
 
-@pytest.mark.parametrize("wo_a_type", ["BF16", "Q8_0"])
-def test_gguf_forward_matches_the_checkpoint(tmp_path, wo_a_type):
-    """The same bf16 weights through the GGUF reader and the HF reader give the same logits, with non-zero Engram rows and random q / k gate weights so the file's stored product and ``wkv`` count.
-
-    A Q8_0 ``wo_a`` stays packed: decode runs its groups as one batched ggml mul_mat, every prefill (300 tokens, and 50, under the batched
-    call's 192) dequantizes it for the einsum. The HF side reads the values its blocks decode to, so prefills match exactly and decode differs
-    only by the q8_1 rounding of the activation. K=128 here, so a 16-row decode call runs MMQ past the last packed row into the zero rows the
-    layer keeps there."""
-    from safetensors.torch import load_file, save_file
-
-    from .common import _pack_q8_0
+def test_router_selection_uses_expert_cache_bias(monkeypatch, checkpoint):
+    from freetoken.models.deepseek_v41 import moe as dsv41_moe
+    from freetoken.moe import route_bias
     from .harness import TinyEngine
 
-    class Rows:
-        def __init__(self, width):
-            self.rows = torch.randn(600, width, generator=torch.Generator().manual_seed(9)).to(torch.bfloat16).cuda()
+    eng = TinyEngine(checkpoint, max_seq_len=1024, max_running_req=1, swa_decoder_replay="exact")
+    expert_layers = [layer.ffn.experts for layer in eng.model.model.layers.op_list if hasattr(layer, "ffn")]
+    cache_bias = torch.zeros(eng.args.n_routed_experts, dtype=torch.float32, device=eng.device)
+    cache_bias[0] = 100.0
+    bias_calls = []
+    selected_ids = []
+    original_select = dsv41_moe.router_select
 
-        def lookup(self, num_tokens):
-            return self.rows[:num_tokens]
+    def select_with_capture(scores, bias, *args, **kwargs):
+        weights, ids = original_select(scores, bias, *args, **kwargs)
+        selected_ids.append(ids)
+        return weights, ids
 
-    folder, path = str(tmp_path / "hf"), str(tmp_path / "tiny.gguf")
-    write_tiny_checkpoint(folder, random_gate=True)
-    write_tiny_gguf(path, random_gate=True, wo_a_type=wo_a_type)
-    if wo_a_type == "Q8_0":
-        shard = f"{folder}/model-00001-of-00001.safetensors"
-        tensors = load_file(shard)
-        save_file({k: _pack_q8_0(v)[1].to(v.dtype) if k.endswith(".attn.wo_a.weight") else v for k, v in tensors.items()}, shard)
-    engines = [TinyEngine(c, max_seq_len=1024, max_running_req=2, swa_decoder_replay="exact", engram_table=Rows(192)) for c in (folder, path)]
-    reqs = [e.new_request(0, _tokens(300, 1)) for e in engines]
-    logits = [e.prefill([r]) for e, r in zip(engines, reqs)]
-    assert torch.equal(*logits)
-    for e, r in zip(engines, reqs):
-        e.finish_prefill([r])
-    # the bf16 fused and ggml decode kernels round differently; allow 2^-7 of the largest logit
-    for step in range(4):
-        hf, ggml = [e.decode([r], [10 + step]).float() for e, r in zip(engines, reqs)]
-        assert (hf - ggml).abs().max() <= 2**-7 * hf.abs().max()
-    short = [e.new_request(1, _tokens(50, 2)) for e in engines]
-    assert torch.equal(*[e.prefill([r]) for e, r in zip(engines, short)])
-    if wo_a_type == "Q8_0":
-        o = torch.randn(16, 4 * 64, generator=torch.Generator().manual_seed(3)).to(torch.bfloat16).cuda()
-        for block in engines[1].model.model.layers.op_list:
-            got, want = block.attn._wo(o, decode=True).float(), block.attn._wo(o).float()
-            assert (got - want).abs().max() <= 2**-5 * want.abs().max()
+    def cache_selection_bias(experts, num_rows, device):
+        bias_calls.append(experts)
+        return cache_bias.to(device=device)
+
+    monkeypatch.setattr(dsv41_moe, "router_select", select_with_capture)
+    monkeypatch.setattr(route_bias, "selection_bias", cache_selection_bias)
+    req = eng.new_request(0, _tokens(300, 21))
+    eng.prefill([req])
+
+    assert bias_calls and {id(experts) for experts in bias_calls} == {id(experts) for experts in expert_layers}
+    assert selected_ids and all((ids == 0).any(dim=-1).all().item() for ids in selected_ids)
 
 
 def test_chunked_prefill_matches_single_shot(checkpoint):

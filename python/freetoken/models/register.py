@@ -332,6 +332,14 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_DSV4_PROCESSOR,
         encoders=_DSV4_ENCODERS,
     ),
+    "DeepseekV41GGUFForCausalLM": ModelSpec(
+        "freetoken.models.deepseek_v41",
+        "DeepseekV41ForCausalLM",
+        parse_config="parse_gguf_config",
+        iter_weights="iter_gguf_weights",
+        packed_modules_mapping=_EXPERTS_W132_PACKED,
+        unquantized_modules=("*.compressor.wkv", "*.compressor.wgate"),
+    ),
     # DeepSeek-V4.1-Flash (model_type deepseek_v41): multimodal wrapper config (text tower in
     # text_config). The checkpoint has no ``model.`` root; the compressors, the indexer's key projection /
     # scorer, the head and the vision tower + aligner ship bf16 (the fp8 config has no modules_to_not_convert).
@@ -347,14 +355,6 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         ),
     ),
     # llama.cpp deepseek41 GGUF (text; unsloth DeepSeek-V4.1-Flash-1017-GGUF): the same model classes with every tensor in its packed ggml type
-    "DeepseekV41GGUFForCausalLM": ModelSpec(
-        "freetoken.models.deepseek_v41",
-        "DeepseekV41ForCausalLM",
-        parse_config="parse_gguf_config",
-        iter_weights="iter_gguf_weights",
-        # the GGUF scheme reads expert types in (gate, up, down) order
-        packed_modules_mapping=_EXPERTS_W132_PACKED,
-    ),
     "Qwen3_5MoeForConditionalGeneration": ModelSpec(
         "freetoken.models.qwen3_5_moe",
         "Qwen3_5MoeForConditionalGeneration",

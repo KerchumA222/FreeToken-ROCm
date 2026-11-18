@@ -175,7 +175,10 @@ class DSV41SparseAttnBackend(BaseAttnBackend):
         if not batch.is_decode:
             batch.attn_metadata = self._prefill_metadata(batch)
             return
-        last = torch.tensor([r.extend_len for r in batch.padded_reqs], dtype=torch.int32, device=self.device).cumsum_(0) - 1
+        # A pinned source and a non-blocking copy: building this straight on the device is a synchronous pageable copy on the scheduler stream, which
+        # the overlap loop has just ordered after the engine stream, so it blocked the host until the step in flight had finished (~48 ms per decode step).
+        lens = torch.tensor([r.extend_len for r in batch.padded_reqs], dtype=torch.int32, pin_memory=self.device.type == "cuda")
+        last = lens.to(self.device, non_blocking=True).cumsum_(0) - 1
         batch.attn_metadata = DSV41AttnMetadata(last_indices=last, table_rows=self._table_rows(batch), window_ar=self._window_ar)
 
     def _prefill_metadata(self, batch: Batch) -> DSV41AttnMetadata:
@@ -431,9 +434,12 @@ class DSV41SparseAttnBackend(BaseAttnBackend):
         pool, args = self.pool, self.config.dsv41_args
         src = args.roles[layer_id].kv_source
         cmp = pool.main_pool[src] if src is not None else pool.main_pool[args.backbone_kv_sources[0]]
+        turbo = pool.kv_cache_dtype == "turboquant_4bit_nc"
         return sparse_attn_packed(
             q, pool.window_pool[layer_id], pool.win_fmt, cmp, pool.main_fmt, attn_sink,
             topk_idxs, n_window, softmax_scale, cmp_counts=cmp_counts,
+            turboquant_rotation=pool._rotation if turbo else None,
+            turboquant_centroids=pool._centroids if turbo else None,
         )
 
 

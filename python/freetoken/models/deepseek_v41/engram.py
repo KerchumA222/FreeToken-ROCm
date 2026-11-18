@@ -138,8 +138,9 @@ class EngramHash:
     are needed before the forward launches.
     """
 
-    def __init__(self, args: DeepseekV41Args, token_map: list[int] | torch.Tensor, compressed_vocab_size: int):
-        if compressed_vocab_size != args.engram_compressed_vocab_size:
+    def __init__(self, args: DeepseekV41Args, token_map: list[int] | torch.Tensor, compressed_vocab_size: int,
+                 *, layer_multipliers=None, head_vocab_sizes=None, head_offsets=None):
+        if args.engram_compressed_vocab_size and compressed_vocab_size != args.engram_compressed_vocab_size:
             raise ValueError(
                 f"compressed vocab has {compressed_vocab_size} ids, config says {args.engram_compressed_vocab_size}; "
                 "the hash multipliers derive from it, so the tokenizer does not match the checkpoint"
@@ -148,12 +149,20 @@ class EngramHash:
         self.max_ngram = args.engram_max_ngram_size
         self.token_map = torch.as_tensor(token_map, dtype=torch.int64)
         self.pad_id = int(self.token_map[args.engram_pad_id])
-        primes = bucket_primes(args)
-        flat = [[p for per_ngram in layer for p in per_ngram] for layer in primes]
-        self.primes = torch.tensor(primes, dtype=torch.int64)  # [L, ngram-1, heads]
-        self.offsets = torch.tensor(np.array([np.cumsum([0, *sizes[:-1]]) for sizes in flat]), dtype=torch.int64)  # [L, cols]
-        self.multipliers = hash_multipliers(args.engram_layer_ids, self.max_ngram, compressed_vocab_size)  # [L, ngram]
-        self.rows_per_layer = [int(o[-1] + s[-1]) for o, s in zip(self.offsets.tolist(), [[p for pn in layer for p in pn] for layer in primes])]
+        if head_vocab_sizes is not None and head_offsets is not None:
+            shape = (len(args.engram_layer_ids), self.max_ngram - 1, args.engram_n_heads)
+            self.primes = torch.as_tensor(head_vocab_sizes, dtype=torch.int64).view(shape)
+            self.offsets = torch.as_tensor(head_offsets, dtype=torch.int64).view(shape[0], -1)
+        else:
+            primes = bucket_primes(args)
+            flat = [[p for per_ngram in layer for p in per_ngram] for layer in primes]
+            self.primes = torch.tensor(primes, dtype=torch.int64)
+            self.offsets = torch.tensor(np.array([np.cumsum([0, *sizes[:-1]]) for sizes in flat]), dtype=torch.int64)
+        self.multipliers = (torch.as_tensor(layer_multipliers, dtype=torch.int64).view(len(args.engram_layer_ids), self.max_ngram)
+                            if layer_multipliers is not None else hash_multipliers(args.engram_layer_ids, self.max_ngram, compressed_vocab_size))
+        self.rows_per_layer = [int(o[-1] + s[-1]) for o, s in zip(
+            self.offsets.tolist(), [[p for pn in layer for p in pn] for layer in self.primes.tolist()]
+        )]
 
     @property
     def n_cols(self) -> int:

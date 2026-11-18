@@ -141,10 +141,8 @@ class EngineConfig:
     distributed_timeout: float = 60.0
     use_dummy_weight: bool = False
     use_pynccl: bool = True
-    # speculative decoding
-    speculative_algorithm: str | None = None
+    # speculative decoding through freetoken.spec (SpecRunner): draft tokens per step, 0 = the proposer's default
     speculative_num_steps: int = 0
-    speculative_draft_model_path: str | None = None
     speculative_token_map: str | None = None
     # the proposer's states on the target's linear-state slots, resolved by _adjust_config
     spec_slot_states: tuple[SlotStateSpec, ...] = ()
@@ -155,16 +153,17 @@ class EngineConfig:
     num_token_override: int | None = None
     # Runtime knobs of the multimodal path; the architecture side (vision_config, mrope) lives in ModelConfig.
     mm: MultimodalConfig = field(default_factory=MultimodalConfig)
-    # Speculative decoding (--speculative-algorithm): "mtp" drafts with the checkpoint's nextn
-    # head, speculative_num_draft_tokens per step; the head may ship in its own GGUF
-    # (speculative_draft_model_path). None = off.
+    # Speculative decoding: MTP uses an embedded/sidecar nextn head; DFlash2 uses a
+    # separate Hugging Face block drafter; any other name is a freetoken.spec proposer. None = off.
     speculative_algorithm: str | None = None
     speculative_num_draft_tokens: int = 1
     speculative_draft_model_path: str | None = None
+    speculative_draft_device: str = "gpu"
 
     @property
     def kv_format(self) -> KVFormat:
-        return resolve_kv_format(self.kv_cache_dtype)
+        # the in-tree q8_0 / turboquant_4bit_nc pools encode their own rows; KVFormat sees an unquantized cache
+        return resolve_kv_format("auto" if self.kv_cache_dtype in IN_TREE_KV_DTYPES else self.kv_cache_dtype)
 
     @property
     def ssm_state_dtype(self) -> torch.dtype:
@@ -185,6 +184,28 @@ class EngineConfig:
             raise ValueError(f"moe_locked_fetch {self.moe_locked_fetch} rounds to 0 in Q16; pass 0 to keep locked layers CPU-only")
         if self.moe_locked_max_fetch < 1:
             raise ValueError(f"moe_locked_max_fetch must be at least 1, got {self.moe_locked_max_fetch}")
+        if self.speculative_algorithm is not None:
+            if self.speculative_algorithm not in DRAFTER_ALGORITHMS:
+                from freetoken.spec import PROPOSERS
+
+                if self.speculative_algorithm not in PROPOSERS.supported_names():
+                    raise ValueError(
+                        f"--speculative-algorithm {self.speculative_algorithm!r}: expected one of "
+                        f"{', '.join(repr(a) for a in (*DRAFTER_ALGORITHMS, *PROPOSERS.supported_names()))}"
+                    )
+            if self.speculative_draft_device not in ("gpu", "cpu"):
+                raise ValueError("--speculative-draft-device must be gpu or cpu")
+            if self.speculative_draft_device == "cpu" and self.speculative_algorithm == "dflash2":
+                raise NotImplementedError("CPU DFlash2 drafting is not implemented")
+            if self.speculative_num_draft_tokens < 1:
+                raise ValueError("--speculative-num-draft-tokens must be >= 1")
+            if self.speculative_algorithm == "dflash2":
+                if not self.speculative_draft_model_path:
+                    raise ValueError("--speculative-algorithm dflash2 requires --speculative-draft-model-path")
+                if self.speculative_num_draft_tokens > 7:
+                    raise ValueError("Flint-DFlash2 supports at most 7 draft tokens per step")
+            if self.speculative_algorithm == "dspark" and not self.speculative_draft_model_path:
+                raise ValueError("--speculative-algorithm dspark requires --speculative-draft-model-path")
         if self.online_quant_modules and not self.online_quant:
             raise ValueError("--online-quant-modules names the modules --online-quant converts; pass --online-quant too")
         if self.online_quant is not None and self.online_quant not in (known := sorted(str(k) for k in online_kinds())):

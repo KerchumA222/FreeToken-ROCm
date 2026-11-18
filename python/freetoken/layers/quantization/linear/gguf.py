@@ -19,7 +19,7 @@ class GgmlLinearKernel(LinearKernel):
     def unusable_reason(self, cfg: LinearConfig) -> str | None:
         return None
 
-    def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor:
+    def apply(self, layer: Any, x: torch.Tensor, xq: torch.Tensor | None = None) -> torch.Tensor:
         from freetoken.kernel import ggml
 
         x2 = x.reshape(-1, x.shape[-1])
@@ -28,6 +28,8 @@ class GgmlLinearKernel(LinearKernel):
         y = torch.empty(m, sum(s.rows for s in segs), dtype=x.dtype, device=x.device)
         # every segment reads the same x: quantize it once for all the vector-kernel segments
         xq = ggml.quantize_q8_1(x2) if sum(is_quantized(s.ggml_type) and ggml.uses_mmvq(s.ggml_type, m) for s in segs) > 1 else None
+        if xq is None and sum(is_quantized(s.ggml_type) and ggml.uses_mmvq(s.ggml_type, m) for s in segs) > 1:
+            xq = ggml.quantize_q8_1(x2)
         for i, s in enumerate(segs):
             w = getattr(layer, segment_param(i))[: s.rows]
             out = y[:, s.out_start : s.out_start + s.rows]
@@ -41,6 +43,18 @@ class GgmlLinearKernel(LinearKernel):
         if layer.bias is not None:
             y = y + layer.bias
         return y.reshape(*x.shape[:-1], y.shape[-1])
+def apply_shared(layers: list[Any], x: torch.Tensor) -> list[torch.Tensor]:
+    """The outputs of linears that all read ``x``. When two or more are GGUF layers that run the vector kernel at this row count, ``x``
+    is quantized to q8_1 once for them instead of once each: in a captured graph every launch is also a few microseconds of dispatch gap."""
+    from freetoken.kernel import ggml
+
+    x2 = x.reshape(-1, x.shape[-1])
+    m = x2.shape[0]
+    shared = [
+        isinstance(getattr(layer, "quant_method", None), GGUFLinearMethod)
+        and all(is_quantized(s.ggml_type) and ggml.uses_mmvq(s.ggml_type, m) for s in layer._ggml_segments)
+        for layer in layers
+    ]
 
 
 @register_method(QuantKind.GGUF, LayerKind.LINEAR)

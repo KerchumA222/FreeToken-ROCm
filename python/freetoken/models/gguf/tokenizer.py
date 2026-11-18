@@ -157,6 +157,8 @@ def gguf_eos_token_ids(model_path: str) -> set[int]:
     meta = load_gguf_metadata(model_path)
     tokens = meta["tokenizer.ggml.tokens"]
     ids = {i for i, t in enumerate(tokens) if t in _EOG_NAMES}
+    if meta.get("tokenizer.ggml.pre") == "flint":
+        ids |= {i for i, t in enumerate(tokens) if t in ("<|user|>", "<|observation|>")}
     ids |= {int(meta[f"tokenizer.ggml.{k}_token_id"]) for k in ("eos", "eot", "eom") if f"tokenizer.ggml.{k}_token_id" in meta}
     ids |= {int(i) for i in meta.get("tokenizer.ggml.eog_token_ids", ())}
     names = {tokens[i]: i for i in ids if i < len(tokens)}

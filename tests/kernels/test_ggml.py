@@ -223,3 +223,23 @@ def test_nvfp4_dequantize_and_rows(dtype):
     rows = ggml.get_rows(w, int(QType.NVFP4), 320, ids, dtype)
     torch.testing.assert_close(rows.cpu(), ref[ids.cpu().long()].to(dtype), atol=0, rtol=0)
 
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_stacked_groups_as_one_expert_gemv_match_the_per_group_gemvs():
+    """DeepSeek's packed wo_a: group g's rows times its slice of o, eight launches against one ``mul_mat_id`` with route g -> expert g."""
+    from freetoken.kernel import ggml
+
+    ggml_type, groups, rows, k = 13, 8, 64, 512  # Q5_K
+    blocks = k // 256
+    g = torch.Generator(device="cpu").manual_seed(3)
+    w = torch.randint(0, 256, (groups, rows, blocks, 176), dtype=torch.uint8, generator=g)
+    w[..., 0:4] = torch.tensor([0x00, 0x2C, 0x00, 0x2C], dtype=torch.uint8)  # d and dmin = 0.0625 keep the dequantized values finite
+    w = w.reshape(groups, rows, blocks * 176).cuda()
+    o = torch.randn(2, groups, k, generator=g).half().cuda()
+    ids = torch.arange(groups, dtype=torch.int32, device="cuda").repeat(2, 1)
+    fused = ggml.mul_mat_id(w, ggml_type, o, ids)
+    for t in range(2):
+        for grp in range(groups):
+            ref = ggml.mul_mat(w[grp], ggml_type, o[t, grp : grp + 1])
+            torch.testing.assert_close(fused[t, grp : grp + 1], ref, atol=2e-2, rtol=2e-2)

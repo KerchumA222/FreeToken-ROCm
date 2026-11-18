@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, NamedTuple
 
+import os
+
 import torch
 from freetoken.attention.dsv41_sparse import DSV41AttnMetadata, PrefillSegment
 from freetoken.core import get_global_ctx
@@ -39,6 +41,10 @@ from .moe import MoE
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
+_NORM_Q8 = os.environ.get("FT_FUSE_NORM_Q8", "0") == "1"  # FT_FUSE_NORM_Q8=1: the norm also emits the q8_1 blocks the next GEMVs quantize for
+_NORM_OUT = os.environ.get("FT_FUSE_NORM_CAST", "0") == "1"  # FT_FUSE_NORM_CAST=1: the sublayer norms write the weight dtype themselves
+# FT_FUSE_BARRIER=1: sublayer boundary + norm (+ router) run as one persistent kernel with grid barriers (needs FT_FUSE_NORM_CAST=1 and FT_FUSE_ROUTER_BIAS=1)
+_BARRIER = os.environ.get("FT_FUSE_BARRIER", "0") == "1"
 POST_MULT = 2.0  # post gates are 2 * sigmoid (reference hc_split_sinkhorn)
 
 
@@ -58,6 +64,19 @@ class Streams(NamedTuple):
         if self.post is None:
             return self.residual
         return mhc_post(self.y, self.residual, self.post, self.comb)
+
+
+def _norm_to(norm: RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    """``norm(x)`` in the norm weight's dtype: the kernel writes it directly instead of a cast launch after it (the mHC mix is fp32)."""
+    if x.dtype == norm.weight.dtype or x.ndim != 2 or not x.is_cuda or not _NORM_OUT:
+        return norm.forward(x).to(norm.weight.dtype)
+    if _NORM_Q8 and x.shape[0] == 1 and x.is_contiguous() and norm.weight.dtype == torch.float16 and x.shape[1] % 32 == 0:
+        from freetoken.kernel.triton.norm_q8 import rmsnorm_q8_1
+
+        y, xq = rmsnorm_q8_1(x, norm.weight, norm.eps, norm.weight.dtype)
+        y._ft_q8 = xq  # picked up by layers.quantization.linear.gguf.apply_shared in place of its own quantize launch
+        return y
+    return norm.rmsnorm(x, norm.weight, norm.eps, out=torch.empty(x.shape, dtype=norm.weight.dtype, device=x.device))
 
 
 class Block(BaseOP):
@@ -89,18 +108,48 @@ class Block(BaseOP):
         )
         return residual, post, comb, pre_next, x
 
+    def _barrier_ok(self, s: Streams, norm, image_mask) -> bool:
+        """Whether the boundary, norm (and router) may run as one recorded barrier chain: one decode row, no image routing, a norm that writes
+        its output dtype itself, so nothing inside the recorded block is a torch compute op."""
+        return (_BARRIER and _NORM_OUT and image_mask is None and s.residual.shape[0] == 1 and s.residual.is_cuda
+                and norm.weight.dtype != s.residual.dtype and norm.rmsnorm.__module__ == "freetoken.kernel.triton.norm")
+
+    def _boundary_norm_fused(self, s: Streams, fn, scale, base, norm, *, route: bool):
+        """``_boundary`` + the sublayer norm (+ the router GEMV and expert selection when ``route``) as one barrier kernel."""
+        from freetoken.kernel.triton import barrier_fusion
+
+        gate = None
+        with barrier_fusion.record() as chain:
+            residual, post, comb, pre_next, x = self._boundary(s, fn, scale, base)
+            x = _norm_to(norm, x)
+            if route:
+                gate = self.ffn.gate.forward(x, experts=self.ffn.experts)
+        chain.launch()
+        return residual, post, comb, pre_next, x, gate
+
     def attn_input(self, s: Streams, *, image_mask: torch.Tensor | None = None):
         """Apply the pending post, predict the attention gates, mix and norm the attention input.
         Returns ``(residual, post, comb, pre_next, x)``."""
+        if self.engram is None and self._barrier_ok(s, self.attn_norm, image_mask):
+            return self._boundary_norm_fused(s, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.attn_norm, route=False)[:5]
         if self.engram is not None:
-            s = Streams(None, self.engram.forward(s.materialize(), image_mask=image_mask), None, None, s.pre)
+            materialized = s.materialize()
+            updated = self.engram.forward(materialized.to(self.attn_norm.weight.dtype), image_mask=image_mask)
+            s = Streams(None, updated.to(materialized.dtype), None, None, s.pre)
         residual, post, comb, pre_next, x = self._boundary(s, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base)
-        return residual, post, comb, pre_next, self.attn_norm.forward(x)
+        return residual, post, comb, pre_next, _norm_to(self.attn_norm, x)
 
     def ffn_step(self, y: torch.Tensor, residual, post, comb, pre, *, image_mask: torch.Tensor | None = None) -> Streams:
         """The FFN sublayer after the attention output ``y``: boundary, norm, MoE; returns the chain state."""
-        residual, post, comb, pre_next, x = self._boundary(Streams(y, residual, post, comb, pre), self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base)
-        return Streams(self.ffn.forward(self.ffn_norm.forward(x), image_mask=image_mask), residual, post, comb, pre_next)
+        s = Streams(y, residual, post, comb, pre)
+        if self._barrier_ok(s, self.ffn_norm, image_mask) and self.ffn.gate.recordable(1, self.ffn.experts):
+            residual, post, comb, pre_next, x, gate = self._boundary_norm_fused(
+                s, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self.ffn_norm, route=True,
+            )
+            return Streams(self.ffn.forward(x, image_mask=image_mask, routed=gate), residual, post, comb, pre_next)
+        residual, post, comb, pre_next, x = self._boundary(s, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base)
+        x = _norm_to(self.ffn_norm, x)
+        return Streams(self.ffn.forward(x, image_mask=image_mask), residual, post, comb, pre_next)
 
     def forward_prefill(self, s: Streams, segments: List[PrefillSegment], positions: torch.Tensor, image_mask: torch.Tensor | None = None) -> Streams:
         residual, post, comb, pre_next, x = self.attn_input(s, image_mask=image_mask)
@@ -135,38 +184,63 @@ class Transformer(BaseOP):
     def __init__(self, config: ModelConfig, *, prefix: str = "model"):
         args: DeepseekV41Args = config.dsv41_args
         self.args = args
-        self.embed = VocabParallelEmbedding(num_embeddings=args.vocab_size, embedding_dim=args.dim, quant_config=config.quant, prefix=f"{prefix}.embed")
+        self.embed = VocabParallelEmbedding(num_embeddings=args.vocab_size, embedding_dim=args.dim)
         self.layers = OPList([Block(config, i, prefix=f"{prefix}.layers.{i}") for i in range(args.n_layers)])
         self.norm = RMSNorm(args.dim, args.norm_eps)
+        # BF16 checkpoints can exceed FP16's dynamic range in the mHC residual stream.
+        self.residual_dtype = torch.float32 if self.norm.weight.dtype == torch.float16 else self.norm.weight.dtype
 
     def bind(self, device: torch.device) -> None:
+        if _BARRIER:
+            from freetoken.kernel.triton import barrier_fusion
+
+            barrier_fusion.prepare(device)  # the barrier counters must exist before a graph is captured
         tables: dict = {}  # one RoPE table per distinct parameter set, shared by the layers using it
         for block in self.layers.op_list:
             block.attn.bind(device, tables)
 
     def _entry(self, input_ids: torch.Tensor) -> Streams:
         h = embed_input_ids(self.embed, input_ids, get_global_ctx().batch)
-        residual = h.unsqueeze(1).expand(-1, self.args.hc_mult, -1).contiguous()
+        residual = h.to(self.residual_dtype).unsqueeze(1).expand(-1, self.args.hc_mult, -1).contiguous()
         pre = torch.zeros(h.shape[0], self.args.hc_mult, dtype=torch.float32, device=h.device)
         pre[:, 0] = 1.0
         return Streams(None, residual, None, None, pre)
 
     def _exit(self, s: Streams) -> torch.Tensor:
-        return self.norm.forward(mhc_mix_input(s.materialize(), s.pre))
+        x = mhc_mix_input(s.materialize(), s.pre)
+        return self.norm.forward(x).to(self.norm.weight.dtype)
 
     def prefill(self, input_ids: torch.Tensor, positions: torch.Tensor, md: DSV41AttnMetadata) -> torch.Tensor:
         """Ragged prefill over the flat new-token stream; returns the hidden states the head reads (the
         decoder stream under bounded replay, where ``md.last_indices`` also point, plus the placeholder
         row ``md.decoder_pad`` asks for)."""
         s = self._entry(input_ids)
-        dtype = s.residual.dtype
+        dtype = self.norm.weight.dtype
         image_mask = input_ids >= self.args.vocab_size if get_global_ctx().batch.mm_embeds is not None else None
         segments, dec_segments, rows = md.segments, md.decoder_segments, md.decoder_rows
+        batch = get_global_ctx().batch
+        tap_layers = set(batch.dflash_layer_ids) if batch.capture_hidden_taps else set()
+        taps = []
+        if tap_layers:
+            if rows is None:
+                batch.hidden_tap_source_rows = tuple(range(input_ids.numel()))
+            else:
+                source = {segment.table_idx: segment for segment in segments}
+                batch.hidden_tap_source_rows = tuple(
+                    i
+                    for segment in dec_segments
+                    for i in range(
+                        source[segment.table_idx].offset + segment.start_pos - source[segment.table_idx].start_pos,
+                        source[segment.table_idx].offset + segment.end - source[segment.table_idx].start_pos,
+                    )
+                )
         decoder_start = self.args.decoder_start_layer
         if rows is not None:
             dec_positions = positions[rows]
             dec_image_mask = None if image_mask is None else image_mask[rows]
         for block in self.layers.op_list:
+            if block.layer_id in tap_layers:
+                taps.append(s.materialize().mean(dim=1))
             if rows is None or block.layer_id < decoder_start:
                 s = block.forward_prefill(s, segments, positions, image_mask)
             elif block.layer_id == decoder_start:
@@ -175,6 +249,10 @@ class Transformer(BaseOP):
                     break
             else:
                 s = block.forward_prefill(s, dec_segments, dec_positions, dec_image_mask)
+        if tap_layers:
+            batch.hidden_taps = torch.stack(taps) if taps else torch.empty(
+                len(tap_layers), 0, self.args.dim, dtype=self.residual_dtype, device=input_ids.device
+            )
         pad = [torch.zeros(1, self.args.dim, dtype=dtype, device=input_ids.device)] if md.decoder_pad else []
         return torch.cat([self._exit(s)] + pad) if s is not None else pad[0]
 
@@ -182,12 +260,20 @@ class Transformer(BaseOP):
         B = input_ids.shape[0]
         rows = torch.arange(B, device=input_ids.device)
         s = self._entry(input_ids)
+        batch = get_global_ctx().batch
+        tap_layers = set(batch.dflash_layer_ids) if batch.capture_hidden_taps else set()
+        taps = []
         # the layer-invariant step context, resolved once (a capture records it once): ring slots and
         # window candidates of the shared pool -- and of the private rings when bounded replay keeps
         # the decoder's window KV per request -- plus each RoPE table at the step's positions
         dctx = DecodeStepContext.build([b.attn for b in self.layers.op_list], md, pos, rows, self.args.window_size, self.args.index_topk)
         for block in self.layers.op_list:
+            if block.layer_id in tap_layers:
+                taps.append(s.materialize().mean(dim=1))
             s = block.forward_decode(s, pos, rows, dctx, cmp_stage_cap)
+        if tap_layers:
+            batch.hidden_tap_source_rows = tuple(range(B))
+            batch.hidden_taps = torch.stack(taps)
         return self._exit(s)
 
 
@@ -242,33 +328,53 @@ class DeepseekV41ForCausalLM(BaseLLMModel):
             for layer in layers:
                 layer.attach_table(ZeroEngramTable(layer.width, device))
             return 0
+        from .engram import EngramHash, build_compressed_token_map
+        from .engram_table import EngramDiskTable, EngramHost, engram_row_source
         from freetoken.models.gguf.reader import gguf_config_source
 
-        from .engram_table import EngramDiskTable, EngramHost, engram_row_source
+        gguf_source = gguf_config_source(engine_config.model_path)
+        if gguf_source is not None:
+            from freetoken.models.gguf.reader import gguf_tensor_index
 
-        if (gguf_src := gguf_config_source(engine_config.model_path)) is not None:
-            from .gguf import gguf_engram_tables
+            folder = gguf_source
+            tensors = gguf_tensor_index(gguf_source)
 
-            hash, sources = gguf_engram_tables(gguf_src, self._args)
+            def int_tensor(name: str) -> torch.Tensor:
+                import numpy as np
+
+                info = tensors[name]
+                dtype = {26: np.int32, 27: np.int64}[info.ggml_type]
+                values = np.frombuffer(info.data(), dtype=dtype).copy()
+                return torch.from_numpy(values.reshape(tuple(reversed(info.ne))))
+
+            if "engram_token_map.weight" in tensors:
+                token_map = int_tensor("engram_token_map.weight")
+                multipliers, primes, offsets = (int_tensor(f"engram_{n}.weight") for n in ("multipliers", "primes", "offsets"))
+            else:  # newer GGUFs (the Coder builds) keep the hash tables as metadata
+                token_map, multipliers, primes, offsets = _engram_hash_metadata(gguf_source, len(self._args.engram_layer_ids))
+            compressed_vocab = self._args.engram_compressed_vocab_size or int(torch.unique(token_map).numel())
+            hash = EngramHash(
+                self._args, token_map, compressed_vocab,
+                layer_multipliers=multipliers,
+                head_vocab_sizes=primes,
+                head_offsets=offsets,
+            )
         else:
             from freetoken.utils import download_hf_weight
             from transformers import AutoTokenizer
 
-            from .engram import EngramHash, build_compressed_token_map
-
             folder = download_hf_weight(engine_config.model_path)
             token_map, compressed_vocab = build_compressed_token_map(AutoTokenizer.from_pretrained(folder, trust_remote_code=True))
             hash = EngramHash(self._args, token_map, compressed_vocab)
-            sources = [engram_row_source(folder, layer.layer_id) for layer in layers]
         graph_rows = max(engine_config.max_running_req, engine_config.cuda_graph_max_bs or 0, 1)
         tables = [
             EngramDiskTable(
-                source, hash.n_cols, device,
+                engram_row_source(folder, layer.layer_id), hash.n_cols, device,
                 max_graph_rows=graph_rows,
                 max_extend_tokens=engine_config.max_extend_tokens,
                 use_io_uring=os.getenv("FREETOKEN_ENGRAM_IO_URING", "1") != "0",
             )
-            for source in sources
+            for layer in layers
         ]
         for layer, table in zip(layers, tables):
             layer.attach_table(table)
@@ -294,5 +400,25 @@ class DeepseekV41ForCausalLM(BaseLLMModel):
             hidden = self.model.decode(input_ids.view(B), pos, md, cmp_stage_cap)
         return self.head.forward(hidden)
 
+
+
+def _engram_hash_metadata(gguf_path: str, n_layers: int):
+    """``(token_map, layer_multipliers, head_vocab_sizes, head_offsets)`` from a GGUF that stores the Engram hash tables as
+    ``engram.token_map`` and ``ple.*`` metadata instead of tensors. Its ``ple.head_offsets`` run on across the Engram layers;
+    each layer's ids are relative to its own table, so they are made to restart at 0 per layer like ``engram_offsets``."""
+    from freetoken.third_party.gguf.gguf_reader import GGUFReader
+
+    fields = GGUFReader(gguf_path).fields
+
+    def value(key):
+        name = next(k for k in fields if k.endswith("." + key))
+        return torch.tensor(fields[name].contents(), dtype=torch.int64)
+
+    primes = value("ple.head_vocab_sizes").view(n_layers, -1)
+    offsets = value("ple.head_offsets").view(n_layers, -1)
+    base = torch.cumsum(primes.sum(1), 0) - primes.sum(1)
+    if bool((offsets[:, 0] == base).all()):
+        offsets = offsets - base[:, None]
+    return (value("engram.token_map").to(torch.int32), value("ple.layer_multipliers").view(n_layers, -1), primes, offsets)
 
 __all__ = ["DeepseekV41ForCausalLM", "Transformer", "Block", "Streams"]

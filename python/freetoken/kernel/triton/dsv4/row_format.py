@@ -8,6 +8,7 @@ kernel receives is ``RowFormat.code``:
   2  fp4_e4m3_b16  e2m1 nibble / channel (even channel low nibble), e4m3 scale byte per 16
   3  fp4_e8m0_b32  e2m1 nibble / channel, ue8m0 scale byte per 32
   4  fp8_e8m0_b64_rope  e4m3 byte / channel, ue8m0 scale byte per 64, the last 64 (rope) channels as bf16
+  5  turboquant    Gaussian-centroid nibble / channel, fp16 norm after packed codes (FreeToken-ROCm: DSV41 TurboQuant KV)
 
 A row is ``[values | rope | scales | pad]``; ``ROW_BYTES`` is the pool's row stride. Every dequantized value
 is rounded through bf16 before use -- the reference bakes its quant round-trip into a bf16 cache,
@@ -104,6 +105,20 @@ def load_rope_split(row_ptr, valid, offs_d, D: tl.constexpr):
     return kv, r
 
 
+@triton.jit
+def load_turboquant_rows(pool_ptr, rows, valid, offs_d, D: tl.constexpr, ROW_BYTES: tl.constexpr, centroids_ptr):
+    """Gather DSV41's shared TurboQuant K/V latent in its rotated basis."""
+    row_i64 = tl.maximum(rows, 0).to(tl.int64)
+    base = pool_ptr + row_i64[:, None] * ROW_BYTES
+    m = valid[:, None]
+    packed = tl.load(base + (offs_d // 2)[None, :], mask=m, other=0)
+    nib = tl.where((offs_d % 2 == 0)[None, :], packed & 0xF, packed >> 4).to(tl.int32)
+    lo = tl.load(pool_ptr + row_i64 * ROW_BYTES + D // 2, mask=valid, other=0).to(tl.uint16)
+    hi = tl.load(pool_ptr + row_i64 * ROW_BYTES + D // 2 + 1, mask=valid, other=0).to(tl.uint16)
+    norm = (lo | (hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    return tl.load(centroids_ptr + nib, mask=m, other=0.0) * norm[:, None]
+
+
 __all__ = [
     "FMT_BF16",
     "FMT_FP8_E8M0_B32",
@@ -112,4 +127,5 @@ __all__ = [
     "FMT_FP8_E8M0_B64_ROPE",
     "load_rows",
     "load_rope_split",
+    "load_turboquant_rows",
 ]

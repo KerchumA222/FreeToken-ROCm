@@ -86,14 +86,34 @@ def _disable_unsafe_cpu_moe_graphs(config: EngineConfig, executor, dtype, tp_cpu
         object.__setattr__(config, "cuda_graph_max_bs", 0)
 
 
-def _clamp_decode_batch_to_pools(config: EngineConfig, pool_sizes: list[int]) -> None:
-    """Clamp the decode batch so every GPU-decoded layer's routed experts fit in its pool."""
+def _clamp_decode_batch_to_pools(config: EngineConfig, pool_sizes: list[int], rows_per_req: int | None = None) -> None:
+    """Clamp the decode batch so every GPU-decoded layer's routed experts fit in its pool; ``rows_per_req`` is an MTP verify's
+    rows (default: config.decode_rows_per_req, the multi-row decode graphs')."""
     num_experts = config.model_config.num_experts
     small = [s for s in pool_sizes if s < num_experts]
     if not small:
         return
-    # a decode step routes every row of every request, decode_rows_per_req rows each
-    limit = min(small) // (config.model_config.num_experts_per_tok * config.decode_rows_per_req)
+    if rows_per_req is None:
+        rows_per_req = config.decode_rows_per_req
+    elif rows_per_req > 1:
+        # a verify whose routes take more than ~60% of the smallest pool corrupts rows (4 rows x 6 experts in a 30-slot pool; measured)
+        topk = config.model_config.num_experts_per_tok
+        rows = (min(small) * 3 // 5) // (topk * config.max_running_req)
+        if rows < rows_per_req:
+            drafts = max(rows - 1, 0)
+            logger.warning_rank0(
+                f"the smallest MoE slot pool has {min(small)} slots, too few for {rows_per_req} verify rows x {topk} experts; "
+                f"lowering --speculative-num-draft-tokens {config.speculative_num_draft_tokens} -> {drafts}"
+            )
+            object.__setattr__(config, "speculative_num_draft_tokens", drafts)
+            rows_per_req = drafts + 1
+    limit = min(small) // (config.model_config.num_experts_per_tok * rows_per_req)
+    if limit < 1:
+        raise ValueError(
+            f"the smallest MoE slot pool has {min(small)} slots, below the "
+            f"{config.model_config.num_experts_per_tok * rows_per_req} one decode step routes to; "
+            f"raise the MoE cache or lower --speculative-num-draft-tokens"
+        )
     if config.max_running_req > limit:
         logger.warning_rank0(
             f"the smallest MoE slot pool has {min(small)} slots; lowering max_running_req "
@@ -576,6 +596,8 @@ class ForwardOutput(NamedTuple):
     chain_tokens_cpu: torch.Tensor | None = None
     # the head's probability for each draft_tokens_cpu entry (FREETOKEN_SPEC_DRAFT_MIN_P only)
     draft_conf_cpu: torch.Tensor | None = None
+    dflash_drafts_cpu: torch.Tensor | None = None
+    dflash_hidden_taps: torch.Tensor | None = None
 
 
 class Engine:
@@ -637,7 +659,7 @@ class Engine:
             # before the residency snapshot, so streamed blocks are not charged as resident weights
             self.model.place_encoder_weights(config.mm.encoder_weights)
         # draft weights load before any pool is sized, so every free-memory read below counts them
-        self.spec: SpecRuntime | None = _spec_runner()(config, self) if config.speculative_algorithm is not None else None
+        self.spec: SpecRuntime | None = _spec_runner()(config, self) if config.uses_spec_runner else None
         post_weights_free = self._sync_get_memory()[0]
         self._weights_bytes = self._baseline_free - post_weights_free
         # Pool-budget baseline for the desktop cache sliders: free VRAM after the weights are
@@ -962,9 +984,10 @@ class Engine:
         method = shared_offload_method(self.model)
         num_moe_layers = config.model_config.num_moe_layers
         # an MTP draft head's routed experts ride the same cache as one more layer after the decoder's
-        shared_head = self.mtp is not None and self.mtp.shares_experts
+        gpu_mtp = self.mtp is not None and config.speculative_draft_device != "cpu"
+        shared_head = gpu_mtp and self.mtp.shares_experts
         head_layers = list(iter_offload_moe_layers(self.mtp.head)) if shared_head else []
-        if self.mtp is not None and not shared_head:
+        if gpu_mtp and not shared_head:
             self.mtp.expert_cache = self._init_head_moe_cache(config, method)
         cache_layers = num_moe_layers + len(head_layers)
         # experts of several formats: one method per MoE layer, one slot pool per format
@@ -1776,7 +1799,10 @@ class Engine:
         spec_prefill = self.spec is not None and batch.is_prefill
         if spec_prefill:
             batch.features = self.spec.feature_sink(batch)
-        next_tokens_gpu = draft_tokens_gpu = None
+        use_graph = self.graph_runner.can_use_cuda_graph(batch)
+        if self.moe_offload_cache is not None and cache_probe.enabled():
+            cache_probe.step(self.moe_offload_cache, batch)
+        next_tokens_gpu = draft_tokens_gpu = dflash_drafts_gpu = None
         if batch.spec is not None and self.graph_runner.can_replay_verify(batch):
             with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, True):
                 # a sampled verify keeps the sampler (random draws) and the draft head eager
@@ -1787,12 +1813,27 @@ class Engine:
                 else:
                     next_tokens_gpu = self._sample_verify(batch, logits[: batch.size], args)
                     draft_tokens_gpu = self.mtp.head_pass(batch, next_tokens_gpu)
-        elif batch.spec is not None and ENV.SPEC_SEQUENTIAL_VERIFY:
+        elif batch.spec is not None and (
+            ENV.SPEC_SEQUENTIAL_VERIFY and (self.mtp is not None or self.config.speculative_algorithm == "dspark")
+        ):
             logits = self._verify_sequential(batch)
             with self.ctx.forward_batch(batch):
                 next_tokens_gpu = self._sample_verify(batch, logits[: batch.size], args)
+                if self.mtp is not None:
+                    draft_tokens_gpu = self.mtp.head_pass(batch, next_tokens_gpu)
         else:
-                    next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
+                logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
+                if batch.capture_hidden:
+                    # the draft head runs in this batch context: it is a decoder block on these rows
+                    next_tokens_gpu = self._sample_verify(batch, logits[: batch.size], args)
+                    if self.mtp is not None:
+                        draft_tokens_gpu = self.mtp.head_pass(batch, next_tokens_gpu)
+                    elif self.dflash is not None and batch.spec is None:
+                        dflash_drafts_gpu = self.dflash.after_forward(batch, next_tokens_gpu)
+        if self.cpu_moe_executor is not None:
+            # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator
+            # -> stale expert outputs) as a loud error instead of silent corruption.
+            self.cpu_moe_executor.raise_if_unhealthy()
 
         if batch.spec is None:
             # a verify advances each request by the tokens it accepts, settled by the scheduler
@@ -1806,18 +1847,23 @@ class Engine:
         draft_tokens_cpu = draft_tokens_gpu.to("cpu", non_blocking=True) if draft_tokens_gpu is not None else None
         chain_tokens_cpu = chain_tokens.to("cpu", non_blocking=True) if chain_tokens is not None else None
         draft_conf_cpu = batch.draft_conf.to("cpu", non_blocking=True) if batch.draft_conf is not None else None
+        dflash_drafts_cpu = dflash_drafts_gpu.to("cpu", non_blocking=True) if dflash_drafts_gpu is not None else None
+        dflash_hidden_taps = batch.hidden_taps if self.dflash is not None and batch.spec is not None else None
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, draft_tokens_cpu, chain_tokens_cpu, draft_conf_cpu)
+        return ForwardOutput(
+            next_tokens_gpu, next_tokens_cpu, copy_done_event, draft_tokens_cpu, chain_tokens_cpu,
+            draft_conf_cpu, dflash_drafts_cpu, dflash_hidden_taps,
+        )
 
     def _verify_graph_args(self, config: EngineConfig) -> dict:
         """GraphRunner arguments for the MTP verify graphs (FREETOKEN_SPEC_VERIFY_GRAPH); none when off.
 
         Adaptive depth and a short remaining budget truncate a verify to any depth 1..k, so each is captured."""
-        if self.mtp is None or not ENV.SPEC_VERIFY_GRAPH.value:
+        if self.mtp is None or self.config.speculative_draft_device == "cpu" or not ENV.SPEC_VERIFY_GRAPH.value:
             return {}
         reason = (
             "CUDA graphs are off (--cuda-graph-max-bs 0, or --moe-disk-tier without FREETOKEN_DISK_TIER_GRAPH)" if config.cuda_graph_max_bs == 0
@@ -1869,7 +1915,7 @@ class Engine:
 
         spec = batch.spec
         B = spec.num_reqs
-        logits, hidden = [], []
+        logits, hidden, taps = [], [], []
         for s in range(spec.k + 1):
             rows = slice(s * B, (s + 1) * B)
             step = Batch(reqs=batch.reqs[rows], phase="decode")
@@ -1887,16 +1933,26 @@ class Engine:
             if batch.active_table_idx is not None:
                 step.active_table_idx = batch.active_table_idx[rows]
             step.spec = replace(spec, step=s)
+            step.verify_inputs = batch.input_ids
             step.capture_hidden = True
+            step.capture_hidden_taps = batch.capture_hidden_taps
+            step.dflash_layer_ids = batch.dflash_layer_ids
             self.attn_backend.prepare_metadata(step)
             with self.ctx.forward_batch(step), self.model.forward_host_ctx(step, False):
                 logits.append(self.model.forward())
             hidden.append(step.hidden_states)
+            if step.capture_hidden_taps:
+                taps.append(step.hidden_taps)
         batch.hidden_states = torch.cat(hidden, dim=0)
+        if taps:
+            batch.hidden_taps = torch.cat(taps, dim=1)
+            batch.hidden_tap_source_rows = tuple(range(B * (spec.k + 1)))
         return torch.cat(logits, dim=0)
 
     def draft_chain(self, batch: Batch, token_pool: torch.Tensor) -> torch.Tensor | None:
         """A verify's drafts 2..k, written into ``token_pool`` before its input ids are gathered."""
+        if self.dflash is not None:
+            return self.dflash.draft_chain(batch, token_pool)
         return self.mtp.draft_chain(
             batch, token_pool, self.ctx, self.attn_backend, self.config.model_config.model_is_mrope, graphs=self.graph_runner
         )
@@ -2515,8 +2571,50 @@ def offload_expert_method(config: EngineConfig):
     return offload_expert_methods(config)[0]
 
 
-    if config.cuda_graph_max_bs != 0 or config.cuda_graph_bs:
-        logger.info_rank0("--speculative-algorithm mtp: decode runs without CUDA graphs (the draft head runs after every forward)")
+def _adjust_speculative_config(config: EngineConfig, override) -> None:
+    """Drafting consumes target hidden states, so speculative decode runs eagerly on one rank."""
+    if config.tp_info.size != 1:
+        raise ValueError(f"--speculative-algorithm {config.speculative_algorithm} runs with tensor parallelism 1 only")
+    if in_tree_mtp(config) and config.model_config.is_moe and not is_offload_moe_strategy(config.moe_strategy):
+        raise ValueError(f"--speculative-algorithm mtp serves a MoE draft head's experts from the offload cache; use --moe-strategy offload (got {config.moe_strategy!r})")
+    if in_tree_mtp(config) and config.speculative_draft_device == "cpu":
+        logger.info_rank0("CPU MTP uses request-owned draft KV; disabling prefix reuse")
+        override("cache_type", "naive")
+    if in_tree_mtp(config) and config.speculative_draft_device != "cpu" and ENV.SPEC_VERIFY_GRAPH.value and config.cuda_graph_max_bs != 0:
+        logger.info_rank0("--speculative-algorithm mtp: the verify step runs under CUDA graphs, other decode steps without")
+        override("cuda_graph_bs", [])
+    elif config.cuda_graph_max_bs != 0 or config.cuda_graph_bs:
+        logger.info_rank0(f"--speculative-algorithm {config.speculative_algorithm}: decode runs without CUDA graphs")
+        override("cuda_graph_bs", [])
+        override("cuda_graph_max_bs", 0)
+    if in_tree_mtp(config):
+        logger.info_rank0(f"--speculative-algorithm mtp: draft head at {config.mtp_source.path} block {config.mtp_source.block}")
+    else:
+        logger.info_rank0(f"--speculative-algorithm {config.speculative_algorithm}: draft model at {config.speculative_draft_model_path}")
+
+
+def _adjust_disk_tier_config(config: EngineConfig, override) -> None:
+    """--moe-disk-tier: GPU offload decode of a GGUF's experts, eager decode unless FREETOKEN_DISK_TIER_GRAPH (the miss count is read back per layer) and routed-only prefill staging."""
+    from freetoken.models.gguf.reader import is_gguf_path
+
+    if not is_gguf_path(config.model_path):
+        raise ValueError("--moe-disk-tier reads routed experts straight from a GGUF checkpoint; this model is not GGUF")
+    if config.moe_strategy == "hybrid" and config.moe_cpu_layers is None:
+        logger.info_rank0("--moe-disk-tier decodes every expert on the GPU; using --moe-strategy offload instead of hybrid")
+        override("moe_strategy", "offload")
+    if config.moe_strategy != "offload" or config.moe_cpu_layers:
+        raise ValueError(f"--moe-disk-tier needs --moe-strategy offload without --moe-cpu-layers (got {config.moe_strategy!r})")
+    for name, value in (("moe_prefill_overlap", False), ("moe_prefill_hit_d2d", False)):
+        if getattr(config, name) != value:
+            override(name, value)
+    if ENV.DISK_TIER_GRAPH.value:
+        logger.info_rank0("--moe-disk-tier: FREETOKEN_DISK_TIER_GRAPH admits each MoE layer's expert misses from inside the CUDA graphs")
+    elif config.cuda_graph_max_bs != 0 or config.cuda_graph_bs:
+        logger.info_rank0("--moe-disk-tier: decode runs without CUDA graphs (each MoE layer reads its expert misses back to the host)")
+        override("cuda_graph_bs", [])
+        override("cuda_graph_max_bs", 0)
+
+
 def _adjust_config(config: EngineConfig):
     def override(attr: str, value: Any):  # this is dangerous, use with caution
         object.__setattr__(config, attr, value)
@@ -2655,6 +2753,39 @@ def _adjust_config(config: EngineConfig):
     elif kv_cache_dtype == "turboquant_4bit_nc":
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("TurboQuant KV cache requires float16 or bfloat16 model compute")
+        if is_dsv41:
+            if required_attn_types != frozenset({AttnType.DSV41}):
+                raise ValueError("DSV41 TurboQuant requires a model with only DSV41 attention layers")
+            head_dim = model_config.dsv41_args.head_dim
+            if config.attention_backend not in ("auto", "dsv41_sparse"):
+                raise ValueError("DSV41 TurboQuant requires --attention-backend dsv41_sparse")
+        else:
+            # FULL/SWA and QSA have ordinary per-layer K/V rows. DSV41's shared latent rows
+            # use a separate sparse-kernel path.
+            qsa = AttnType.QSA in required_attn_types
+            if (qsa and required_attn_types != frozenset({AttnType.QSA})) or (
+                not qsa
+                and (
+                    AttnType.FULL not in required_attn_types
+                    or not required_attn_types <= {AttnType.FULL, AttnType.SWA}
+                )
+            ):
+                raise ValueError("TurboQuant KV cache currently supports FULL attention, optionally mixed with SWA, and QSA only")
+            from freetoken.kvcache.hybrid_swa_pool import HybridSWAKVCache
+            from freetoken.kvcache.mha_pool import MHAKVCache
+            from freetoken.kvcache.qsa_pool import QSAKVCache
+
+            if resolve_pool_class(model_config) not in (MHAKVCache, HybridSWAKVCache, QSAKVCache):
+                raise ValueError("TurboQuant KV cache currently supports the MHA, hybrid SWA and QSA cache pools only")
+            specs = [spec for spec in model_config.kv_cache_group_specs() if spec.num_layers and not spec.is_swa]
+            if len(specs) != 1:
+                raise ValueError("TurboQuant currently requires one uniform FULL-attention KV group")
+            head_dim = specs[0].head_dim
+        if head_dim < 2 or head_dim & (head_dim - 1):
+            raise ValueError(f"TurboQuant requires an even power-of-two head_dim, got {head_dim}")
+        if is_dsv41:
+            pass
+        elif qsa:
             if config.attention_backend not in ("auto", "qsa_sparse"):
                 raise ValueError("TurboQuant KV cache on QSA models requires --attention-backend qsa_sparse")
         elif config.attention_backend == "auto":
@@ -2838,6 +2969,12 @@ def _adjust_config(config: EngineConfig):
     if is_moe and config.moe_cpu_layers and config.moe_cpu_layers.strip() != "auto":
         if not _parse_cpu_layers_spec(config.moe_cpu_layers, model_config.num_moe_layers):
             override("moe_cpu_layers", None)
+
+    if is_moe and getattr(config, "moe_disk_tier", False):
+        _adjust_disk_tier_config(config, override)
+
+    if getattr(config, "speculative_algorithm", None) is not None and not getattr(config, "uses_spec_runner", False):
+        _adjust_speculative_config(config, override)
 
     if is_moe:
         object.__setattr__(model_config, "moe_strategy", config.moe_strategy)

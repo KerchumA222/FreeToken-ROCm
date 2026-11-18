@@ -337,7 +337,10 @@ class OffloadMoeCache:
         # analysis. Accumulated in ``ensure_experts`` from the raw expert ids before the
         # kernel rewrites them to slots. Only accurate with CUDA graphs disabled (the
         # captured graph would not re-run this host-side scatter on replay).
-        self.collect_decode_freq = False
+        # FT_MOE_PROFILE_OUT=<path> writes the decode routing histogram there (a --moe-cache-split profile:<path> input)
+        self._profile_out = os.environ.get("FT_MOE_PROFILE_OUT")
+        self._profile_steps = 0
+        self.collect_decode_freq = bool(self._profile_out)
         self.decode_freq = torch.zeros(
             (self.num_layers, self.num_experts), dtype=torch.int64, device=self.device
         )
@@ -1336,6 +1339,13 @@ class OffloadMoeCache:
             # slot ids in place), so snapshot the routing histogram before that happens.
             ids = expert_ids.reshape(-1).long()
             self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
+            if self._profile_out and layer_id == 0:
+                self._profile_steps += 1
+                if self._profile_steps % 8 == 0:
+                    import json
+
+                    with open(self._profile_out, "w") as f:
+                        json.dump({"model": "deepseek-v4.1", "expert_counts": self.decode_freq.tolist()}, f)
         if cache_trace.enabled() and self.device.type == "cuda" and not torch.cuda.is_current_stream_capturing():
             ids = expert_ids.reshape(-1)
             cache_trace.record(self, layer_id, ids.tolist(), (self.slot_for_id[layer_id].index_select(0, ids.long()) >= 0).tolist())

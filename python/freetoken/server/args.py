@@ -1136,13 +1136,16 @@ def parse_args(
         default=ServerArgs.speculative_num_steps,
         help="Draft tokens per decode step (k) of a freetoken.spec proposer; 0 takes the method's default.",
     )
-
     parser.add_argument(
         "--speculative-draft-model-path",
         "--spec-draft-model",
         type=str,
         default=ServerArgs.speculative_draft_model_path,
-        help="Draft weights; by default they come from the target checkpoint. Required for dflash, which reads a separate draft checkpoint.",
+        help="Draft weights (MTP sidecar GGUF, DFlash2 safetensors, a DFlash 2 draft checkpoint); by default they come from the target checkpoint.",
+    )
+    parser.add_argument(
+        "--speculative-draft-device", choices=["gpu", "cpu"], default=ServerArgs.speculative_draft_device,
+        help="Device for the in-tree speculative drafter (default: gpu).",
     )
 
     parser.add_argument(
@@ -1150,7 +1153,7 @@ def parse_args(
         "--spec-token-map",
         type=str,
         default=ServerArgs.speculative_token_map,
-        help="File of little-endian int32 token ids the draft may propose (mtp only). The draft computes logits over those LM head rows alone; the target still verifies over the whole vocabulary. Off by default.",
+        help="File of little-endian int32 token ids the draft may propose (freetoken.spec mtp only). The draft computes logits over those LM head rows alone; the target still verifies over the whole vocabulary. Off by default.",
     )
 
     parser.add_argument(
@@ -1173,13 +1176,15 @@ def parse_args(
     kwargs = parser.parse_args(args).__dict__.copy()
 
     if kwargs["speculative_num_draft_tokens"] is not None and kwargs["speculative_algorithm"] is None:
-        parser.error("--speculative-num-draft-tokens needs --speculative-algorithm mtp")
+        parser.error("--speculative-num-draft-tokens needs --speculative-algorithm")
     if kwargs["speculative_draft_model_path"] is not None:
         if kwargs["speculative_algorithm"] is None:
-            parser.error("--speculative-draft-model-path needs --speculative-algorithm mtp")
+            parser.error("--speculative-draft-model-path needs --speculative-algorithm")
         kwargs["speculative_draft_model_path"] = os.path.expanduser(kwargs["speculative_draft_model_path"])
     if kwargs["speculative_num_draft_tokens"] is None:
-        kwargs["speculative_num_draft_tokens"] = ServerArgs.speculative_num_draft_tokens
+        kwargs["speculative_num_draft_tokens"] = (
+            7 if kwargs["speculative_algorithm"] == "dflash2" else 4 if kwargs["speculative_algorithm"] == "dspark" else ServerArgs.speculative_num_draft_tokens
+        )
 
     # reject a too-long list here with a clear reason, not as a dead rank later
     if len(kwargs["gpu"]) not in (0, kwargs["tensor_parallel_size"]):

@@ -45,3 +45,26 @@ def selection_bias(experts, num_rows: int, device: torch.device) -> torch.Tensor
             host = resident.to(device=device, dtype=torch.float32) * host_margin
         bias = host if bias is None else bias + host
     return bias
+
+
+def fused_terms(experts, num_rows: int):
+    """``selection_bias`` as the router kernel's ``cache_terms`` -- ``(slot_row, margin, held_row, host_margin)`` -- so the bias is
+    built inside the kernel, or ``None`` when it is off or its host row is not pinned (the copy there is the graph tier's)."""
+    decode = num_rows <= _DECODE_MAX_ROWS
+    margin = _ROUTE_BIAS if decode else _PREFILL_BIAS
+    host_margin = _HOST_BIAS if decode else 0.0
+    cache = getattr(experts, "offload_cache", None)
+    if (not margin and not host_margin) or cache is None:
+        return None
+    layer_id = experts.layer_id
+    slot_for_id = cache.slot_for_id
+    if layer_id < 0 or layer_id >= slot_for_id.shape[0] or not slot_for_id.is_cuda:
+        return None
+    held = None
+    host_tier = getattr(cache, "host_tier", None)
+    if host_margin and host_tier is not None:
+        resident = host_tier.resident[layer_id]
+        if not resident.is_pinned():
+            return None
+        held = resident.view(torch.int8)
+    return (slot_for_id[layer_id] if margin else None), margin, held, host_margin

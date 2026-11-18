@@ -105,3 +105,38 @@ def test_all_masked_query_yields_zeros():
     idx = torch.full((1, 2, N_WINDOW + 64), -1, device="cuda", dtype=torch.int32)
     out = sparse_attn_packed(q, win_pool, FP8_E8M0_B32, cmp_pool, FP4_E4M3_B16, torch.zeros(H, device="cuda"), idx, N_WINDOW, 0.1)
     assert torch.equal(out, torch.zeros_like(out))
+
+
+def _turbo_pools(d, seed):
+    from freetoken.kernel.triton.dsv4.pack import pack_turboquant_rows, unpack_rows
+    from freetoken.kernel.triton.turboquant import gaussian_centroids, hadamard_rotation
+    from freetoken.kvcache.dsv4.v41_row_format import TURBOQUANT_4BIT_NC
+
+    torch.manual_seed(seed)
+    device = torch.device("cuda")
+    rotation = hadamard_rotation(d, device)
+    centers, mids = gaussian_centroids(d)
+    centroids, mids = centers.to(device).contiguous(), mids.to(device).contiguous()
+    pools = []
+    for n in (N_WIN_SLOTS, N_CMP):
+        pool = torch.zeros(n, d // 2 + 2, dtype=torch.uint8, device=device)
+        pack_turboquant_rows(torch.randn(n, d, device=device).half(), pool, torch.arange(n, device=device, dtype=torch.int32), rotation, mids)
+        pools.append(pool)
+    deq = [unpack_rows(p, TURBOQUANT_4BIT_NC, d, out_dtype=torch.float32, rotation=rotation, centroids=centroids) for p in pools]
+    return pools, deq, rotation, centroids
+
+
+@pytest.mark.parametrize("m", [1, 3])
+def test_turboquant_pools_match_reference(m):
+    from freetoken.kernel.triton.dsv41.sparse_attn import sparse_attn_packed
+    from freetoken.kvcache.dsv4.v41_row_format import TURBOQUANT_4BIT_NC as F
+
+    d, h, b = 128, 8, 2
+    (win_pool, cmp_pool), (win_deq, cmp_deq), rotation, centroids = _turbo_pools(d, seed=7)
+    q = torch.randn(b, m, h, d, device="cuda", dtype=torch.float16)
+    sink = torch.randn(h, device="cuda") * 0.5
+    idx = _topk(b, m, 256, seed=8, ring_fill=100)
+    counts = torch.full((b, m), 200, device="cuda", dtype=torch.int32) if m == 1 else None
+    got = sparse_attn_packed(q, win_pool, F, cmp_pool, F, sink, idx, N_WINDOW, d**-0.5, cmp_counts=counts, turboquant_rotation=rotation, turboquant_centroids=centroids)
+    want = _reference(q, win_deq, cmp_deq, sink, idx, N_WINDOW, d**-0.5, counts)
+    torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)

@@ -50,3 +50,27 @@ def test_router_select_breaks_ties_toward_the_lowest_expert():
     bias = torch.zeros(384, device="cuda")
     _, ids = router_select(scores, bias, 6, score_func="sigmoid", normalize=True, route_scale=1.0)
     assert ids.tolist() == [[0, 1, 2, 3, 4, 5]]
+
+
+@pytest.mark.parametrize("pinned_held", [True, False])
+@pytest.mark.parametrize("slot_term,held_term", [(True, True), (True, False), (False, True)])
+def test_cache_terms_match_a_prebuilt_bias(slot_term, held_term, pinned_held):
+    from freetoken.kernel.triton.dsv4.router import router_select
+
+    g = torch.Generator(device="cpu").manual_seed(7)
+    E, K = 384, 6
+    scores = (torch.randn(1, E, generator=g) * 3).cuda()
+    bias = (torch.randn(E, generator=g) * 0.1).cuda()
+    slots = torch.where(torch.rand(E, generator=g) < 0.3, torch.arange(E), torch.full((E,), -1)).to(torch.int32).cuda()
+    held = (torch.rand(E, generator=g) < 0.4).to(torch.int8)
+    held = held.pin_memory() if pinned_held else held.cuda()
+    total = bias.clone()
+    if slot_term:
+        total += (slots >= 0).float() * 0.7
+    if held_term:
+        total += held.to(bias.device).float() * 0.4
+    terms = (slots if slot_term else None, 0.7, held if held_term else None, 0.4)
+    w, ids = router_select(scores, bias, K, score_func="sqrtsoftplus", normalize=True, route_scale=2.5, cache_terms=terms)
+    w_ref, ids_ref = router_select(scores, total, K, score_func="sqrtsoftplus", normalize=True, route_scale=2.5)
+    assert torch.equal(ids, ids_ref)
+    torch.testing.assert_close(w, w_ref)

@@ -14,15 +14,20 @@ blocks bounded by ``LOGITS_BUDGET_BYTES`` so a long-context prefill never materi
 
 from __future__ import annotations
 
+import os
+
 import torch
 from freetoken.core import get_global_ctx
 from freetoken.kernel.triton.dsv4.fp8_linear import fp4_act_quant_inplace
+from freetoken.kernel.triton.dsv41.rows import positions_to_rows_counts
 from freetoken.layers import BaseOP, LinearReplicated, RMSNorm
 
 from .args import DeepseekV41Args, LayerRole, Mode
 from .rope import apply_rotary_emb, apply_rotary_emb_decode
 
 LOGITS_BUDGET_BYTES = 512 << 20
+# FT_FUSE_INDEXER_ROWS=1: a decode step maps the indexer's picks to main-pool rows and counts them in one kernel
+_FUSE_ROWS = os.environ.get("FT_FUSE_INDEXER_ROWS", "0") == "1"
 
 
 class Indexer(BaseOP):
@@ -119,6 +124,9 @@ class Indexer(BaseOP):
             picks = self.attn.select_topk(logits, live, self.topk)
             if self.role.is_candidate_source:
                 pool = self.attn.select_candidate_blocks(logits, live, self.candidate_topk_blocks, self.candidate_block_size)
+        if _FUSE_ROWS and picks.shape[1] == 1 and picks.is_cuda:
+            rows, counts = positions_to_rows_counts(picks, locs, ratio)
+            return rows, counts, pool
         rows = self.attn.positions_to_rows(picks, locs, ratio)
         counts = (picks >= 0).sum(dim=-1, dtype=torch.int32)  # valid picks form a prefix
         return rows.to(torch.int32), counts, pool

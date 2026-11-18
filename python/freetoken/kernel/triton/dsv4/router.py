@@ -8,6 +8,10 @@ weight normalization and route scale in one program per token.
 One launch replaces the eight or so elementwise / top-k / gather launches of the torch expression --
 at decode each of those moves a few hundred floats and costs its launch floor. Ties in ``s + bias``
 go to the lowest expert id (torch.topk leaves them unspecified).
+
+The cache-residency margins of ``freetoken.moe.route_bias`` can be added inside the kernel (``cache_terms``): the torch build of
+that bias is half a dozen tiny launches and a host-to-device copy of the pinned residency row per layer, and each launch in a
+captured graph costs a few microseconds of dispatch gap.
 """
 
 from __future__ import annotations
@@ -22,9 +26,10 @@ _SCORE = {"softmax": 0, "sigmoid": 1, "sqrtsoftplus": 2}
 
 @triton.jit
 def _router_select_kernel(
-    scores_ptr, bias_ptr, alternate_bias_ptr, alternate_mask_ptr, w_ptr, id_ptr, E, route_scale,
+    scores_ptr, bias_ptr, alternate_bias_ptr, alternate_mask_ptr, slot_ptr, held_ptr, w_ptr, id_ptr, E, route_scale, slot_margin, held_margin,
     stride_s, stride_w, stride_id,
     SCORE: tl.constexpr, TOPK: tl.constexpr, BLOCK_K: tl.constexpr, NORMALIZE: tl.constexpr, BLOCK_E: tl.constexpr, ALTERNATE: tl.constexpr,
+    SLOT_BIAS: tl.constexpr, HELD_BIAS: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_E)
@@ -40,6 +45,10 @@ def _router_select_kernel(
     if ALTERNATE:
         bias_ptr = tl.where(tl.load(alternate_mask_ptr + t), alternate_bias_ptr, bias_ptr)
     bias = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if SLOT_BIAS:
+        bias += tl.where(tl.load(slot_ptr + offs, mask=mask, other=-1) >= 0, slot_margin, 0.0)
+    if HELD_BIAS:
+        bias += tl.where(tl.load(held_ptr + offs, mask=mask, other=0) != 0, held_margin, 0.0)
     key = tl.where(mask, s + bias, float("-inf"))
     slots = tl.arange(0, BLOCK_K)
     picked_w = tl.zeros((BLOCK_K,), dtype=tl.float32)
@@ -61,21 +70,30 @@ def _router_select_kernel(
 def router_select(
     scores: torch.Tensor, bias: torch.Tensor, topk: int, *, score_func: str, normalize: bool, route_scale: float,
     alternate_bias: torch.Tensor | None = None, alternate_mask: torch.Tensor | None = None,
+    cache_terms: tuple[torch.Tensor | None, float, torch.Tensor | None, float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``scores [T, E]`` fp32 (pre-activation gate logits), ``bias [E]`` -> ``(weights [T, topk] fp32,
-    ids [T, topk] int32)`` in selection order (best first)."""
+    ids [T, topk] int32)`` in selection order (best first).
+
+    ``cache_terms`` is ``(slot_row, slot_margin, held_row, held_margin)``: ``slot_margin`` is added for each expert whose int32
+    ``slot_row`` entry is not negative, ``held_margin`` for each expert whose int8 ``held_row`` entry is set (a pinned host row is
+    read in place); a ``None`` row skips its term. Both biases get them."""
     T, E = scores.shape
     assert scores.dtype == torch.float32 and scores.stride(1) == 1, (scores.dtype, scores.stride())
     weights = torch.empty((T, topk), dtype=torch.float32, device=scores.device)
     ids = torch.empty((T, topk), dtype=torch.int32, device=scores.device)
     if T == 0:
         return weights, ids
+    slot_row, slot_margin, held_row, held_margin = cache_terms or (None, 0.0, None, 0.0)
     _router_select_kernel[(T,)](
         scores, bias, alternate_bias if alternate_bias is not None else bias,
-        alternate_mask if alternate_mask is not None else scores, weights, ids, E, float(route_scale),
+        alternate_mask if alternate_mask is not None else scores,
+        slot_row if slot_row is not None else ids, held_row if held_row is not None else ids, weights, ids, E, float(route_scale),
+        float(slot_margin), float(held_margin),
         scores.stride(0), weights.stride(0), ids.stride(0),
         SCORE=_SCORE[score_func], TOPK=topk, BLOCK_K=triton.next_power_of_2(topk), NORMALIZE=normalize and topk > 1,
-        BLOCK_E=triton.next_power_of_2(E), ALTERNATE=alternate_mask is not None, num_warps=4,
+        BLOCK_E=triton.next_power_of_2(E), ALTERNATE=alternate_mask is not None,
+        SLOT_BIAS=slot_row is not None, HELD_BIAS=held_row is not None, num_warps=4,
     )
     return weights, ids
 

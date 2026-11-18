@@ -439,6 +439,7 @@ def turboquant_4bit_nc_decode(
     sm_scale: float,
     rotation: torch.Tensor,
     sliding_window: int | None = None,
+    sinks: torch.Tensor | None = None,
     splits: int | None = None,
     block_n: int = 16,
     dot_f16: bool = False,
@@ -446,7 +447,7 @@ def turboquant_4bit_nc_decode(
     head_tile: int = 0,
     num_warps: int = 4,
 ) -> torch.Tensor:
-    """Split-k TurboQuant decode for one query per request (no sinks).
+    """Split-k TurboQuant decode for one query per request.
 
     ``verify_rows`` > 1: the batch is a speculative verify of ``batch // verify_rows`` requests, rows step-major; their
     rows share each request's key pass (:func:`_turboquant_decode_multirow_kernel`, ``head_tile`` query heads a program)."""
@@ -456,6 +457,8 @@ def turboquant_4bit_nc_decode(
         raise ValueError("TurboQuant decode expects one query per request")
     if q_heads % kv_heads or k_cache.shape[-1] * 2 != dim or dim & (dim - 1):
         raise ValueError("TurboQuant decode needs grouped heads and a packed power-of-two head_dim")
+    if sinks is not None and (sinks.device != q.device or sinks.numel() < q_heads or not sinks.is_contiguous()):
+        raise ValueError("TurboQuant sinks must be contiguous on-device and cover every query head")
     if splits is None:
         # the host knows the total context without a sync; aim for ~1k keys per split
         splits = max(1, min(64, indices.numel() // max(batch, 1) // 1024))
@@ -485,8 +488,14 @@ def turboquant_4bit_nc_decode(
             BLOCK_N=block_n, SPLITS=splits, SLIDING_WINDOW=sliding_window or 0, DOT_F16=dot_f16, num_warps=num_warps,
         )
     lse_max = part_lse.amax(dim=-1, keepdim=True)
+    if sinks is not None:
+        sink_logits = sinks[:q_heads].float().view(1, q_heads, 1)
+        lse_max = torch.maximum(lse_max, sink_logits)
     weights = torch.exp(part_lse - torch.where(torch.isinf(lse_max), 0.0, lse_max))
-    out = (part_o * weights.unsqueeze(-1)).sum(dim=2) / weights.sum(dim=-1, keepdim=True).clamp_min(1.0e-30)
+    denom = weights.sum(dim=-1, keepdim=True)
+    if sinks is not None:
+        denom = denom + torch.exp(sink_logits - torch.where(torch.isinf(lse_max), 0.0, lse_max))
+    out = (part_o * weights.unsqueeze(-1)).sum(dim=2) / denom.clamp_min(1.0e-30)
     return out.to(q.dtype)
 
 

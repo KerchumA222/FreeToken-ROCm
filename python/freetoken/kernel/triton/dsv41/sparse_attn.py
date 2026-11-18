@@ -2,14 +2,14 @@
 
 Same contract as ``kernel/triton/dsv4/sparse_attn.py`` -- each query attends to a per-query list of
 GLOBAL slots laid out ``[window part | compressed part]`` plus a per-head attention sink, K == V is one
-shared latent head -- but the two pools are byte pools in (possibly different) ``RowFormat``s: the
-window ring holds fp8 rows, the compressed KV holds fp4 rows, and every gathered row is dequantized
-in-kernel (``row_format.load_rows``) to the bf16 value the reference cache would have held.
+shared latent head -- but the two pools are byte pools in (possibly different) ``RowFormat``s: model
+storage uses fp8 window and fp4 compressed rows; TurboQuant stores the shared latent as rotated
+Gaussian-code rows with an fp16 norm. Gathered rows are dequantized in-kernel.
 
 Because the two pools dequantize differently, a tile never mixes them: the window part is
 ``n_window`` columns with ``n_window % BLOCK_T == 0`` (the caller pads it with ``-1``), so the kernel
 walks the window tiles and then the compressed tiles in two loops, each with a single load site.
-Both dots take bf16 operands with fp32 accumulation, like the reference ``sparse_attn`` kernel.
+Both dots take bf16 operands with fp32 accumulation, like the reference ``sparse_attn`` kernel (fp16 for TurboQuant rows, which have no reference rounding and which gfx1030 multiplies faster).
 
 Two implementations, picked from the launch shape (no knob):
   * prefill (``m`` > 1): one program per (query, request, head block)
@@ -22,25 +22,33 @@ without it the full ``topk_idxs`` width is walked.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 
 from freetoken.kvcache.dsv4.row_format import RowFormat
 
-from freetoken.kernel.triton.dsv4.row_format import load_rows
+from freetoken.kernel.triton.dsv4.row_format import load_rows, load_turboquant_rows
 
 BLOCK_H = 16
 BLOCK_T = 32
+# decode tiles: 16 rows keep the register-resident KV tile and its accumulators small enough to run ~2x faster than 32 on gfx1030
+DECODE_BLOCK_T = 16
 MAX_SPLITS = 32
 # Decode splits at tile boundaries, bounded by the device's SM count below.
 MIN_TILES_PER_SPLIT = 1
+NUM_WARPS = 8
 
 
 @triton.jit
-def _attend_tile(q, kv, valid, scale, m_i, l_i, acc):
-    """One online-softmax step over a ``[BLOCK_T, D]`` fp32 KV tile (bf16-exact values)."""
-    kv16 = kv.to(tl.bfloat16)
+def _attend_tile(q, kv, valid, scale, m_i, l_i, acc, DOT_FP16: tl.constexpr):
+    """One online-softmax step over a ``[BLOCK_T, D]`` fp32 KV tile (bf16-exact values, or fp16 for TurboQuant)."""
+    if DOT_FP16:
+        kv16 = kv.to(tl.float16)
+    else:
+        kv16 = kv.to(tl.bfloat16)
     scores = tl.dot(q, tl.trans(kv16)) * scale  # [BLOCK_H, BLOCK_T] fp32
     scores = tl.where(valid[None, :], scores, -float("inf"))
     m_new = tl.maximum(m_i, tl.max(scores, axis=1))
@@ -48,13 +56,16 @@ def _attend_tile(q, kv, valid, scale, m_i, l_i, acc):
     alpha = tl.where(m_new == -float("inf"), 1.0, tl.exp(m_i - m_new))
     p = tl.where(valid[None, :], tl.exp(scores - m_new[:, None]), 0.0)
     l_i = l_i * alpha + tl.sum(p, axis=1)
-    acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv16)
+    if DOT_FP16:
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), kv16)
+    else:
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv16)
     return m_new, l_i, acc
 
 
 @triton.jit
 def _sparse_attn_packed_kernel(
-    q_ptr, win_ptr, cmp_ptr, o_ptr, sink_ptr, idx_ptr, cnt_ptr,
+    q_ptr, win_ptr, cmp_ptr, centroids_ptr, o_ptr, sink_ptr, idx_ptr, cnt_ptr,
     scale,
     H, TOPK, N_WINDOW,
     stride_qb, stride_qm, stride_qh, stride_qd,
@@ -67,6 +78,7 @@ def _sparse_attn_packed_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_T: tl.constexpr,
     HAS_COUNTS: tl.constexpr,
+    DOT_FP16: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -77,7 +89,10 @@ def _sparse_attn_packed_kernel(
     offs_d = tl.arange(0, D)
 
     q_ptrs = q_ptr + pid_b * stride_qb + pid_m * stride_qm + offs_h[:, None] * stride_qh + offs_d[None, :] * stride_qd
-    q = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0).to(tl.bfloat16)  # [BLOCK_H, D]
+    if DOT_FP16:
+        q = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0).to(tl.float16)  # [BLOCK_H, D]
+    else:
+        q = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
 
     m_i = tl.full((BLOCK_H,), -float("inf"), dtype=tl.float32)
     l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -92,15 +107,21 @@ def _sparse_attn_packed_kernel(
         offs_t = start + tl.arange(0, BLOCK_T)
         idxs = tl.load(idx_base + offs_t * stride_it)
         valid = idxs >= 0
-        kv = load_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, WIN_FMT)
-        m_i, l_i, acc = _attend_tile(q, kv, valid, scale, m_i, l_i, acc)
+        if WIN_FMT == 5:  # TurboQuant (kvcache.dsv4.v41_row_format)
+            kv = load_turboquant_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, centroids_ptr)
+        else:
+            kv = load_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, WIN_FMT)
+        m_i, l_i, acc = _attend_tile(q, kv, valid, scale, m_i, l_i, acc, DOT_FP16)
     for start in range(N_WINDOW, n_active, BLOCK_T):
         offs_t = start + tl.arange(0, BLOCK_T)
         t_mask = offs_t < n_active
         idxs = tl.load(idx_base + offs_t * stride_it, mask=t_mask, other=-1)
         valid = idxs >= 0
-        kv = load_rows(cmp_ptr, idxs, valid, offs_d, D, CMP_ROW_BYTES, CMP_FMT)
-        m_i, l_i, acc = _attend_tile(q, kv, valid, scale, m_i, l_i, acc)
+        if CMP_FMT == 5:  # TurboQuant
+            kv = load_turboquant_rows(cmp_ptr, idxs, valid, offs_d, D, CMP_ROW_BYTES, centroids_ptr)
+        else:
+            kv = load_rows(cmp_ptr, idxs, valid, offs_d, D, CMP_ROW_BYTES, CMP_FMT)
+        m_i, l_i, acc = _attend_tile(q, kv, valid, scale, m_i, l_i, acc, DOT_FP16)
 
     sink = tl.load(sink_ptr + offs_h, mask=h_mask, other=0.0).to(tl.float32)
     l_i = l_i + tl.exp(sink - m_i)
@@ -112,7 +133,7 @@ def _sparse_attn_packed_kernel(
 
 @triton.jit
 def _sparse_attn_packed_splitk_kernel(
-    q_ptr, win_ptr, cmp_ptr, mid_o_ptr, mid_lse_ptr, idx_ptr, cnt_ptr,
+    q_ptr, win_ptr, cmp_ptr, centroids_ptr, mid_o_ptr, mid_lse_ptr, idx_ptr, cnt_ptr,
     scale,
     H, TOPK, N_WINDOW,
     stride_qb, stride_qm, stride_qh, stride_qd,
@@ -127,6 +148,7 @@ def _sparse_attn_packed_splitk_kernel(
     BLOCK_T: tl.constexpr,
     HAS_COUNTS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
+    DOT_FP16: tl.constexpr,
 ):
     """Stage 1: each program reduces one BLOCK_T-aligned slice of the candidate list and writes
     its normalized partial output + log-sum-exp. A slice may straddle the window / compressed
@@ -158,7 +180,10 @@ def _sparse_attn_packed_splitk_kernel(
             q_ptr + pid_b * stride_qb + pid_m * stride_qm
             + offs_h[:, None] * stride_qh + offs_d[None, :] * stride_qd
         )
-        q = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
+        if DOT_FP16:
+            q = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0).to(tl.float16)
+        else:
+            q = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0).to(tl.bfloat16)
         idx_base = idx_ptr + pid_b * stride_ib + pid_m * stride_im
 
         win_end = tl.minimum(split_end, N_WINDOW)
@@ -166,16 +191,22 @@ def _sparse_attn_packed_splitk_kernel(
             offs_t = start + tl.arange(0, BLOCK_T)
             idxs = tl.load(idx_base + offs_t * stride_it)
             valid = idxs >= 0
-            kv = load_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, WIN_FMT)
-            m_i, l_i, acc = _attend_tile(q, kv, valid, scale, m_i, l_i, acc)
+            if WIN_FMT == 5:  # TurboQuant (kvcache.dsv4.v41_row_format)
+                kv = load_turboquant_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, centroids_ptr)
+            else:
+                kv = load_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, WIN_FMT)
+            m_i, l_i, acc = _attend_tile(q, kv, valid, scale, m_i, l_i, acc, DOT_FP16)
         cmp_start = tl.maximum(split_start, N_WINDOW)
         for start in range(cmp_start, split_end, BLOCK_T):
             offs_t = start + tl.arange(0, BLOCK_T)
             t_mask = offs_t < split_end
             idxs = tl.load(idx_base + offs_t * stride_it, mask=t_mask, other=-1)
             valid = idxs >= 0
-            kv = load_rows(cmp_ptr, idxs, valid, offs_d, D, CMP_ROW_BYTES, CMP_FMT)
-            m_i, l_i, acc = _attend_tile(q, kv, valid, scale, m_i, l_i, acc)
+            if CMP_FMT == 5:  # TurboQuant
+                kv = load_turboquant_rows(cmp_ptr, idxs, valid, offs_d, D, CMP_ROW_BYTES, centroids_ptr)
+            else:
+                kv = load_rows(cmp_ptr, idxs, valid, offs_d, D, CMP_ROW_BYTES, CMP_FMT)
+            m_i, l_i, acc = _attend_tile(q, kv, valid, scale, m_i, l_i, acc, DOT_FP16)
 
     out = tl.where(l_i[:, None] == 0.0, 0.0, acc / l_i[:, None])
     lse = tl.where(l_i == 0.0, -float("inf"), m_i + tl.log(l_i))
@@ -230,6 +261,23 @@ def _sparse_attn_splitk_merge_kernel(
     tl.store(o_ptrs, o.to(o_ptr.dtype.element_ty))
 
 
+@triton.jit
+def _rotate_rows_kernel(x_ptr, rot_ptr, out_ptr, M, stride_xm, stride_rk, stride_rn, D: tl.constexpr,
+                        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    """``out[m, n] = sum_k x[m, k] * rot[k, n]`` in fp32 for x [M, D] fp16/bf16, rotation [D, D] fp32 (strides say which way it is read)."""
+    offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, D, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        a = tl.load(x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :], mask=offs_m[:, None] < M, other=0.0).to(tl.float32)
+        b = tl.load(rot_ptr + offs_k[:, None] * stride_rk + offs_n[None, :] * stride_rn)
+        acc = tl.dot(a, b, acc, input_precision="ieee")
+    tl.store(out_ptr + offs_m[:, None] * D + offs_n[None, :], acc.to(out_ptr.dtype.element_ty), mask=offs_m[:, None] < M)
+
+
+    """``(x.float() @ rotation.T).to(x.dtype)`` (``transpose``) or ``(x.float() @ rotation).to(x.dtype)`` over the last axis, in one launch
+    instead of a cast, a GEMM and a cast back."""
 def split_count(b: int, m: int, h: int, topk: int, device) -> int:
     """How many ways to split the candidate axis; 0 means run the single-program kernel. Decode
     splits until every SM has a program or every split is down to one tile."""
@@ -238,7 +286,7 @@ def split_count(b: int, m: int, h: int, topk: int, device) -> int:
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     n_splits = min(
         MAX_SPLITS,
-        triton.cdiv(topk, MIN_TILES_PER_SPLIT * BLOCK_T),
+        triton.cdiv(topk, MIN_TILES_PER_SPLIT * DECODE_BLOCK_T),
         max(1, sm_count // (b * triton.cdiv(h, BLOCK_H))),
     )
     return n_splits if n_splits > 1 else 0
@@ -255,6 +303,8 @@ def sparse_attn_packed(
     n_window: int,               # window columns (a multiple of BLOCK_T; pad with -1)
     softmax_scale: float,
     cmp_counts: torch.Tensor | None = None,  # [b, m] int32 live compressed columns per query
+    turboquant_rotation: torch.Tensor | None = None,
+    turboquant_centroids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Paged sparse MLA attention over packed KV pools; see the module docstring for the contract."""
     b, m, h, d = q.shape
@@ -264,6 +314,11 @@ def sparse_attn_packed(
     assert cmp_pool.dtype == torch.uint8 and cmp_pool.shape[1] == cmp_fmt.row_bytes(d), (cmp_pool.shape, cmp_fmt)
     assert window_pool.is_contiguous() and cmp_pool.is_contiguous()
     q = q.contiguous()
+    turbo = win_fmt.code == 5 or cmp_fmt.code == 5
+    if turbo:
+        if win_fmt.code != 5 or cmp_fmt.code != 5 or turboquant_rotation is None or turboquant_centroids is None:
+            raise ValueError("DSV41 TurboQuant requires both latent pools and its rotation/codebook")
+        q = torch.matmul(q.float(), turboquant_rotation.T).to(q.dtype).contiguous()
     idx = topk_idxs.contiguous().to(torch.int32)
     sink = attn_sink.contiguous().to(torch.float32)
     o = torch.empty_like(q)
@@ -304,6 +359,7 @@ def sparse_attn_packed(
             D=d, NUM_SPLITS=n_splits, num_warps=4,
         )
         return o
+        return torch.matmul(o.float(), turboquant_rotation).to(o.dtype).contiguous() if turbo else o
 
     grid = (m, b, triton.cdiv(h, BLOCK_H))
     _sparse_attn_packed_kernel[grid](
@@ -314,10 +370,11 @@ def sparse_attn_packed(
         o.stride(0), o.stride(1), o.stride(2), o.stride(3),
         idx.stride(0), idx.stride(1), idx.stride(2),
         stride_nb, stride_nm,
-        D=d, BLOCK_H=BLOCK_H, BLOCK_T=BLOCK_T, HAS_COUNTS=has_counts,
+        D=d, BLOCK_H=BLOCK_H, BLOCK_T=BLOCK_T, HAS_COUNTS=has_counts, DOT_FP16=turbo,
         **fmt_args, num_warps=8, num_stages=2,
     )
     return o
+    return torch.matmul(o.float(), turboquant_rotation).to(o.dtype).contiguous() if turbo else o
 
 
 __all__ = ["sparse_attn_packed", "split_count", "BLOCK_T"]

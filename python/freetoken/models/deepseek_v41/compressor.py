@@ -119,10 +119,21 @@ class Compressor(BaseOP):
         ratio, d = self.ratio, self.head_dim
         kv, score = self._project(x)
         idx = (pos % ratio).view(B, 1, 1).expand(B, 1, d)
-        block = self.attn.read_carry_blocks(self.layer_id, prev_window_slots)  # [B, ratio, 2d]
-        ks = block[..., :d].clone().scatter_(1, idx, kv.unsqueeze(1))
-        ss = block[..., d:].clone().scatter_(1, idx, score.unsqueeze(1))
-        self.attn.write_carry_blocks(self.layer_id, window_slots, torch.cat([ks, ss], dim=-1))
+        # A verify batch carries k + 1 consecutive positions of each request, rows step-major: a row's carry
+        # is the block the previous position wrote, so the rows run in step order, one write before the next read.
+        spec = get_global_ctx().batch.spec
+        n = spec.num_reqs if spec is not None and B == (spec.k + 1) * spec.num_reqs else B
+        ks_steps, ss_steps = [], []
+        for lo in range(0, B, n):
+            rows = slice(lo, lo + n)
+            block = self.attn.read_carry_blocks(self.layer_id, prev_window_slots[rows])  # [n, ratio, 2d]
+            k_step = block[..., :d].clone().scatter_(1, idx[rows], kv[rows].unsqueeze(1))
+            s_step = block[..., d:].clone().scatter_(1, idx[rows], score[rows].unsqueeze(1))
+            self.attn.write_carry_blocks(self.layer_id, window_slots[rows], torch.cat([k_step, s_step], dim=-1))
+            ks_steps.append(k_step)
+            ss_steps.append(s_step)
+        ks, ss = torch.cat(ks_steps), torch.cat(ss_steps)
+        completed = (pos + 1) % ratio == 0
         pooled = gated_pool(ks, ss, x.dtype).view(B, d)
         completed = (pos + 1) % ratio == 0
         return self.norm.forward(pooled), completed

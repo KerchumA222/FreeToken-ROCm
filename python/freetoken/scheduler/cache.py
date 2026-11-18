@@ -65,7 +65,8 @@ def _spans_sub(spans: Spans, cut: Spans) -> Spans:
 
 class CacheManager:
     def __init__(self, num_pages: int, page_size: int, page_table: torch.Tensor, type: str,
-                 linear_state_pool=None, swa_pool=None, sliding_window_size=None, radix_lookahead: bool = False):
+                 linear_state_pool=None, swa_pool=None, sliding_window_size=None,
+                 prefix_replay_tokens: int | None = None, radix_lookahead: bool = False):
         # The `_free_slots` follows a page-aligned manner. For example, if page_size = 2,
         # the `_free_slots` may look like [0, 2, 4, 6, ...], and each slot represents a page.
         device = page_table.device
@@ -77,6 +78,7 @@ class CacheManager:
         self.linear_state_pool = linear_state_pool
         self.swa_pool = swa_pool
         self.sliding_window_size = sliding_window_size
+        self._prefix_replay_tokens = prefix_replay_tokens
         # The window tiers, longest first: the SWA KV's, then the pool's window states (tier 2, ...).
         states = getattr(swa_pool, "window_states", ()) if swa_pool is not None else ()
         self.windows = (sliding_window_size, *(spec.window for spec in states)) if sliding_window_size else ()
@@ -109,6 +111,8 @@ class CacheManager:
     @property
     def prefix_replay_tokens(self) -> int:
         """Prompt-tail tokens a prefix hit must leave to the prefill (a pool whose model recomputes them)."""
+        if self._prefix_replay_tokens is not None:
+            return self._prefix_replay_tokens
         return getattr(self.swa_pool, "prefix_replay_tokens", 0) if self.swa_pool is not None else 0
 
     @property
@@ -594,7 +598,13 @@ class CacheManager:
             prompt_len = align_down(req.max_device_len - req.output_len, self.page_size)
             if prompt_len > 0:
                 keep_from = align_down(
-                    max(prompt_len - self.sliding_window_size - _SWA_RETAIN_GAP, 0),
+                    max(
+                        prompt_len
+                        - self.sliding_window_size
+                        - self.prefix_replay_tokens
+                        - _SWA_RETAIN_GAP,
+                        0,
+                    ),
                     self.page_size,
                 )
                 if keep_from > 0:
