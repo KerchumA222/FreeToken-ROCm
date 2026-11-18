@@ -439,6 +439,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_QWEN_VL_PROCESSOR,
         encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_QWEN4_EXP_PACKED,
+        mtp="QWEN4_EXP_MTP",
         spec_drafts=_QWEN4_EXP_DRAFTS,
         tokenizer_subfolder="tokenizer-compat",
     ),

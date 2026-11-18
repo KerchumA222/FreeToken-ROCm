@@ -87,11 +87,26 @@ class EnvClassSingleton:
     # MTP verification controls used for correctness checks.
     SPEC_SEQUENTIAL_VERIFY = EnvBool(False)
     SPEC_FORCE_REJECT = EnvBool(False)
+    # Speculate on sampled (non-greedy) requests too: each verify row samples on its own, so a draft
+    # survives with the target's probability for it and a rejection draws from the rest (lossless).
+    SPEC_SAMPLED = EnvBool(False)
+    # Lossy, opt-in: a verify row keeps the draft whenever the target gives it at least this probability.
+    SPEC_ACCEPT_MIN_P = EnvFloat(None)
+    # Opt-in adaptive draft depth: a chain stops growing after the first draft the head gave less than this probability.
+    SPEC_DRAFT_MIN_P = EnvFloat(None)
+    # Opt-in: drafts 1..k-1 are always verified; draft k joins only when the draft head's joint probability for drafts 1..k
+    # (each from the shortlist head when there is one) is at least this. Ignored when SPEC_DRAFT_MIN_P is set.
+    SPEC_LAST_MIN_P = EnvFloat(None)
+    # Opt-in: capture the MTP verify (forward, greedy sample, draft head) into CUDA graphs per draft depth; batch size 1, else eager.
+    SPEC_VERIFY_GRAPH = EnvBool(False)
     # Opt-in: --moe-disk-tier decode (and the MTP verify) runs under CUDA graphs; each MoE layer's expert misses are admitted by a host thread through stream memops.
     DISK_TIER_GRAPH = EnvBool(False)
     # Resolve simultaneous stop-string matches by earliest output position; off preserves upstream list order.
     EARLIEST_STOP_MATCH = EnvBool(False)
     QWEN35_ROUTER_GEMV = EnvBool(False)
+    # Opt-in: a single-request MTP verify runs each GDN layer's rows through one multi-token conv update and one
+    # recurrent kernel that writes the rollback snapshots itself, instead of a decode step and two copies per row.
+    GDN_FUSED_VERIFY = EnvBool(False)
     # Opt-in: QSA prefill (>= 256 rows) runs as tiled batched GEMMs over the union of each tile's selected pages instead of
     # one sparse-kernel program per row; same attention, ~3x faster on RDNA2, with a byte-capped scratch.
     QSA_GEMM_PREFILL = EnvBool(False)

@@ -24,6 +24,7 @@ from freetoken.distributed import (
     set_tp_info,
     shard_weights,
 )
+from freetoken.env import ENV
 from freetoken.gpu_select import gpu_identity
 from freetoken.checkpoint.ftw import ftw_tensor_names, is_ftw_checkpoint
 from freetoken.layers import OffloadMoELayer, ParallelLMHead, VocabParallelEmbedding, iter_moe_layers, iter_ops, set_rope_device
@@ -51,10 +52,26 @@ from freetoken.kvcache.qsa_pool import QSAKVCache
 from freetoken.kvcache.base import CacheRebuildRejected
 from freetoken.kvcache.cache_status import _supports_swa_ratio
 from freetoken.kvcache.linear_state_pool import (
-    _linear_pool_min_slots, _linear_pool_num_slots, state_pool_bytes,
+    _linear_pool_min_slots, _linear_pool_num_slots, _linear_pool_spec_slots, state_pool_bytes,
 )
 
 logger = init_logger(__name__)
+
+
+def _decode_rows_per_req(config: EngineConfig) -> int:
+    """Tokens one running request puts through a decode step: 1, or 1 + the drafts of an MTP verify (its own verify batches,
+    outside config.decode_rows_per_req, which sizes the multi-row decode graphs)."""
+    graph_rows = getattr(config, "decode_rows_per_req", 1)
+    if getattr(config, "speculative_algorithm", None) is None or getattr(config, "uses_spec_runner", False):
+        return graph_rows
+    return max(1 + int(config.speculative_num_draft_tokens), graph_rows)
+
+
+def _cpu_moe_executor_max_tokens(config: EngineConfig) -> int:
+    """Rows needed for the largest decode or speculative verify batch."""
+    decode_rows = config.max_running_req * _decode_rows_per_req(config)
+    return max(decode_rows, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
+
 
 def _disable_unsafe_cpu_moe_graphs(config: EngineConfig, executor, dtype, tp_cpu_group) -> None:
     """Collective over the TP ranks; ``executor`` None is a rank whose CPU expert pool runs in another rank, which has no
@@ -138,6 +155,32 @@ def _page_table_width(max_seq_len: int, page_size: int) -> int:
     alone does not cover once page_size > 32 (an unaligned --max-seq-len-override on DSV4's P=128
     or trtllm's forced 64 would index past the row)."""
     return align_ceil(align_ceil(max_seq_len, page_size), 32)
+
+
+def _validate_per_layer_attention_tp(model_config, tp_size: int) -> None:
+    """Reject unsupported per-layer head geometry before model weights are loaded."""
+    q_heads_per_layer = getattr(model_config, "num_qo_heads_per_layer", ())
+    if not q_heads_per_layer:
+        return
+
+    for layer_id, q_heads in enumerate(q_heads_per_layer):
+        if q_heads % tp_size:
+            raise ValueError(
+                f"tensor parallel size {tp_size} must divide Laguna query-head count "
+                f"{q_heads} for layer {layer_id}"
+            )
+
+    kv_heads = model_config.num_kv_heads
+    if tp_size > kv_heads:
+        if tp_size % kv_heads:
+            raise ValueError(
+                f"Laguna KV heads ({kv_heads}) can be replicated only when tensor "
+                f"parallel size ({tp_size}) is divisible by the KV-head count"
+            )
+    elif kv_heads % tp_size:
+        raise ValueError(
+            f"tensor parallel size {tp_size} must divide Laguna KV-head count {kv_heads}"
+        )
 
 
 def _seq_limits(config, num_tokens: int) -> tuple[int, int]:
@@ -528,6 +571,11 @@ class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
+    # MTP: the draft head's token at each draft row of MtpPlan, and a verify's chained drafts [B, k-1]
+    draft_tokens_cpu: torch.Tensor | None = None
+    chain_tokens_cpu: torch.Tensor | None = None
+    # the head's probability for each draft_tokens_cpu entry (FREETOKEN_SPEC_DRAFT_MIN_P only)
+    draft_conf_cpu: torch.Tensor | None = None
 
 
 class Engine:
@@ -669,6 +717,7 @@ class Engine:
                 tp_size=config.tp_info.size,
                 slot_states=config.slot_states,
                 ssm_dtype=config.ssm_state_dtype,
+                spec_slots=_linear_pool_spec_slots(config),
             )
             self.ctx.linear_state_pool = self.linear_state_pool
         else:
@@ -912,6 +961,12 @@ class Engine:
 
         method = shared_offload_method(self.model)
         num_moe_layers = config.model_config.num_moe_layers
+        # an MTP draft head's routed experts ride the same cache as one more layer after the decoder's
+        shared_head = self.mtp is not None and self.mtp.shares_experts
+        head_layers = list(iter_offload_moe_layers(self.mtp.head)) if shared_head else []
+        if self.mtp is not None and not shared_head:
+            self.mtp.expert_cache = self._init_head_moe_cache(config, method)
+        cache_layers = num_moe_layers + len(head_layers)
         # experts of several formats: one method per MoE layer, one slot pool per format
         layer_methods = offload_layer_methods(self.model)
         if not is_mixed(layer_methods):
@@ -959,7 +1014,7 @@ class Engine:
                 requested_residency = [
                     HostResidency.LOCKED.value if i in cpu_layer_ids
                     else HostResidency.PINNED.value
-                    for i in range(config.model_config.num_moe_layers)
+                    for i in range(cache_layers)
                 ]
         # read before the expert load, so a bad profile fails in seconds
         expert_counts = resolve_profile(
@@ -968,6 +1023,9 @@ class Engine:
         )
         if self.split_experts and (layer_methods is not None or requested_residency is not None):
             raise ValueError("routed experts split across GPUs are served from pinned banks of one format; no mixed formats or OS-locked layers")
+        if expert_counts is not None and head_layers:
+            # the draft head routes like the last decoder layer (no profile has a row for it)
+            expert_counts = torch.cat([expert_counts, expert_counts[-1:].expand(len(head_layers), -1)])
         try:
             with _weight_load_context():
                 if self.split_experts:
@@ -991,6 +1049,8 @@ class Engine:
         if probe:
             cpu_layer_ids = probed
             decode_target, split_residency = self._residency_split(config, cpu_layer_ids, method, capped=True)
+        if head_layers:
+            banks = self._append_mtp_banks(config, banks, head_layers)
         from freetoken.engine.cache_budget import expert_bytes_per_slot, layer_bank_bytes, layer_slot_bytes
 
         source_runs, slot_sources = self.split_experts.slot_rows(config, method, banks) if self.split_experts else (None, banks.sources)
@@ -1017,8 +1077,9 @@ class Engine:
                 f"(--moe-cache-scope per-layer gives each layer its own)"
             )
         self._moe_slot_limit = _slot_limit(layer_methods) if layer_methods is not None else (method.slot_limit() if method is not None else None)
-        # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's decode step
-        pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
+        # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's step (1 + MTP drafts)
+        rows = _decode_rows_per_req(config) if decode_target == "gpu" else 1
+        pools = self._moe_pools(rows, verify=rows > 1)
         size_cap = sum(p.max_num_slots for p in pools)
         moe_budget = None  # bytes the resolved slot count was planned to fill
         if config.moe_cache_auto:
@@ -1057,6 +1118,8 @@ class Engine:
                 f"--moe-cache-mem {mem_GB(config.moe_cache_mem)} resolved moe_cache_size={size} "
                 f"({per_slot / 2**20:.2f} MiB per slot, prefill_overlap={overlap})"
             )
+        if ENV.MOE_EXACT_SLOT_FIT.value and moe_budget is not None and len(pools) > 1:
+            self._fit_moe_slots_to_budget(config, pools, moe_budget, size_cap)
         if staging_only and len(pools) > 1:
             # 2 * num_experts slots split over the pools leave a bank short of two layers of its widest format
             size = stage_floor(layer_bank_bytes(slot_sources), pools, config.model_config.num_experts, self._moe_expert_counts, buffers=2)
@@ -1070,7 +1133,7 @@ class Engine:
                 f"slots ({config.moe_cache_split})"
             )
             if decode_target == "gpu":
-                _clamp_decode_batch_to_pools(config, pool_sizes)
+                _clamp_decode_batch_to_pools(config, pool_sizes, _decode_rows_per_req(config))
         layout = layer_layouts = max_slots = None
         if layer_methods is not None:
             _check_layer_formats(banks, layer_methods)
@@ -1093,7 +1156,7 @@ class Engine:
         cache = OffloadMoeCache(
             # Models with leading dense layers (GLM-4) only have experts on the MoE
             # layers; num_moe_layers == num_layers when first_k_dense_replace == 0.
-            num_layers=config.model_config.num_moe_layers,
+            num_layers=cache_layers,
             num_experts=config.model_config.num_experts,
             cache_size=config.moe_cache_size,
             device=self.device,
@@ -1106,7 +1169,7 @@ class Engine:
             layout=layout,
             layer_layouts=layer_layouts,
             max_slots=max_slots,
-            pool_of_layer=pool_of_layer(pools, config.model_config.num_moe_layers),
+            pool_of_layer=pool_of_layer(pools, cache_layers),
             pool_sizes=pool_sizes,
             layer_order=config.model_config.moe_layer_order or None,
         )
@@ -1121,11 +1184,21 @@ class Engine:
             source_runs=source_runs,
         )
         cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
+        if banks.on_disk and ENV.DISK_TIER_GRAPH.value:
+            reason = cache.enable_graph_admission()
+            if reason is not None:
+                logger.warning(f"FREETOKEN_DISK_TIER_GRAPH: decode stays eager, {reason}")
+                object.__setattr__(config, "cuda_graph_bs", [])
+                object.__setattr__(config, "cuda_graph_max_bs", 0)
+        if banks.on_disk:
+            cache.enable_gpu_prefetch()
         # Must be set before CUDA graph capture so the (device-side) accumulation ops are
         # captured and re-run on every decode replay.
         cache.collect_stats = config.moe_collect_stats or cache.stats_every > 0 or cache_probe.enabled()
         layers = attach_offload_moe_cache(self.model, cache)
         assert len(layers) == config.model_config.num_moe_layers
+        if head_layers:
+            attach_offload_moe_cache(self.mtp.head, cache)
         if cache.decode_target in ("cpu", "hybrid"):
             self._init_cpu_moe_executor(config, cache, layers)
         if decode_target == "hybrid":
@@ -1134,6 +1207,47 @@ class Engine:
             attach_locked_fetch(cache, config, staging, self._profile_layer_rows)
         self.moe_offload_cache = cache
         return cache
+
+    def _init_head_moe_cache(self, config: EngineConfig, method) -> OffloadMoeCache:
+        """A draft head whose experts differ in count from the decoder's (a base model's head beside a
+        pruned fine-tune) cannot be one more layer of the decoder's cache, which holds ``num_experts``
+        per layer. It gets a cache of its own with a slot per expert, so once warm it never fetches."""
+        from freetoken.engine.cache_budget import layer_slot_bytes
+        from freetoken.models.gguf.experts import load_gguf_expert_banks
+
+        head_layers = list(iter_offload_moe_layers(self.mtp.head))
+        experts, src = self.mtp.head_config.num_experts, self.mtp.source
+        if method is None or method.kind is not QuantKind.GGUF:
+            raise NotImplementedError("an MTP draft head's routed experts load from GGUF checkpoints only")
+        with _weight_load_context():
+            banks = load_gguf_expert_banks(src.path, len(head_layers), first_layer=src.block, dummy=config.use_dummy_weight)
+        slot_bytes = layer_slot_bytes(banks.sources)
+        pools = make_pools(group_layers("unified", bank_layouts(banks.sources, banks.layer_tags), slot_bytes), experts, experts, method.slot_limit())
+        sizes = [p.max_num_slots for p in pools]
+        cache = OffloadMoeCache(
+            num_layers=len(head_layers),
+            num_experts=experts,
+            cache_size=sum(sizes),
+            device=self.device,
+            cache_policy=config.moe_cache_policy,
+            prefill_overlap=False,
+            quant_format=banks.quant_format,
+            layout=None,
+            max_slots=method.slot_limit(),
+            pool_of_layer=pool_of_layer(pools, len(head_layers)),
+            pool_sizes=sizes,
+        )
+        cache.set_bank_sources(banks.sources, layer_residency=banks.layer_residency, layer_tags=banks.layer_tags, row_tail_bytes=banks.row_tail_bytes)
+        cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
+        # the layers index their own cache from 0
+        for i, layer in enumerate(head_layers):
+            layer.layer_id = i
+        attach_offload_moe_cache(self.mtp.head, cache)
+        # the budget of the decoder's cache and the KV pool is what the head's slots leave
+        self._weights_bytes += sum(t.numel() * t.element_size() for t in cache.bank_caches.values())
+        logger.info_rank0(f"MTP draft head: {experts} experts of its own, {sum(sizes)} slots resident")
+        return cache
+
     def _attach_disk_tier(self, config: EngineConfig, cache: OffloadMoeCache) -> None:
         from freetoken.moe.disk_tier import GgufExpertStore
 
@@ -1142,8 +1256,41 @@ class Engine:
         if host_bytes is None:
             host_bytes = _mem_available_bytes() // 4
             logger.info_rank0(f"--moe-disk-tier: host expert cache of {host_bytes / 2**30:.1f} GiB (a quarter of the available RAM; --moe-host-cache-mem sets it)")
-        min_slots = min(mc.num_experts, mc.num_experts_per_tok * config.max_running_req)
-        cache.attach_disk_tier(GgufExpertStore(config.model_path, mc.num_moe_layers), host_bytes, min_slots)
+        # a verify step routes every draft row too
+        min_slots = min(mc.num_experts, mc.num_experts_per_tok * config.max_running_req * _decode_rows_per_req(config))
+        store = GgufExpertStore(
+            config.model_path,
+            mc.num_moe_layers,
+            first_layer=mc.first_k_dense_replace,
+        )
+        if cache.num_layers > mc.num_moe_layers:
+            src = self.mtp.source
+            store.append_layers(GgufExpertStore(src.path, cache.num_layers - mc.num_moe_layers, first_layer=src.block))
+        cache.attach_disk_tier(store, host_bytes, min_slots)
+
+    def _append_mtp_banks(self, config: EngineConfig, banks, head_layers):
+        """The target's expert banks with the draft head's appended as the last layer(s)."""
+        from freetoken.models.gguf.experts import load_gguf_expert_banks
+
+        mc = config.model_config
+        for i, layer in enumerate(head_layers):
+            if layer.layer_id != mc.num_moe_layers + i:
+                raise NotImplementedError(f"MTP head MoE layer {layer.layer_id} is not cache layer {mc.num_moe_layers + i}")
+        if banks.kind is not QuantKind.GGUF:
+            raise NotImplementedError("an MTP draft head's routed experts load from GGUF checkpoints only")
+        src = self.mtp.source
+        with _weight_load_context():
+            head = load_gguf_expert_banks(src.path, len(head_layers), first_layer=src.block, dummy=config.use_dummy_weight, on_disk=banks.on_disk)
+        for role, layers in head.sources.items():
+            banks.sources[role].extend(layers)
+        if banks.layer_tags is not None:
+            banks.layer_tags.extend(head.layer_tags)
+        if banks.row_tail_bytes is not None:
+            for role, tails in head.row_tail_bytes.items():
+                banks.row_tail_bytes[role].extend(tails)
+        if banks.layer_residency is not None:
+            banks.layer_residency.extend(head.layer_residency or ["pinned"] * len(head_layers))
+        return banks
 
     def _pinned_bank_bytes(self, config: EngineConfig, method, layer_methods=None) -> int | None:
         """Host bytes of the expert banks this process pins. Split experts pin the whole bank they fetch from, their NUMA
@@ -1208,11 +1355,13 @@ class Engine:
     def _moe_pool_bytes(self, pool_sizes: list[int]) -> int:
         return sum(s * self._moe_layer_slot_bytes[g[0]] for g, s in zip(self._moe_pool_groups, pool_sizes))
 
-    def _moe_pools(self, batch: int) -> list:
-        """The slot pools, each with room for the routed experts of ``batch`` decode tokens."""
+    def _moe_pools(self, batch: int, verify: bool = False) -> list:
+        """The slot pools, each with room for the routed experts of ``batch`` decode tokens (an MTP ``verify`` step's within the
+        share of a pool that _clamp_decode_batch_to_pools lets it route to)."""
         model_config = self.config.model_config
         num_experts = model_config.num_experts
-        min_num_slots = min(num_experts, model_config.num_experts_per_tok * batch)
+        routed = model_config.num_experts_per_tok * batch
+        min_num_slots = min(num_experts, -(-routed * 5 // 3) if verify else routed)
         return make_pools(self._moe_pool_groups, num_experts, min_num_slots, self._moe_slot_limit)
 
     def _resolve_hybrid_fetch(self, config: EngineConfig, cache) -> None:
@@ -1317,10 +1466,12 @@ class Engine:
                 "CPU MoE backend is not yet supported for this model architecture "
                 f"(MoE layer {type(sample).__name__} is missing {required})."
             )
-        # Decode batches never exceed max_running_req, but CUDA-graph padding can
-        # round a batch up to the largest captured size; cover both.
-        max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
-        max_tokens *= config.decode_rows_per_req
+        # Decode batches never exceed max_running_req, but CUDA-graph padding can round a batch up to the largest
+        # captured size; freetoken.spec verifies decode_rows_per_req rows per request and the in-tree MTP k + 1: cover all.
+        max_tokens = max(
+            _cpu_moe_executor_max_tokens(config),
+            max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1) * config.decode_rows_per_req,
+        )
         by_id = sorted(layers, key=lambda layer: layer.layer_id)
         layer_formats = [layer.quant_method.cpu_spec() for layer in by_id]
         executor = CpuMoeExecutor(
@@ -1434,8 +1585,8 @@ class Engine:
                 )
             try:
                 # a rebuild does not lower max_running_req again, so with GPU decode every pool must hold a full batch; hybrid caps its fetches instead
-                batch = config.max_running_req * config.decode_rows_per_req if self.moe_offload_cache.decode_target == "gpu" else 1
-                moe_pool_sizes = split_slots(moe_cache_size, self._moe_pools(batch), self._moe_expert_counts)
+                batch = config.max_running_req * _decode_rows_per_req(config) if self.moe_offload_cache.decode_target == "gpu" else 1
+                moe_pool_sizes = split_slots(moe_cache_size, self._moe_pools(batch, verify=_decode_rows_per_req(config) > 1), self._moe_expert_counts)
                 self.moe_offload_cache.validate_rebuild(moe_cache_size, moe_pool_sizes)
             except ValueError as e:
                 raise CacheRebuildRejected(str(e)) from e
@@ -1577,6 +1728,7 @@ class Engine:
             out_dtype=torch.float32,
             linear_backend=self.linear_backend,
             **verify,
+            **self._verify_graph_args(config),
         )
         if self.spec is not None:
             self.spec.capture_graphs(runner.graph_bs_list, runner.graph_pool)
@@ -1616,7 +1768,7 @@ class Engine:
             self.cpu_moe_executor.raise_if_unhealthy()
         return logits
 
-    def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
+    def forward_batch(self, batch: Batch, args: BatchSamplingArgs, chain_tokens: torch.Tensor | None = None) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
         self.raise_if_admission_failed()
         if batch.mm_gather_plan:
@@ -1624,19 +1776,123 @@ class Engine:
         spec_prefill = self.spec is not None and batch.is_prefill
         if spec_prefill:
             batch.features = self.spec.feature_sink(batch)
-        logits = self.forward_logits(batch)
+        next_tokens_gpu = draft_tokens_gpu = None
+        if batch.spec is not None and self.graph_runner.can_replay_verify(batch):
+            with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, True):
+                # a sampled verify keeps the sampler (random draws) and the draft head eager
+                greedy = args.temperatures is None and not args.penalties
+                logits, tail = self.graph_runner.replay_verify(batch, greedy)
+                if tail is not None:
+                    next_tokens_gpu, draft_tokens_gpu = tail[0], tail[1]
+                else:
+                    next_tokens_gpu = self._sample_verify(batch, logits[: batch.size], args)
+                    draft_tokens_gpu = self.mtp.head_pass(batch, next_tokens_gpu)
+        elif batch.spec is not None and ENV.SPEC_SEQUENTIAL_VERIFY:
+            logits = self._verify_sequential(batch)
+            with self.ctx.forward_batch(batch):
+                next_tokens_gpu = self._sample_verify(batch, logits[: batch.size], args)
+        else:
+                    next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
 
-        for req in batch.reqs:
-            req.complete_one()
+        if batch.spec is None:
+            # a verify advances each request by the tokens it accepts, settled by the scheduler
+            for req in batch.reqs:
+                req.complete_one()
 
-        batch_logits = logits[: batch.size]
-        next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
+        if next_tokens_gpu is None:
+            batch_logits = logits[: batch.size]
+            next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
+        draft_tokens_cpu = draft_tokens_gpu.to("cpu", non_blocking=True) if draft_tokens_gpu is not None else None
+        chain_tokens_cpu = chain_tokens.to("cpu", non_blocking=True) if chain_tokens is not None else None
+        draft_conf_cpu = batch.draft_conf.to("cpu", non_blocking=True) if batch.draft_conf is not None else None
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, draft_tokens_cpu, chain_tokens_cpu, draft_conf_cpu)
+
+    def _verify_graph_args(self, config: EngineConfig) -> dict:
+        """GraphRunner arguments for the MTP verify graphs (FREETOKEN_SPEC_VERIFY_GRAPH); none when off.
+
+        Adaptive depth and a short remaining budget truncate a verify to any depth 1..k, so each is captured."""
+        if self.mtp is None or not ENV.SPEC_VERIFY_GRAPH.value:
+            return {}
+        reason = (
+            "CUDA graphs are off (--cuda-graph-max-bs 0, or --moe-disk-tier without FREETOKEN_DISK_TIER_GRAPH)" if config.cuda_graph_max_bs == 0
+            else "FREETOKEN_SPEC_SEQUENTIAL_VERIFY runs the rows one forward at a time" if ENV.SPEC_SEQUENTIAL_VERIFY
+            else f"the {type(self.attn_backend).__name__} attention backend does not capture a verify" if not self.attn_backend.supports_verify_graph
+            else None
+        )
+        if reason is not None:
+            logger.info_rank0(f"FREETOKEN_SPEC_VERIFY_GRAPH: the verify stays eager, {reason}")
+            return {}
+        return dict(
+            verify_depths=range(1, int(config.speculative_num_draft_tokens) + 1), verify_tail=self._verify_tail, mtp=self.mtp
+        )
+
+    def _verify_tail(self, batch: Batch, logits: torch.Tensor) -> tuple:
+        """The greedy sample and draft head of a verify, as captured after its forward (greedy rows only)."""
+        tokens = self._sample_verify(batch, logits, BatchSamplingArgs(temperatures=None))
+        drafts = self.mtp.head_pass(batch, tokens)
+        return tokens, drafts, batch.draft_conf
+
+    def _sample_verify(self, batch: Batch, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
+        """Sample a forward the draft head follows; a verify can keep likely drafts (FREETOKEN_SPEC_ACCEPT_MIN_P)."""
+        tokens = self.sampler.sample(logits, args).to(torch.int32)
+        min_p = ENV.SPEC_ACCEPT_MIN_P.value
+        if batch.spec is not None and min_p:
+            from freetoken.engine.sample import keep_likely_drafts
+
+            tokens = keep_likely_drafts(tokens, logits, batch.input_ids, args, batch.spec.num_reqs, batch.spec.k, min_p)
+        return tokens
+
+    def _verify_sequential(self, batch: Batch) -> torch.Tensor:
+        """A verify run as ``k + 1`` forwards of one row per request (FREETOKEN_SPEC_SEQUENTIAL_VERIFY).
+
+        Each step is shaped exactly like a plain decode step, so its logits match plain decoding bit
+        for bit; that makes greedy output with MTP on and off comparable token for token, which the
+        batched verify (different matmul shapes) does not promise. Returns the step-major logits and
+        leaves every row's LM-head input in ``batch.hidden_states``."""
+        from dataclasses import replace
+
+        from freetoken.attention.linear import FLAMetadata
+
+        spec = batch.spec
+        B = spec.num_reqs
+        logits, hidden = [], []
+        for s in range(spec.k + 1):
+            rows = slice(s * B, (s + 1) * B)
+            step = Batch(reqs=batch.reqs[rows], phase="decode")
+            step.padded_reqs = step.reqs
+            step.input_ids = batch.input_ids[rows]
+            step.positions = batch.positions[rows]
+            if batch.mrope_positions is not None:
+                step.mrope_positions = batch.mrope_positions[:, rows]
+            step.out_loc = batch.out_loc[rows]
+            if batch.fla_metadata is not None:
+                step.fla_metadata = FLAMetadata(
+                    cu_seqlens=batch.fla_metadata.cu_seqlens[: B + 1],
+                    cache_indices=batch.fla_metadata.cache_indices[rows],
+                )
+            if batch.active_table_idx is not None:
+                step.active_table_idx = batch.active_table_idx[rows]
+            step.spec = replace(spec, step=s)
+            step.capture_hidden = True
+            self.attn_backend.prepare_metadata(step)
+            with self.ctx.forward_batch(step), self.model.forward_host_ctx(step, False):
+                logits.append(self.model.forward())
+            hidden.append(step.hidden_states)
+        batch.hidden_states = torch.cat(hidden, dim=0)
+        return torch.cat(logits, dim=0)
+
+    def draft_chain(self, batch: Batch, token_pool: torch.Tensor) -> torch.Tensor | None:
+        """A verify's drafts 2..k, written into ``token_pool`` before its input ids are gathered."""
+        return self.mtp.draft_chain(
+            batch, token_pool, self.ctx, self.attn_backend, self.config.model_config.model_is_mrope, graphs=self.graph_runner
+        )
+
     def _dummy_prefill(self, length: int) -> None:
         """One ``length``-token prefill forward on the dummy request's row (restored after), token id 0 throughout.
 
@@ -2251,11 +2507,15 @@ def offload_expert_method(config: EngineConfig):
     return offload_expert_methods(config)[0]
 
 
+    if config.cuda_graph_max_bs != 0 or config.cuda_graph_bs:
+        logger.info_rank0("--speculative-algorithm mtp: decode runs without CUDA graphs (the draft head runs after every forward)")
 def _adjust_config(config: EngineConfig):
     def override(attr: str, value: Any):  # this is dangerous, use with caution
         object.__setattr__(config, attr, value)
 
     model_config = config.model_config
+    if getattr(model_config, "num_qo_heads_per_layer", ()):
+        _validate_per_layer_attention_tp(model_config, config.tp_info.size)
     if getattr(config, "swa_full_tokens_ratio", 0.2) is None:
         override("swa_full_tokens_ratio", getattr(model_config, "swa_full_tokens_ratio", None) or 0.2)
     single_stream_only = getattr(model_config, "single_stream_only", False)
@@ -2360,6 +2620,40 @@ def _adjust_config(config: EngineConfig):
     if _dtype == torch.float16 and getattr(getattr(model_config, "quant", None), "weight_scales", False):
         # GGUF NVFP4 results are stored in the activation dtype before weight_scale_2 (~1e-4) multiplies them, which overflows fp16.
         raise ValueError("--dtype float16 with NVFP4 GGUF weight scales is unsupported (the unscaled results overflow float16); use bfloat16.")
+    # the in-tree formats (q8_0, turboquant_4bit_nc) are checked here; upstream's KVFormat ones in _validate_kv_format
+    kv_cache_dtype = getattr(config, "kv_cache_dtype", "auto")
+    if kv_cache_dtype == "q8_0":
+        if config.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("Q8_0 KV cache requires float16 or bfloat16 model compute")
+        if (
+            required_attn_types != frozenset({AttnType.FULL})
+            or getattr(model_config, "has_linear_attention", False)
+        ):
+            raise ValueError("Q8_0 KV cache currently supports ordinary FULL attention only")
+        from freetoken.kvcache.mha_pool import MHAKVCache
+
+        if resolve_pool_class(model_config) is not MHAKVCache:
+            raise ValueError("Q8_0 KV cache currently supports the MHA cache pool only")
+        bad_dims = sorted({
+            spec.head_dim for spec in model_config.kv_cache_group_specs()
+            if spec.num_layers and spec.head_dim % 32
+        })
+        if bad_dims:
+            raise ValueError(f"Q8_0 KV cache requires head_dim divisible by 32, got {bad_dims}")
+        if config.attention_backend == "auto":
+            override("attention_backend", "triton")
+        elif config.attention_backend != "triton":
+            raise ValueError("Q8_0 KV cache requires --attention-backend triton")
+    elif kv_cache_dtype == "turboquant_4bit_nc":
+        if config.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("TurboQuant KV cache requires float16 or bfloat16 model compute")
+            if config.attention_backend not in ("auto", "qsa_sparse"):
+                raise ValueError("TurboQuant KV cache on QSA models requires --attention-backend qsa_sparse")
+        elif config.attention_backend == "auto":
+            override("attention_backend", "triton")
+        elif config.attention_backend != "triton":
+            raise ValueError("TurboQuant KV cache requires --attention-backend triton")
+
     _validate_kv_format(config, model_config)
     if config.attention_backend == "auto":
         override(
@@ -2368,7 +2662,7 @@ def _adjust_config(config: EngineConfig):
         )
         logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
     _validate_attention_backend_choice(config, override, required_attn_types)
-    if getattr(config, "speculative_algorithm", None) is not None:
+    if getattr(config, "uses_spec_runner", False):
         _adjust_spec_config(config, override, is_dsv4 or is_dsv41 or has_swa_attention)
         # a proposer may add its own KV layers to the target's config
         model_config = config.model_config

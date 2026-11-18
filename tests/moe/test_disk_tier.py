@@ -773,7 +773,7 @@ def test_capturing_without_graph_admission_names_the_flag(expert_gguf, monkeypat
         cache._admit_from_disk(0, 3)
 
 
-_QWEN36 = os.path.expanduser("~/models/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-Q4_0exp.gguf")
+_QWEN36 = os.path.expanduser("~/models/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-MTP-Q4exp.gguf")
 
 _RUN = r"""
 import json, sys, torch

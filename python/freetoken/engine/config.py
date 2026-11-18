@@ -155,6 +155,12 @@ class EngineConfig:
     num_token_override: int | None = None
     # Runtime knobs of the multimodal path; the architecture side (vision_config, mrope) lives in ModelConfig.
     mm: MultimodalConfig = field(default_factory=MultimodalConfig)
+    # Speculative decoding (--speculative-algorithm): "mtp" drafts with the checkpoint's nextn
+    # head, speculative_num_draft_tokens per step; the head may ship in its own GGUF
+    # (speculative_draft_model_path). None = off.
+    speculative_algorithm: str | None = None
+    speculative_num_draft_tokens: int = 1
+    speculative_draft_model_path: str | None = None
 
     @property
     def kv_format(self) -> KVFormat:
@@ -235,7 +241,21 @@ class EngineConfig:
         )
         set_quant_config(quant)
         model_config = _load_attr(spec.module, spec.parse_config)(hf_config)
-        return replace(model_config, quant=quant)
+        model_config = replace(model_config, quant=quant)
+        if self.in_tree_mtp and self.speculative_draft_device != "cpu":
+            from freetoken.speculative.mtp import with_draft_layer
+
+            model_config = with_draft_layer(model_config)
+        return model_config
+
+    @cached_property
+    def mtp_source(self):
+        """Where the MTP draft head's weights live (``speculative.mtp.MtpSource``), None when speculation is off."""
+        if not self.in_tree_mtp:
+            return None
+        from freetoken.speculative.mtp import locate_mtp_head
+
+        return locate_mtp_head(self)
 
     @property
     def max_seq_len(self) -> int:
@@ -250,7 +270,24 @@ class EngineConfig:
     @property
     def decode_rows_per_req(self) -> int:
         """Query rows each running request takes per decode step; every per-request decode allowance derives from it."""
-        return self.speculative_num_steps + 1 if self.speculative_algorithm is not None else 1
+        return self.speculative_num_steps + 1 if self.uses_spec_runner else 1
+
+    @property
+    def uses_spec_runner(self) -> bool:
+        """Speculation through freetoken.spec's SpecRunner; the in-tree MTP / DFlash2 / DSpark drafters verify on their own."""
+        if self.speculative_algorithm in ("dflash2", "dspark"):
+            return False
+        return self.speculative_algorithm is not None and not self.in_tree_mtp
+
+    @property
+    def in_tree_mtp(self) -> bool:
+        """mtp on a family with an in-tree MTP head (``ModelSpec.mtp``); see :func:`in_tree_mtp`."""
+        if self.speculative_algorithm != "mtp":
+            return False
+        try:
+            return getattr(self.model_spec, "mtp", None) is not None
+        except (AttributeError, KeyError, ValueError, TypeError):
+            return True
 
     @property
     def slot_states(self) -> tuple[SlotStateSpec, ...]:

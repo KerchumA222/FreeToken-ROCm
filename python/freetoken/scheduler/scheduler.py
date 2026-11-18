@@ -6,8 +6,9 @@ import time
 from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
 
 import torch
-from freetoken.core import Batch, Req
+from freetoken.core import Batch, MtpPlan, Req, SpecVerify, VerifyRow
 from freetoken.env import ENV
+from freetoken.speculative.accept import tracks_confidence
 from freetoken.gpu_select import gpu_identity
 from freetoken.message import (
     AbortBackendMsg,
@@ -165,6 +166,12 @@ class Scheduler(SchedulerIOMixin):
             decode_log_interval=config.decode_log_interval,
             moe_stats=self._moe_stats_line if config.moe_collect_stats and moe_cache is not None else None,
         )
+        # MTP speculative decoding (--speculative-algorithm mtp); None when off
+        self._mtp = getattr(self.engine, "mtp", None)
+        self.spec_stats = {"rounds": 0, "drafted": 0, "accepted": 0}
+        if self._mtp is not None:
+            # a chunk's last row needs the next prompt token for the draft head
+            self.prefill_manager.write_next_token = True
 
         # Initialize the I/O mixin
         super().__init__(config, self.engine.tp_cpu_group)
@@ -346,6 +353,8 @@ class Scheduler(SchedulerIOMixin):
         _, next_tokens_cpu, copy_done = output[:3]
         copy_done.synchronize()
         self.engine.raise_if_admission_failed()
+        draft_tokens_cpu = getattr(output, "draft_tokens_cpu", None)
+        spec = getattr(batch, "spec", None)
         # tokens are on the host from here: the per-request timings' token stamps
         now = time.perf_counter()
         reply: List[DetokenizeMsg] = []
@@ -355,7 +364,9 @@ class Scheduler(SchedulerIOMixin):
             if batch.phase == "verify":
                 generated = self._drain_verify(batch, output, reply, new_finished_reqs)
             else:
-                for i, req in enumerate(batch.reqs):
+                # an MTP verify (batch.spec) lists VerifyRow rows; its requests are committed once each
+                reqs = spec.reqs if spec is not None else batch.reqs
+                for i, req in enumerate(reqs):
                     if isinstance(req, ChunkedReq):
                         # Don't cache intermediate chunks; the full prompt is cached once when the
                         # final chunk is processed. Caching here snapshots a handle the next chunk
@@ -432,9 +443,240 @@ class Scheduler(SchedulerIOMixin):
             page_size=self.config.page_size,
             mamba_slots=mamba_slots,
             swa_tokens=swa_tokens,
-            generated=generated,
+            generated=len(reply) if spec is not None else generated,
         )
         self.send_result(reply)
+
+    def _judge_token(self, req: Req, next_token: int) -> Tuple[bool, str | None, str | None]:
+        """(finished, finish_reason, matched_stop) for a token just appended to ``req``; also records
+        the tool-call anchor."""
+        # EOS / stop-string -> "stop", output budget exhausted -> "length";
+        # EOS and stop strings win over length.
+        # Overlap can advance device_len one token ahead of this host reply.
+        hit_length = req.input_ids.numel() >= req.max_device_len
+        hit_eos = (
+            not req.sampling_params.ignore_eos and next_token in self.eos_token_ids
+        )
+        matched_stop = (
+            self._match_stop_str(req)
+            if not hit_eos and req.sampling_params.stop_strs
+            else None
+        )
+        finished = hit_length or hit_eos or matched_stop is not None
+        finish_reason = (
+            ("stop" if (hit_eos or matched_stop is not None) else "length")
+            if finished
+            else None
+        )
+        if (
+            next_token == self.toolcall_anchor_id
+            and req.toolcall_anchor_len is None
+            and not finished
+        ):
+            req.toolcall_anchor_len = req.input_ids.numel()
+        return finished, finish_reason, matched_stop
+
+    def _settle_token(self, batch: Batch, req: Req, next_token: int, judged, reply, new_finished_reqs) -> None:
+        """Reply with one committed token, and finish or (prefill) cache the request; the verify
+        path's split of the per-token commit in _process_last_data, which it mirrors."""
+        finished, finish_reason, matched_stop = judged
+        reply.append(
+            DetokenizeMsg(
+                uid=req.uid,
+                next_tokens=[next_token],
+                finished=finished,
+                finish_reason=finish_reason,
+                matched_stop=matched_stop,
+                stop_strs=req.sampling_params.stop_strs or None,
+            )
+        )
+
+        # NOTE: overlap scheduling may make the request freed twice, skip second free
+        if finished and req not in self.finished_reqs:
+            self.decode_manager.remove_req(req)
+            self._free_req_resources(req)
+            new_finished_reqs.add(req)
+        elif batch.is_prefill and req.table_idx != -1:
+            # for prefill, non-chunk req, cache the prefix.
+            # Polymorphic: the DSV4 naive manager keeps the request's slots (no-op);
+            # the generic manager inserts the prefix into its radix/naive cache.
+            # table_idx == -1 is defense-in-depth: aborts mark in-flight requests
+            # instead of freeing them (handled above), so a freed request should
+            # never reach this commit -- but if a future path frees one early, skip
+            # rather than re-read the freed page-table row (and on hybrid, deref the
+            # None'd GDN ping-pong slots).
+            self.cache_manager.cache_req(req, finished=False)
+
+    def _commit_verified(self, batch: Batch, i: int, req: Req, output, reply, new_finished_reqs) -> None:
+        """Commit request ``i`` of a verify: its accepted drafts and the target's token after them.
+
+        The request is rolled back to the committed length before any reply or finish (a finished
+        request donates its pages and GDN state to the prefix cache): KV pages past it are freed and
+        the GDN state is restored from the snapshot after the last committed row."""
+        from freetoken.speculative import committed_tokens
+
+        spec = batch.spec
+        k, B = spec.k, spec.num_reqs
+        drafts = [spec.first_drafts[i]]
+        if k > 1:
+            drafts += [int(t) for t in output.chain_tokens_cpu[i]]
+        targets = [int(output.next_tokens_cpu[s * B + i]) for s in range(k + 1)]
+        tokens = committed_tokens(drafts, targets, force_reject=bool(ENV.SPEC_FORCE_REJECT))
+        judged = []
+        for token in tokens:
+            req.append_host(torch.tensor([token], dtype=req.input_ids.dtype))
+            judged.append((token, self._judge_token(req, token)))
+            if judged[-1][1][0]:
+                break
+        m = len(judged)
+        self._rollback_verified(req, i, spec, m)
+        req.pending_draft, req.pending_slot = int(output.draft_tokens_cpu[(m - 1) * B + i]), m - 1
+        if getattr(output, "draft_conf_cpu", None) is not None:
+            req.pending_conf = float(output.draft_conf_cpu[(m - 1) * B + i])
+        stats = self.spec_stats
+        stats["rounds"] += 1
+        stats["drafted"] += k
+        accepted = min(len(tokens) - 1, m)  # finishing early can truncate the accepted run
+        stats["accepted"] += accepted
+        # per draft position: how often it was verified, and accepted (which needs every draft before it accepted)
+        at = getattr(self, "spec_position_stats", None)
+        if at is None:
+            at = self.spec_position_stats = {"drafted": [], "accepted": []}
+        for j in range(k):
+            if j == len(at["drafted"]):
+                at["drafted"].append(0)
+                at["accepted"].append(0)
+            at["drafted"][j] += 1
+            at["accepted"][j] += j < accepted
+        if stats["rounds"] % 256 == 0:
+            # draft j's acceptance given drafts 1..j-1 were accepted
+            cond = [a / (at["accepted"][j - 1] if j else d) for j, (d, a) in enumerate(zip(at["drafted"], at["accepted"])) if (at["accepted"][j - 1] if j else d)]
+            logger.info_rank0(
+                f"MTP: {stats['rounds']} verify steps, {stats['accepted'] / stats['drafted']:.3f} of drafts accepted, "
+                f"{1 + stats['accepted'] / stats['rounds']:.2f} tokens per step"
+                + (f", mean depth {stats['drafted'] / stats['rounds']:.2f}" if tracks_confidence() else "")
+                + ", draft j accepted after j-1: " + "/".join(f"{c:.2f}" for c in cond)
+            )
+        for token, j in judged:
+            self._settle_token(batch, req, token, j, reply, new_finished_reqs)
+
+    def _rollback_verified(self, req: Req, i: int, spec: SpecVerify, m: int) -> None:
+        """Keep ``m`` of a verify's ``k + 1`` rows: lengths, KV pages and GDN state."""
+        staged = req.cached_len + 1 + spec.staged_k
+        req.cached_len += m
+        req.device_len = req.cached_len + 1
+        # the last committed token is the next step's input (the drafts before it are in place already)
+        self.token_pool[req.table_idx, req.cached_len] = int(req.input_ids[req.cached_len])
+        self.cache_manager.rollback_pages(req, staged)
+        pool = self.engine.linear_state_pool
+        if pool is not None and m - 1 < spec.k:
+            live = req.linear_slot_idx if req.linear_slot_idx is not None else req.table_idx
+            pool.copy_from(pool.spec_slot(self._spec_snap_index(i, m - 1)), live)
+
+    def _spec_snap_index(self, i: int, step: int) -> int:
+        return i * int(self.config.speculative_num_draft_tokens) + step
+
+    def _stage_speculation(self, batch: Batch) -> Batch:
+        """Turn a decode batch into a verify of ``k`` drafts per request, or return it unchanged.
+
+        Every request must be greedy (or sampled, with FREETOKEN_SPEC_SAMPLED) and penalty-free with a draft in hand and room for ``k + 1`` more tokens; one
+        that cannot speculate keeps the whole batch on a plain step. The verify lists ``k + 1``
+        rows per request (``VerifyRow``), step-major; the first draft is written to the token pool
+        here and the rest by the engine's chained draft steps."""
+        reqs = batch.reqs
+        if self._mtp is None or not batch.is_decode or not reqs:
+            return batch
+        k = int(self.config.speculative_num_draft_tokens)
+        for req in reqs:
+            p = req.sampling_params
+            if req.pending_draft is None or p.presence_penalty or p.frequency_penalty:
+                return batch
+            if not p.is_greedy and not ENV.SPEC_SAMPLED:
+                return batch
+            k = min(k, req.remain_len - 1)
+        if k < 1:
+            return batch
+        first = [req.pending_draft for req in reqs]
+        tbl = _to_device([r.table_idx for r in reqs], self.device)
+        pos = _to_device([r.cached_len + 1 for r in reqs], self.device)
+        self.token_pool[tbl, pos] = _to_device(first, self.device).to(self.token_pool.dtype)
+        snap = None
+        if self.engine.linear_state_pool is not None:
+            pool = self.engine.linear_state_pool
+            snap = [
+                _to_device([pool.spec_slot(self._spec_snap_index(i, s)) for i in range(len(reqs))], self.device)
+                for s in range(k)
+            ]
+        first_conf = None
+        if tracks_confidence():
+            first_conf = [1.0 if req.pending_conf is None else req.pending_conf for req in reqs]
+        for req in reqs:
+            req.device_len += k
+            req.pending_draft = None
+        verify = Batch(reqs=[VerifyRow(r, s) for s in range(k + 1) for r in reqs], phase="decode")
+        verify.spec = SpecVerify(reqs=list(reqs), k=k, first_drafts=first, snap_slots=snap, first_conf=first_conf)
+        return verify
+
+    def _truncate_verify(self, batch: Batch, sample_args, input_mapping, write_mapping, k: int):
+        """Cut a staged verify to its first ``k + 1`` steps (a prefix of its step-major rows).
+
+        The pages and snapshot slots staged for the deeper verify stay allocated; rollback frees
+        the pages from ``spec.staged_k``. Returns the sample args and mappings for the shorter batch."""
+        from freetoken.attention.linear import FLAMetadata
+
+        spec = batch.spec
+        n = (k + 1) * spec.num_reqs
+        for req in spec.reqs:
+            req.device_len -= spec.k - k
+        spec.k = k
+        if spec.snap_slots is not None:
+            spec.snap_slots = spec.snap_slots[:k]
+        batch.reqs = batch.reqs[:n]
+        batch.padded_reqs = batch.padded_reqs[:n]
+        batch.positions = batch.positions[:n]
+        if batch.mrope_positions is not None:
+            batch.mrope_positions = batch.mrope_positions[:, :n]
+        batch.out_loc = batch.out_loc[:n]
+        if batch.fla_metadata is not None:
+            batch.fla_metadata = FLAMetadata(
+                cu_seqlens=batch.fla_metadata.cu_seqlens[: n + 1], cache_indices=batch.fla_metadata.cache_indices[:n]
+            )
+        if batch.active_table_idx is not None:
+            batch.active_table_idx = batch.active_table_idx[:n]
+        plan = batch.mtp_plan
+        plan.store_idx = plan.store_idx[:n]
+        self.engine.attn_backend.prepare_metadata(batch)
+        cut = lambda pair: tuple(t[:n] for t in pair)
+        return sample_args.first_rows(n), cut(input_mapping), cut(write_mapping)
+
+    def _mtp_plan(self, batch: Batch, input_mapping: Indice2D) -> MtpPlan:
+        """Where the draft head drafts after this forward and which hidden-store rows it fills."""
+        mtp = self._mtp
+        if batch.spec is not None:
+            store = [mtp.store_index(r.table_idx, r.step) for r in batch.reqs]
+            plan = MtpPlan(store_idx=_to_device(store, self.device))
+        elif batch.is_decode:
+            store = [mtp.store_index(r.table_idx, 0) for r in batch.padded_reqs]
+            plan = MtpPlan(store_idx=_to_device(store, self.device))
+        else:
+            last, sampled_rows, sampled_src_rows, offset = [], [], [], 0
+            for req_idx, req in enumerate(batch.padded_reqs):
+                offset += req.extend_len
+                last.append(offset - 1)
+                if not isinstance(req, ChunkedReq):
+                    sampled_rows.append(offset - 1)
+                    sampled_src_rows.append(req_idx)
+            rows = _to_device(last, self.device)
+            store = [mtp.store_index(r.table_idx, 0) for r in batch.padded_reqs]
+            plan = MtpPlan(
+                store_idx=_to_device(store, self.device),
+                draft_rows=rows,
+                sampled_rows=_to_device(sampled_rows, self.device),
+                sampled_src_rows=_to_device(sampled_src_rows, self.device),
+            )
+            # each row's next token, read in _forward once the token pool holds this chunk
+            plan.next_at = (input_mapping[0], input_mapping[1] + 1)
+        return plan
 
     def _drain_verify(self, batch: Batch, output, reply: List[DetokenizeMsg], new_finished_reqs: Set[Req]) -> int:
         """Commit each request's accepted tokens, return the slots its rejected rows took, then the target state; returns the tokens committed."""
@@ -510,8 +752,9 @@ class Scheduler(SchedulerIOMixin):
         return msg, len(committed)
 
     def _match_stop_str(self, req: Req) -> str | None:
-        """First stop string present in this request's generated tail, else None. Decodes
-        only a short suffix (bounded by the longest stop string's char length, so a stop of
+        """Match a stop in this request's generated tail; earliest-position selection is opt-in.
+
+        Decodes only a short suffix (bounded by the longest stop string's char length, so a stop of
         N chars spans at most N tokens) to keep the per-step cost small."""
         stop_strs = req.sampling_params.stop_strs
         prompt_len = req.max_device_len - req.output_len
@@ -520,10 +763,19 @@ class Scheduler(SchedulerIOMixin):
         max_chars = max(len(s) for s in stop_strs)
         tail_start = max(prompt_len, len(req.input_ids) - (max_chars + 1))
         tail = self.tokenizer.decode(req.input_ids[tail_start:].tolist())
-        for s in stop_strs:
-            if s in tail:
-                return s
-        return None
+        if not ENV.EARLIEST_STOP_MATCH:
+            for stop in stop_strs:
+                if stop in tail:
+                    return stop
+            return None
+        matched_stop = None
+        matched_at = len(tail) + 1
+        for stop in stop_strs:
+            match_at = tail.find(stop)
+            if 0 <= match_at < matched_at:
+                matched_at = match_at
+                matched_stop = stop
+        return matched_stop
 
     def _kv_usage_pages(self) -> Tuple[int, int]:
         """(used_pages, total_pages) of the KV page pool.
@@ -924,8 +1176,10 @@ class Scheduler(SchedulerIOMixin):
             # Free each decoding request's now-out-of-window SWA slots BEFORE the alloc below,
             # so they can back the new token -- this is what bounds the per-request swa
             # footprint during decode. (no-op unless the model is SWA / paged swa pool.)
-            self.cache_manager.maybe_free_swa_out_of_window(batch.reqs)
-            for req in batch.reqs:
+            # an in-tree MTP verify (batch.spec) lists VerifyRow rows; its requests advance once each
+            reqs = batch.spec.reqs if batch.spec is not None else batch.reqs
+            self.cache_manager.maybe_free_swa_out_of_window(reqs)
+            for req in reqs:
                 req.decode_batch_idx += 1
         else:
             # Prefill sibling of the decode driver: free out-of-window swa BEFORE allocating
@@ -958,6 +1212,8 @@ class Scheduler(SchedulerIOMixin):
             # This batch's padded per-row page-table rows. Backends that snapshot the table for
             # a captured replay (DSV4) read them in prepare_metadata / prepare_for_replay.
             batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
+        if batch.capture_hidden:
+            batch.mtp_plan = self._mtp_plan(batch, input_mapping)
         self.engine.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
@@ -992,6 +1248,8 @@ class Scheduler(SchedulerIOMixin):
             return None
         dflash = getattr(self, "_dflash", None)
         if getattr(self, "_mtp", None) is not None or dflash is not None:
+            batch = self._stage_speculation(batch)
+            batch.capture_hidden = True
             if dflash is not None:
                 batch.dflash_layer_ids = dflash.target_layers
         forward_input = self._prepare_batch(batch)
@@ -1023,7 +1281,28 @@ class Scheduler(SchedulerIOMixin):
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
+        if batch.spec is not None:
+            if self.toolcall_anchor_id is not None:
+                # Verify batches expose wrappers in batch.reqs; snapshot the real requests before
+                # any step kernels so the GDN state at the tool-call anchor remains cacheable.
+                self.cache_manager.snapshot_toolcall_anchor(batch.spec.reqs)
+            # drafts 2..k land in the token pool before the verify reads its rows
+            chain = self.engine.draft_chain(batch, self.token_pool)
+            if tracks_confidence():
+                k = 1 if chain is None else 1 + chain.shape[1]
+                if k < batch.spec.k:
+                    sample_args, input_mapping, output_mapping = self._truncate_verify(
+                        batch, sample_args, input_mapping, output_mapping, k
+                    )
+            batch.input_ids = self.token_pool[input_mapping]
+            forward_output = self.engine.forward_batch(batch, sample_args, chain)
+            self.decode_manager.filter_reqs(batch.spec.reqs)
+            return forward_output
         batch.input_ids = self.token_pool[input_mapping]
+        plan = batch.mtp_plan
+        if plan is not None and plan.next_at is not None:
+            rows, pos = plan.next_at
+            plan.next_ids = self.token_pool[rows, pos.clamp(max=self.token_pool.shape[1] - 1)]
         if self.toolcall_anchor_id is not None and not batch.is_prefill:
             self.cache_manager.snapshot_toolcall_anchor(batch.reqs)
         if batch.phase == "verify":
@@ -1032,6 +1311,9 @@ class Scheduler(SchedulerIOMixin):
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
+def _to_device(values: List[int], device: torch.device) -> torch.Tensor:
+    pin = torch.device(device).type == "cuda"
+    return torch.tensor(values, dtype=torch.int64, pin_memory=pin).to(device, non_blocking=True)
 
 
 def _make_mrope_positions(batch: Batch, device: torch.device) -> torch.Tensor:

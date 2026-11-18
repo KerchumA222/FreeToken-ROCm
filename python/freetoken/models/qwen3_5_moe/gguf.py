@@ -52,6 +52,8 @@ _TOP_LEAVES: dict[str, tuple[str, ...]] = {
     "lm_head": ("output",),
 }
 _LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
+_NEXTN_RE = re.compile(r"^blk\.(\d+)\.nextn\.eh_proj\.weight$")
+_MTP_PREFIX = "mtp."
 # the MTP draft's layer reads the block after the trunk: the same leaves under mtp.layers.0
 _MTP_LAYER_RE = re.compile(r"^mtp\.layers\.0\.(.+)$")
 
@@ -80,6 +82,23 @@ def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
     if m is not None:
         nextn = _nextn_blk(tensors)
         return () if nextn is None else _block_tensors(nextn, m.group(1), tensors)
+    # the in-tree nextn draft head (Qwen3_5MTPHead, speculative/mtp.py): mtp.eh_proj, mtp.layer.*, borrowed heads
+    if name in ("mtp.embed_tokens", "mtp.shared_head_head"):
+        n = nextn_block(tensors)
+        if n is None:
+            return ()
+        leaf = "embed_tokens" if name == "mtp.embed_tokens" else "shared_head_head"
+        return (f"blk.{n}.nextn.{leaf}",)
+    if name.startswith(_MTP_PREFIX):
+        n = nextn_block(tensors)
+        if n is None:
+            return ()
+        rest = name[len(_MTP_PREFIX):]
+        if rest == "eh_proj":
+            return (f"blk.{n}.nextn.eh_proj",)
+        if not rest.startswith("layer."):
+            return ()
+        return _block_tensors(f"blk.{n}", rest[len("layer."):], tensors)
     m = _LAYER_RE.match(name)
     if m is None:
         return ()
@@ -229,7 +248,9 @@ def iter_gguf_weights(
     include_non_moe: bool,
     include_vision: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """The dense state dict from the GGUF; the routed experts load as offload banks (``freetoken.models.gguf.experts``)."""
+    """The dense state dict from the GGUF; the routed experts load as offload banks (``freetoken.models.gguf.experts``).
+
+    A ``nextn`` (MTP) block after the decoder is skipped here; ``iter_gguf_mtp_weights`` loads it when a draft head asks."""
     if not include_non_moe:
         return
     from freetoken.utils import cached_load_hf_config
@@ -250,14 +271,76 @@ def iter_gguf_weights(
     if not config.tie_word_embeddings:
         yield from fused("lm_head", [t("output")], [matrix(t("output"))], hidden)
     yield "model.norm.weight", norm("output_norm")
-
     for layer in range(config.num_layers):
         yield from _iter_block(t, norm, f"blk.{layer}", f"model.layers.{layer}", config, layer)
 
     if vision:
         yield from iter_mmproj_weights(find_mmproj(model_path))
+
+
+def nextn_block(tensors) -> int | None:
+    """Index of the first ``nextn`` (MTP draft) block a GGUF carries, from its tensor names; None without one."""
+    blocks = [int(m.group(1)) for name in tensors if (m := _NEXTN_RE.match(name))]
+    return min(blocks) if blocks else None
+
+
+def iter_gguf_mtp_token_weights(
+    model_path: str, prefix: str = "mtp", config: ModelConfig | None = None
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield optional nextn embedding/output weights; omitted tensors borrow the target module."""
+    from freetoken.utils import cached_load_hf_config
+
+    if config is None:
+        config = parse_gguf_config(cached_load_hf_config(model_path))
+    index = gguf_tensor_index(model_path)
+    n = nextn_block(index)
+    if n is None:
+        raise ValueError(f"{model_path}: no nextn (MTP draft) block")
+    for leaf, module in (
+        ("embed_tokens", "embed_tokens"),
+        ("shared_head_head", "shared_head_head"),
+    ):
+        info = index.get(f"blk.{n}.nextn.{leaf}.weight")
+        if info is not None:
+            yield from fused(
+                f"{prefix}.{module}", [info], [matrix(info)], config.hidden_size
+            )
+
+
+def iter_gguf_mtp_weights(model_path: str, prefix: str = "mtp", config: ModelConfig | None = None) -> Iterator[tuple[str, torch.Tensor]]:
+    """The ``nextn`` draft block's dense tensors under ``prefix`` (``Qwen3_5MTPHead``'s naming), in the same packed form as the decoder's.
+
+    The block is always full attention; its routed experts load with ``load_gguf_expert_banks(path, 1, first_layer=nextn_block(...))``.
+    A head that borrows the target's embedding and lm_head (no ``nextn.embed_tokens`` / ``nextn.shared_head_head``) gets neither here."""
+    from freetoken.utils import cached_load_hf_config
+
     if config is None:  # a draft-head-only file is read with the target's config instead
         config = parse_gguf_config(cached_load_hf_config(model_path))
+    index = gguf_tensor_index(model_path)
+    n = nextn_block(index)
+    if n is None:
+        raise ValueError(f"{model_path}: no nextn (MTP draft) block")
+    blk = f"blk.{n}"
+    # the head's own norms are GemmaRMSNorm (scale by the stored w + 1); its decoder block's take the -1 in _iter_layer
+    for norm in ("enorm", "hnorm", "shared_head_norm"):
+        yield f"{prefix}.{norm}.weight", float_tensor(index[f"{blk}.nextn.{norm}.weight"])
+    eh = index[f"{blk}.nextn.eh_proj.weight"]
+    yield from fused(f"{prefix}.eh_proj", [eh], [matrix(eh)], 2 * config.hidden_size)
+    yield from _iter_layer(index, config, blk, f"{prefix}.layer", linear=False)
+
+
+def _iter_layer(index: dict[str, GgufTensorInfo], config: ModelConfig, blk: str, pre: str, linear: bool) -> Iterator[tuple[str, torch.Tensor]]:
+    """One decoder block's dense tensors (``blk.N`` in the file, ``pre`` in the model) for the in-tree MTP head; ``linear`` picks the attention kind."""
+
+    def t(name: str) -> GgufTensorInfo:
+        return index[name if name in index else f"{name}.weight"]
+
+    def norm(name: str) -> torch.Tensor:
+        # the file stores the zero-centred weight + 1; the block's GemmaPlusOne norms add the 1 back in fp32
+        return float_tensor(t(name)).float() - 1.0
+
+    layer_id = next(i for i in range(config.num_layers) if config.is_linear_layer(i) == linear)
+    yield from _iter_block(t, norm, blk, pre, config, layer_id)
 
 
 # ----------------------------------------------------------------------------------------------

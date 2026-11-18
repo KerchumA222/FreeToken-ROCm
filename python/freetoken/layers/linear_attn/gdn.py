@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
 from freetoken.distributed import ShardPart, ShardSpec, get_parallel
+from freetoken.env import ENV
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
 from freetoken.layers import BaseOP, GatedRMSNorm, LinearRowParallel
 from freetoken.layers.linear import _LinearTPImpl
@@ -191,6 +192,8 @@ class GatedDeltaNet(BaseOP):
         decode kernels exactly as a plain decode step would run it. The state after each of the first
         ``k`` steps is copied to that step's snapshot slots, so a partial accept restores it."""
         B = spec.num_reqs
+        if ENV.GDN_FUSED_VERIFY and B == 1 and spec.step is None and spec.k >= 1:
+            return self._verify_fused(conv_in, a, b, pool, li, fla, spec, dtype)
         steps = range(spec.k + 1) if spec.step is None else (spec.step,)
         cu = fla.cu_seqlens[: B + 1]
         rec, conv = pool.recurrent_states[li], pool.conv_states[li]
@@ -204,6 +207,21 @@ class GatedDeltaNet(BaseOP):
                 rec.index_copy_(0, dst, rec.index_select(0, idx))
                 conv.index_copy_(0, dst, conv.index_select(0, idx))
         return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+
+    def _verify_fused(self, conv_in, a, b, pool, li, fla, spec, dtype) -> torch.Tensor:
+        """``_verify`` for one request (FREETOKEN_GDN_FUSED_VERIFY): its ``k + 1`` rows through one conv
+        update, the recurrence over rows ``0..k-1`` in one kernel that writes the state after each row
+        straight into the snapshot slots (``spec_slot(0..k-1)``, contiguous for request 0), then row ``k``
+        as a decode step. The conv snapshots are the window before the verify shifted by ``s + 1`` rows."""
+        from freetoken.kernel.fla import fused_sigmoid_gating_delta_rule_update
+
+        k = spec.k
+        rows = k + 1
+        idx = fla.cache_indices[:1]
+        rec, conv = pool.recurrent_states[li], pool.conv_states[li]
+        base = pool.spec_slot(0)
+        state_len = self._conv_weight().shape[-1] - 1
+        prior = conv.index_select(0, idx)[..., :state_len]  # the window before this verify (the kernel keeps it first)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         ctx = get_global_ctx()

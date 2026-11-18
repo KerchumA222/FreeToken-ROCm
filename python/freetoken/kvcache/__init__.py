@@ -157,11 +157,20 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         device=device,
         dtype=dtype,
         num_req_slots=config.max_running_req + 1,  # + 1 for the dummy request row
-        num_speculative_tokens=getattr(config, "decode_rows_per_req", 1) - 1,
+        kv_cache_dtype=getattr(config, "kv_cache_dtype", "auto"),
+        # rows a verify may reject: the in-tree drafter's depth or freetoken.spec's rows per request
+        num_speculative_tokens=max(_speculative_tokens(config), getattr(config, "decode_rows_per_req", 1) - 1),
         kv_format=getattr(config, "kv_format", NONE),
         num_state_rows=num_state_rows,
         qsa_index_fp8=getattr(config, "indexer_kv_dtype", "auto") == "fp8",
     )
+
+
+def _speculative_tokens(config) -> int:
+    """Draft rows a verify step adds to one request's forward (0 without speculation)."""
+    if getattr(config, "speculative_algorithm", None) is None:
+        return 0
+    return int(config.speculative_num_draft_tokens)
 
 
 def create_kvcache_pool(

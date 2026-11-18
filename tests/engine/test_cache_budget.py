@@ -599,3 +599,43 @@ def test_moe_pool_flags_and_decode_batch_clamp():
     )
     _clamp_decode_batch_to_pools(config, [12, 16, 9])
     assert (config.max_running_req, config.cuda_graph_max_bs, config.cuda_graph_bs) == (1, 1, [1])
+
+    # an MTP verify step routes 1 + drafts tokens per request into at most 3/5 of the smallest pool: a smaller pool lowers the
+    # draft depth, and a pool that cannot hold one plain step is an error, not a batch of 0
+    def mtp(drafts):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(num_experts=32, num_experts_per_tok=4),
+            max_running_req=1, cuda_graph_max_bs=None, cuda_graph_bs=None, speculative_num_draft_tokens=drafts,
+        )
+
+    config = mtp(2)
+    _clamp_decode_batch_to_pools(config, [20, 32], rows_per_req=3)
+    assert (config.max_running_req, config.speculative_num_draft_tokens) == (1, 2)
+    config = mtp(2)
+    _clamp_decode_batch_to_pools(config, [12, 32], rows_per_req=3)
+    assert (config.max_running_req, config.speculative_num_draft_tokens) == (1, 0)
+    with pytest.raises(ValueError, match="smallest MoE slot pool has 3 slots"):
+        _clamp_decode_batch_to_pools(mtp(2), [3, 32], rows_per_req=3)
+
+
+def test_moe_pool_minimum_covers_an_mtp_step():
+    from freetoken.engine.engine import _decode_rows_per_req
+    from freetoken.moe.pool_policy import make_pools, split_slots
+
+    # a one-layer pool beside a ten-layer pool still gets a full MTP step (top_k 8 x 4 rows), not its equal share
+    pools = make_pools([list(range(10)), [10]], num_experts=256, min_num_slots=8 * 4, slot_limit=None)
+    assert split_slots(300, pools) == [268, 32]
+    plain = SimpleNamespace(speculative_algorithm=None, speculative_num_draft_tokens=3, decode_rows_per_req=1)
+    mtp = SimpleNamespace(speculative_algorithm="mtp", speculative_num_draft_tokens=3, decode_rows_per_req=1)
+    assert (_decode_rows_per_req(plain), _decode_rows_per_req(mtp)) == (1, 4)
+
+    # Flash-Next: a one-layer pool beside a 47-layer pool, top_k 10, depth 3; its equal share (62 slots) is below what the
+    # decode clamp lets a 40-expert verify use, which would lower the draft depth
+    from freetoken.engine.engine import Engine, _clamp_decode_batch_to_pools
+
+    model_config = SimpleNamespace(num_experts=256, num_experts_per_tok=10)
+    stub = SimpleNamespace(config=SimpleNamespace(model_config=model_config), _moe_pool_groups=[list(range(47)), [47]], _moe_slot_limit=None)
+    sizes = split_slots(3000, Engine._moe_pools(stub, 4, verify=True))
+    config = SimpleNamespace(model_config=model_config, max_running_req=1, cuda_graph_max_bs=None, cuda_graph_bs=None, speculative_num_draft_tokens=3)
+    _clamp_decode_batch_to_pools(config, sizes, rows_per_req=4)
+    assert config.speculative_num_draft_tokens == 3
