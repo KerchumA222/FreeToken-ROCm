@@ -53,6 +53,56 @@ candidates).
 
 Also: hard-linking a shard changes its ctime, which is part of the durable-prefix fingerprint (see `pi-prefix-warm.md`).
 
+## The full model at Q2_0
+
+`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` Q2_0 (2.40 bpw; every routed expert Q2_0, dense tensors mostly Q3_K / Q4_K /
+IQ4_XS instead of IQ3_S's Q6_K; shard 2 symlinked to the Coder's, byte-identical). Experts 31.6 GiB, 18,858 of 24,576 in the host pool.
+Same six requests, plus 44 QA questions (route_skip_eval's 20 and dsv41_qa's 24, greedy, thinking off), one server start each:
+
+| model | long-request tok/s | QA |
+|---|---:|---:|
+| Coder (live) | 49.6 | 43/44 |
+| full Q2_0 | 46.1 | 43/44 |
+| full Q2_0, Coder experts preferred (margin 1.5) | 46.6 | 43/44 |
+| full IQ3_S | 38.9 | 42/44 |
+
+The full model at Q2_0 runs at 93% of the Coder's speed with all 512 experts; on this QA set it loses nothing, but the set is coarse
+(every arm misses spelling "necessary" backwards). The model card puts Q2_0 about 4 points below IQ3_S on AIME25 / GPQA / LiveCodeBench.
+
+## A Q2_0 Coder, sliced from the full Q2_0 build
+
+`benchmarks/slice_coder_experts.py` cuts shard 1 of the full Q2_0 build down to the Coder's 256 experts per layer
+(`flash-next-coder-experts.json`): the three `ffn_*_exps` tensors and the router `ffn_gate_inp`. Every other tensor is copied byte for
+byte, including Q2_0's dense weights, and only `expert_count` and `general.name` change. Shard 2 is the same symlink. The output is 19.2 GiB;
+all 48 routers are bit-identical to the Coder's, so the expert order matches. Experts are 15.8 GiB on disk, and the whole expert set sits in one
+host pool of 16.5 GiB pinned, against 24.7 GiB for the Coder.
+
+| model | long-request tok/s (six requests) | QA |
+|---|---:|---:|
+| Coder (IQ3_S-class experts), skip 0.12 | 49.6 (44.7-54.8) | 43/44 |
+| Q2_0 Coder, skip 0.12 | 52.8 (46.1-64.0) | 43/44 |
+| Q2_0 Coder, no skip | 43.8 (39.7-49.3) | 43/44 |
+
+About 6% faster than the Coder, within the request-to-request noise; route skip still matters because the GPU expert cache, not the
+host, is the limit. The QA set is coarse (every arm still misses "necessary" backwards).
+
+### The Q2_0 Coder on the backend upgrade task
+
+Same agent task as `route-skip.md` ("A long agent task"), from the same starting commit, in a worktree of the backend repo, served by
+`fn-lan-serve.sh` with skip 0.12 and the Q2_0 Coder. .NET 11 is now released, so the target differs from the earlier runs (which moved to
+.NET 10), and the prompt now says SDKs 10.0.x and 11.0.x are installed. One run, six-hour cap:
+
+| run | wall time | tool calls | thinking (chars) | output tokens | gen tok/s (median) | clean-clone check |
+|---|---|---|---|---|---|---|
+| Q2_0 Coder, skip 0.12 | 67.9 min | 206 | 186k | 76k | 55.8 | build 0 errors, 250/250 |
+
+The server's generation speed is 55.8 tok/s against 38-39 for the IQ3_S Coder at skip 0.12 in the earlier runs (older build and serve
+script, so not a clean A/B). The run is longer, but the task is bigger: a major-version jump across Aspire (10.2 to 17.0), EF Core and
+FastEndpoints. Left outdated: the Keycloak packages (preview, not found at the sources), EF Core on 11.0.0-rc.3 (the Npgsql adapter pins
+that exact core version, so stable 11.0.0 does not resolve), and Renci.SshNet. Changes worth review that the tests do not cover: the
+AppHost drops `Aspire.AppHost.Sdk` and its project references for `AddDotnetProject(name, path)`, and the source generator moves to
+netstandard2.0 on Roslyn 5.12 (fine on the 11 SDK; the 10 SDK would hit CS9057).
+
 ## Prefill, MTP acceptance, the hybrid, and MTP depth 4
 
 Hybrid = the Coder's dense and shared-expert weights with the Q2_0 routed experts (`slice_coder_experts.py --experts-from`, 20.0 GiB).
