@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 import torch
@@ -18,6 +19,9 @@ class GgmlLinearKernel(LinearKernel):
 
     def unusable_reason(self, cfg: LinearConfig) -> str | None:
         return None
+
+    def finalize(self, layer: Any) -> None:
+        requantize_segments(layer)
 
     def apply(self, layer: Any, x: torch.Tensor, xq: torch.Tensor | None = None) -> torch.Tensor:
         from freetoken.kernel import ggml
@@ -42,6 +46,54 @@ class GgmlLinearKernel(LinearKernel):
         if layer.bias is not None:
             y = y + layer.bias
         return y.reshape(*x.shape[:-1], y.shape[-1])
+
+
+REQUANT_ENV = "FT_GGUF_REQUANT"
+
+
+@functools.cache
+def _requant_plan() -> tuple[dict[int, int], float, bool]:
+    """``FT_GGUF_REQUANT=q6_k:iq4_nl[,q5_k:iq4_nl]``: serve packed linears of the first format from a copy in the second, made at
+    load and kept on disk (layers/quantization/requant.py). ``FT_GGUF_REQUANT_MIN_MB`` (default 4) leaves small matrices alone,
+    where the launch and not the bytes sets the time; ``FT_GGUF_REQUANT_HEAD=1`` includes the output head, off by default."""
+    import os
+
+    from ..ggml_types import gguf
+    from ..requant import FORMATS
+
+    plan = {}
+    for pair in filter(None, os.environ.get(REQUANT_ENV, "").split(",")):
+        src, _, dst = pair.partition(":")
+        if dst not in FORMATS:
+            raise ValueError(f"{REQUANT_ENV}: unknown target format {dst!r}; one of {sorted(FORMATS)}")
+        plan[int(gguf.GGMLQuantizationType[src.upper()])] = FORMATS[dst]
+    return plan, float(os.environ.get("FT_GGUF_REQUANT_MIN_MB", "4")), os.environ.get("FT_GGUF_REQUANT_HEAD", "0") == "1"
+
+
+def requantize_segments(layer: Any) -> int:
+    """Replace ``layer``'s packed segments named by ``FT_GGUF_REQUANT`` with requantized copies; returns how many changed."""
+    plan, min_mb, with_head = _requant_plan()
+    segs = getattr(layer, "_ggml_segments", None)
+    if not plan or segs is None or getattr(layer, "tied_embedding", None) is not None:
+        return 0
+    if not with_head and type(layer).__name__ == "ParallelLMHead":
+        return 0
+    import dataclasses
+
+    from ..requant import cached_requantize
+
+    k, changed = int(layer.quant_method.cfg.in_features), 0
+    for i, s in enumerate(segs):
+        w = getattr(layer, segment_param(i))
+        dst = plan.get(int(s.ggml_type))
+        if dst is None or not w.is_cuda or s.rows * w.shape[1] < min_mb * 1e6:
+            continue
+        setattr(layer, segment_param(i), cached_requantize(w[: s.rows], int(s.ggml_type), k, dst))
+        segs[i] = dataclasses.replace(s, ggml_type=dst)
+        changed += 1
+    return changed
+
+
 def apply_shared(layers: list[Any], x: torch.Tensor) -> list[torch.Tensor]:
     """The outputs of linears that all read ``x``. When two or more are GGUF layers that run the vector kernel at this row count, ``x``
     is quantized to q8_1 once for them instead of once each: in a captured graph every launch is also a few microseconds of dispatch gap."""

@@ -48,7 +48,7 @@ _PW = {"add": 2, "sub": 2, "mul": 2, "div": 2, "minimum": 2, "maximum": 2,
        "gelu": 1, "gelu_tanh": 1, "tanh": 1, "sqrt": 1, "abs": 1, "log": 1}
 DTYPES = ("f32", "f16", "bf16")
 # Fractional bits of an accumulating scatter. Up to 24 the accumulator is INT32 (sums below 2**(31 - bits)); above, INT64. The
-# default keeps every bit of an fp32 contribution down to 2**-32 and cannot overflow on anything a half-precision model produces.
+# default rounds contributions to 2**-32. Callers must keep each scaled contribution and all partial sums in signed range.
 ACCUMULATE_BITS = int(os.environ.get("FT_FUSION_ACCUMULATE_BITS", "32"))
 INDEX_DTYPES = ("i32", "i64")  # integer inputs (gather and scatter indices) and top-k index outputs
 WEIGHT_BYTES = {"q8_0": 34, "q4_0": 18, "q4_1": 20, "q5_0": 22, "q5_1": 24, "iq4_nl": 18}

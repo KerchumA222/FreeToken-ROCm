@@ -767,7 +767,7 @@ class _KernelWriter:
         name = self.plan.buffers[n.id]
         if n.op == "scatter" and n.attr.get("accumulate") is not None:
             # Rows that share an index sum. Float atomics would make the result depend on which program got there first, so each
-            # contribution is rounded to fixed point and added with INT32 atomics into a scratch accumulator laid out like the
+            # contribution is rounded to fixed point and added with integer atomics into a scratch accumulator laid out like the
             # state; the runtime adds the accumulator to the state once, in a second launch, and clears it.
             acc = f"{name}{ACC_SUFFIX}"
             self.params[acc] = n

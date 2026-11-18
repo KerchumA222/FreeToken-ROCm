@@ -247,6 +247,7 @@ class MtpDrafter:
         spec, shadow_path = os.environ.get("FT_MTP_DRAFT_HEAD"), os.environ.get("FT_MTP_DRAFT_SHADOW")
         if not spec and not shadow_path:
             return None, None
+        from .draft_head import DraftHead, DraftShadow, head_weight, load_rank
     def _draft(self, out: torch.Tensor, with_conf: bool) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The head's greedy draft at each row and, when asked, its softmax probability at temperature 1."""
         if self.draft_head is not None and not with_conf and self.draft_shadow is None:

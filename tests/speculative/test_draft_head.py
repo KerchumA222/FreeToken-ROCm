@@ -114,7 +114,7 @@ def test_bulk_learning_handles_duplicates_and_evicted_tokens(device):
 
 
 def test_requantized_head_is_cached_on_disk_and_keyed_by_content(tmp_path, monkeypatch):
-    import freetoken.speculative.draft_head as dh
+    import freetoken.layers.quantization.requant as dh
 
     monkeypatch.setenv(dh.CACHE_ENV, str(tmp_path))
     calls = []
