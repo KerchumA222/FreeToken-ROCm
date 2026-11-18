@@ -1,3 +1,57 @@
+# Flash-Next: the full 512-expert model, the Coder's kept experts, and routing toward them
+
+RX 6800, MTP depth 3, route skip 0.12, the live LAN configuration. Full model: `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` IQ3_S
+(3.50 bpw, 83.6 GB; the second shard is byte-identical to the Coder's and hard-linked). Coder: the live `IQ1_M` file.
+
+## What the Coder is
+
+The two repos' tensor-allocation files assign the same quant type to every tensor (same type counts, no tensor differs), so the Coder is
+the IQ3_S build with 256 of each layer's 512 experts removed; "1.89 bpw" is its file size over the unpruned parameter count. The kept
+experts are exactly recoverable: all 12,288 BF16 router rows of the Coder (256 x 48) are bit-identical to rows of the full model's
+router, with no duplicates. The list is `flash-next-coder-experts.json` (expert ids 0-511 per layer; only about half of each layer's
+kept ids are below 256).
+
+## Speed
+
+Full model against the Coder, same six requests (two coding prompts and a B-tree prompt at temperature 0 and 0.7, 400 tokens, low
+effort): Coder 47.9-53.3 greedy / 45.3-48.3 sampled tok/s; full IQ3_S unbiased 38-40 / 34-39. 46.8 GiB of experts against 23.4: 12,261 of
+24,576 fit the host pool, the rest are read from disk.
+
+## Routing toward the Coder's experts
+
+`FT_ROUTE_PREFER_MAP=<json>` + `FT_ROUTE_BIAS_PREFER=<margin>` add the margin to the router's selection scores of the listed experts
+(weights stay unbiased; decode-sized batches; `FT_ROUTE_BIAS_PREFER_PREFILL` for larger). `FT_ROUTE_PREFER_STATS=1` adds the share of
+selected routes outside the set to the `FT_MOE_STATS_EVERY` line. The host pool is sized to hold the favoured experts first and prewarmed
+with them.
+
+| margin | decode routes outside the Coder's experts | long-request tok/s (counters off) |
+|---:|---:|---:|
+| 0 (full model) | 22.9% | 39.6 |
+| 0.75 | 8.0% | 38.9 |
+| 1.5 | 2.2% | 41.0 |
+| 3 | 0.04% | |
+| 100 (Coder-only routing) | 0% | 40.6 |
+
+So about a quarter of the full model's decode routes on coding prompts go to experts the Coder dropped, and a margin of 1.5 removes
+most of them. Speed does not follow the margin (37-41 tok/s at every setting) even though host-pool disk reads fall from 262 to 16
+per 40 steps: the full model with Coder-only routing is still about 16% slower than the Coder.
+
+## Where the time goes
+
+Profiled decode steps (6 steps, eager): GPU kernel work other than the admission wait is the same as the Coder's (about 43 ms). In the
+full model the disk tier's admission op (`BatchStreamOp`) waited 17-20 ms a step before two fixes and 1.6 ms after (Coder 0.8 ms);
+step wall time at margin 100 is then 62.2 ms against the Coder's 59.5. The serving gap is larger than that profile shows; it is not
+explained yet (acceptance, GPU-cache behaviour and the extra `fast_index_copy_multi` bytes at 141 against 115 us a call are
+candidates).
+
+## Two bugs found on the way
+
+- Host pools are per quant layout and sized by an equal share of bytes per layer, so with the full model a pool of wide experts could not
+  hold its layers' favoured experts. `split_host_capacity(..., wanted=)` now fills the wanted counts first.
+- `prewarm` let the first layer of a shared pool claim every free slot, so later layers started empty (it affects any multi-layer pool;
+  the Coder's pool had exactly enough slots for it not to show). Each layer now takes an equal share.
+
+Also: hard-linking a shard changes its ctime, which is part of the durable-prefix fingerprint (see `pi-prefix-warm.md`).
 
 ## Prefill, MTP acceptance, the hybrid, and MTP depth 4
 
