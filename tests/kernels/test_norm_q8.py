@@ -17,7 +17,11 @@ def test_rmsnorm_q8_matches_norm_then_quantize(m, h):
     w = (torch.randn(h, device="cuda") * 0.1 + 1).half()
     want_y = rmsnorm(x, w, 1e-6, out=torch.empty(m, h, dtype=torch.float16, device="cuda"))
     want_q = ggml.quantize_q8_1(want_y)
-    y, xq = rmsnorm_q8_1(x, w, 1e-6, torch.float16)
+    # sentinel bytes after the output: the kernel must not write past the last row
+    guard = 8192
+    flat = torch.zeros(m * q8_1_row_bytes(h) + guard, dtype=torch.uint8, device="cuda")
+    y, xq = rmsnorm_q8_1(x, w, 1e-6, torch.float16, xq=flat[: m * q8_1_row_bytes(h)].view(m, -1))
+    assert not flat[m * q8_1_row_bytes(h) :].any(), "the kernel wrote past its output"
     assert xq.shape == (m, q8_1_row_bytes(h)) == want_q.shape
     torch.testing.assert_close(y.float(), want_y.float(), atol=1e-3, rtol=1e-3)
     # the quantizer sees the stored fp16 values, so given the same y the blocks must match exactly

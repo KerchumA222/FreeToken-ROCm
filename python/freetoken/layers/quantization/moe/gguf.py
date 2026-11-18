@@ -124,7 +124,10 @@ class GgmlMoEKernel(MoEKernel):
             x = x.float()
         assert not layer.apply_router_weight_on_input, "GGUF experts apply the router weights on the output"
         ids = topk_ids.to(torch.int32)
-        inactive = not is_prefill and cfg.decode_target == "hybrid"  # only hybrid decode hands over -1 routes
+        # decode can hand over -1 routes: hybrid decode's CPU routes, and the routes route skip drops (supports_inactive_slots).
+        # The matrix kernel, which a verify step above mmvq_max_tokens rows reaches, must be told, or it scatters through
+        # an inverse map it never filled for those routes and writes out of bounds.
+        inactive = not is_prefill
         gate_up = view.tensors["gate_up"]
         # a float half runs on the fused MoE's grouped GEMM, with its config for this layer's shape
         config = None

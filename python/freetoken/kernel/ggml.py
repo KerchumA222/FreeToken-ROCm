@@ -152,7 +152,7 @@ def mul_mat_id(
     """Per-route expert GEMM over ``w[E, N, row_bytes]``: returns ``[T, k, N]`` in ``x``'s dtype; ``x`` is ``[T, K]`` (shared by the k routes) or ``[T, k, K]``.
 
     ``scale`` is an fp32 ``[E]`` view (strided is fine) that multiplies each NVFP4 expert's rows; it needs ``T <= mmvq_max_tokens``.
-    ``inactive`` says ``ids`` may hold -1 (hybrid decode's CPU routes): those rows come back zero. Above ``mmvq_max_tokens`` it costs a memset and a zeroing pass, so pass it only then.
+    ``inactive`` says ``ids`` may hold -1 (hybrid decode's CPU routes, route skip's dropped routes): those rows come back zero. Above ``mmvq_max_tokens`` it costs a memset and a zeroing pass; without it a -1 there writes out of bounds.
     """
     t, top_k = ids.shape
     out = torch.empty(t, top_k, w.shape[1], dtype=x.dtype, device=x.device)

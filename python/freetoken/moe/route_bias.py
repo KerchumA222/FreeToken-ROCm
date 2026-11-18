@@ -19,6 +19,11 @@ _HOST_BIAS = float(os.environ.get("FT_ROUTE_BIAS_HOST", "0") or 0)
 _DECODE_MAX_ROWS = 8
 
 
+def active() -> bool:
+    """Whether any of the three biases is set."""
+    return bool(_ROUTE_BIAS or _PREFILL_BIAS or _HOST_BIAS)
+
+
 def selection_bias(experts, num_rows: int, device: torch.device) -> torch.Tensor | None:
     """Return per-expert score offsets for the current layer, or ``None`` when disabled."""
     decode = num_rows <= _DECODE_MAX_ROWS

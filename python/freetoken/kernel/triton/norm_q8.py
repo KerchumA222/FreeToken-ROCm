@@ -45,20 +45,25 @@ def _rmsnorm_q8_kernel(
     d = amax / 127.0
     q = tl.where(amax[:, None] == 0.0, 0.0, libdevice.round(v2 * libdevice.fast_dividef(1.0, d[:, None]))).to(tl.int8)
     blk = tl.arange(0, BLOCK // 32)
+    live = blk < H // 32  # BLOCK is a power of two past H: its extra blocks lie beyond the row
     base = XQ + row * ROW_BYTES + blk * 36
-    tl.store(base.to(tl.pointer_type(tl.float16), bitcast=True), d.to(tl.float16))
-    tl.store((base + 2).to(tl.pointer_type(tl.float16), bitcast=True), total.to(tl.float16))
+    tl.store(base.to(tl.pointer_type(tl.float16), bitcast=True), d.to(tl.float16), mask=live)
+    tl.store((base + 2).to(tl.pointer_type(tl.float16), bitcast=True), total.to(tl.float16), mask=live)
     j = tl.arange(0, 32)
-    tl.store(XQ + row * ROW_BYTES + blk[:, None] * 36 + 4 + j[None, :], q)
+    tl.store(XQ + row * ROW_BYTES + blk[:, None] * 36 + 4 + j[None, :], q, mask=live[:, None])
 
 
-def rmsnorm_q8_1(x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(rmsnorm(x) in out_dtype, its q8_1 blocks)`` for ``x [M, H]`` contiguous; the blocks are ``[M, q8_1_row_bytes(H)]`` uint8."""
+def rmsnorm_q8_1(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype, xq: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(rmsnorm(x) in out_dtype, its q8_1 blocks)`` for ``x [M, H]`` contiguous; the blocks are ``[M, q8_1_row_bytes(H)]`` uint8
+    (``xq`` supplies a zeroed buffer of that shape, for a caller that wants to check the kernel stays inside it)."""
     m, h = x.shape
     assert x.is_contiguous() and h % QK8_1 == 0
     row_bytes = q8_1_row_bytes(h)
     out = torch.empty((m, h), dtype=out_dtype, device=x.device)
-    xq = torch.zeros((m, row_bytes), dtype=torch.uint8, device=x.device)  # the padded tail stays zero
+    if xq is None:
+        xq = torch.zeros((m, row_bytes), dtype=torch.uint8, device=x.device)  # the padded tail stays zero
     block = max(triton.next_power_of_2(h), QK8_1)
     _rmsnorm_q8_kernel[(m,)](out, xq, x, weight, eps, h, row_bytes, block, num_warps=8 if m < 1024 else 4)
     return out, xq

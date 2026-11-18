@@ -325,7 +325,15 @@ class OffloadMoELayer(MoELayer):
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
         if cache.decode_target == "hybrid":
             return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+        from freetoken.moe import route_skip
+
+        planned = route_skip.apply(cache, self.layer_id, topk_ids, topk_weights)
+        if planned is not None:
+            topk_ids, topk_weights, skipped = planned
         cache.ensure_experts(self.layer_id, topk_ids)
+        if planned is not None:
+            # slot 0 times weight 0 for a kernel that reads every slot, as in the hybrid path
+            route_skip.deactivate(topk_ids, skipped, -1 if self.skips_inactive_slots else 0)
         cache.copy_missing()
         if cache._gp is not None:
             cache._gp.issue(self.layer_id)

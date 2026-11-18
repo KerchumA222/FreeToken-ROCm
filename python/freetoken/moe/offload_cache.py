@@ -29,7 +29,7 @@ _FUSED_COPY = os.getenv("FREETOKEN_FUSED_COPY", "1").strip().lower() not in {"0"
 _SMALL_BANK_FEAT_BYTES = 256 * 1024
 
 from freetoken.kernel.fast_index_copy import default_blocks_per_bank
-from freetoken.moe import cache_probe, cache_trace, copy_plan_trace
+from freetoken.moe import cache_probe, cache_trace, copy_plan_trace, route_skip
 from freetoken.utils import init_logger
 
 if TYPE_CHECKING:
@@ -321,6 +321,8 @@ class OffloadMoeCache:
         self.lru_stats = torch.zeros(
             (self.num_layers, N_STATS), dtype=torch.int64, device=self.device
         )
+        # routes dropped / seen by FT_ROUTE_SKIP, then restored / tail-dropped by its window rules, accumulated on-device like lru_stats
+        self.skip_counts = torch.zeros(4, dtype=torch.int32, device=self.device)
         # (missing, fetched, active, calls), then the same per layer
         stat_buf = torch.zeros(4 * (self.num_layers + 1), dtype=torch.int64, device=self.device)
         self.hybrid_stats = (stat_buf[:4], stat_buf[4:])
@@ -1382,6 +1384,12 @@ class OffloadMoeCache:
                 ps, ph, pw = self._tier_prefetch_seen
                 line += f", prefetch {s - ps} started / {h - ph} used / {w - pw} wasted"
                 self._tier_prefetch_seen = (s, h, w)
+        if route_skip.enabled():
+            dropped, seen = route_skip.take_stats(self)
+            line += f", route skip dropped {dropped}/{seen} routes ({dropped / max(seen, 1):.3f})"
+            window = route_skip.take_window_stats(self)
+            if window is not None:
+                line += f", window restored {window[0]}, tail-dropped {window[1]}"
         if self._gp is not None:
             installed, hits, absent, calls = self._gp.stats.tolist()
             line += f", gpu prefetch per layer-call: {installed / max(calls, 1):.2f} installed, {hits / max(calls, 1):.2f} already cached, {absent / max(calls, 1):.2f} not in the host pool"
