@@ -41,6 +41,15 @@ Launch recipe: `benchmarks/run_dsv41_flash.sh`.
 | TurboQuant q/o rotations as one kernel each | `FT_FUSE_TQ_ROTATE` | 29 us tuned (62 us untuned) |
 | indexer position-to-row map as one kernel | `FT_FUSE_INDEXER_ROWS` | within noise alone |
 | all seven, back to back against the first three | | 18.05/18.33 to 19.58/19.95 (+8.7%); kernels 2,423, profiled step 58.0 ms |
+| the sublayer boundary + norm + router as one barrier kernel | `FT_FUSE_BARRIER` | 28.4 to 20.0 us per layer in isolation |
+| a kernel does the graph admission handshake (host thread unchanged) | `FT_ADMIT_KERNEL` | admission nodes per layer 8 to ~3 |
+| the norm also emits the q8_1 blocks for the next GEMVs | `FT_FUSE_NORM_Q8` | one quantize launch less per use |
+| those three together, 15 runs x 2 interleaved against the seven-fusion base | | 19.71 vs 19.81 tok/s (+0.5%, noise); kernels 2,423 to 1,987 |
+
+The last three removed 436 kernels per step (idle gaps 13.2 to 11.5 ms in the profile) but the effect is below what a 15-run A/B can see
+(the two base arms alone differ by 0.66 tok/s), so they stay off by default. Lessons from building them: `libdevice.div_rn` does not exist
+on the HIP backend (use `tl.math.div_rn`), a Triton kernel that covers a row with a power-of-two block must mask its stores to the real row
+(the q8 norm overran its output by 96 blocks and faulted only inside a captured graph), and `pgrep -f` inside an ssh command matches its own shell.
 
 Against no fusion at all that is about +17%. The four newer fusions are each 40-240 kernels, so each is below the noise alone; they show up
 combined.
@@ -56,8 +65,31 @@ together. With all seven fusions on, five runs each:
 | skip 0.25 + bias 0.3/0.3 | 21.3 | 23 |
 | host-aware skip 0.5 + bias 0.3/0.3 (`FT_ROUTE_SKIP_HOST=1`) | 19.5 | 22 |
 
-The "spell necessary backwards" question flips between runs of the same setting (greedy decoding is not repeatable here because routing
-depends on cache state), so one 24-question run cannot judge quality. See the quality section below.
+Greedy decoding is not repeatable here (routing depends on cache state), so one 24-question run cannot judge quality; see the next section.
+
+## Is skip safe? Five QA repeats and the long math set per setting
+
+All seven fusions on, `benchmarks/dsv41_qa.py` x5 and `/tmp/dsv_long_qa.py` (5 competition-style problems, up to 2,500 tokens, thinking on):
+
+| setting | QA scores (of 24) | long math | decode tok/s |
+|---|---|---|---|
+| bias 0.3/0.3 | 24, 24, 24, 24, 24 | 5/5 | 19.0-19.7 |
+| skip 0.25, no bias | 23, 23, 23, 22, 23 | 5/5 | 22.4-25.0 |
+| skip 0.35, no bias | 22, 23, 23, 23, 22 | 5/5 | 24.1-25.5 |
+
+Skip is about +20% faster and costs a small, repeatable loss of exactness on character-level tasks: "spell necessary backwards" is wrong in
+every skip run (an extra c) and right in every bias run, and `print('-'.join(sorted('cab')))` failed in two. The math problems all pass, but
+the reasoning length varies more under skip (758 against 162 tokens on 7^100 mod 13). The end-to-end check is the backend-upgrade agent task
+(bias 1.0 passed it in 87 minutes, 250/250 tests). `FT_ROUTE_SKIP_LAYERS=lo-hi` restricts skip to a layer range, to find which layers cause the loss.
+
+## End-to-end: the backend upgrade task with skip 0.25 (2026-11-09)
+
+Same task, harness and server settings as the bias 1.0 run that passed (87 minutes, 250/250), now with all seven fusions, `FT_ROUTE_SKIP=0.25`, no bias,
+128k context, `--memory-ratio 0.85`. Generation ran 16-21 tok/s with 49-52% of routes dropped. **The run hit its 3-hour cap (exit 124) without committing**: 173 turns,
+143 tool calls, 92 of them before the first edit (53 `WebFetch` calls of NuGet metadata pages, each routed through the local model). At the cap it had edited 10 files
+but had never built, and the working tree does not build: it moved Microsoft.CodeAnalysis.CSharp to 5.9.0, which the source generator cannot load (CS9057), the same trap
+the passing runs found by building and pinned at 5.0.0. One run cannot attribute this to skip (run-to-run spread on this task is about 2x, and the long research phase is a
+trajectory choice), but it matches the slow, no-commit trajectory of skip 0.25 on Flash-Next, so skip 0.25 is not adopted for agent use without a bias-0.3 control run on the same harness.
 
 ## The host side: why the GPU idled 1.7 ms between steps
 

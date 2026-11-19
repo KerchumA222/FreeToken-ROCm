@@ -115,3 +115,30 @@ requests; no untuned kernels at any depth now):
 Four more drafts add 0.28 tokens a step and 30 ms (estimated beforehand at about 74 ms from the depth-4 profile's per-row costs:
 3.8 ms of ggml vector kernels, 0.4 ms of attention and about 1 ms of chained draft step per added row). The tile padding is a
 minor part of a deeper verify's cost; the per-row work and the falling chance that every earlier draft held are the rest.
+
+### Route skip on the hybrid (2026-11-19)
+
+The live server moved to the hybrid (Coder dense weights + Q2_0 experts, grouped MoE GEMV, MTP depth 3) with skip 0.12 kept from
+the IQ1_M Coder. Its experts are about two thirds the size, so more of them fit in the GPU cache (16% miss rate with no skip), and
+the skip ratio was swept again. Each arm is a fresh `fn-lan-serve.sh` server (durable prefixes off). Speed is
+`route_skip_eval.py` (three code prompts, 320 tokens, one warmup and three timed passes, at T=0 and T=0.7); miss rate and dropped
+routes come from a second server with `FT_MOE_STATS_EVERY=40`, which is not used for speed. Fidelity is `route_skip_fidelity.py`
+(8 prompts, 40 windows of 12 tokens each) against the no-skip arm. QA is the 44-question set. `ab-req.sh` (8 Anthropic-API
+requests, 400 tokens, low effort) agreed within noise and is in the raw files (`~/skip-sweep-hyb/` on the host).
+
+| skip | tok/s T=0 | tok/s T=0.7 | GPU miss rate | routes dropped | chars reproduced | exact windows | QA |
+|---|---:|---:|---:|---:|---:|---:|---|
+| none | 47.2, 47.1 | 43.2, 43.2 | 0.160 | | 0.934 (vs itself) | 0.884 | 43/44 |
+| 0.05 | 50.5 | 45.1 | 0.144 | 0.028 | 0.939 | 0.887 | 43/44 |
+| 0.08 | 55.9 | 52.9 | 0.072 | 0.115 | 0.898 | 0.815 | 43/44 |
+| 0.10 | 57.7, 57.8 | 53.3, 53.3 | 0.045 | 0.163 | 0.874, 0.882 | 0.765, 0.777 | 43/44 |
+| 0.12 | 60.2, 60.5 | 54.7, 55.0 | 0.031 | 0.194 | 0.856, 0.849 | 0.740, 0.730 | 43/44 |
+| 0.14 | 60.0 | 58.0 | 0.027 | 0.226 | 0.802 | 0.633 | 43/44 |
+| 0.16 | 59.0 | 58.9 | 0.022 | 0.253 | 0.783 | 0.580 | 43/44 |
+| 0.20 | 59.8 | 59.0 | 0.022 | 0.286 | 0.787 | 0.605 | 43/44 |
+
+- The knee did not move. Greedy speed stops rising at 0.12 (the miss rate is down to 3%, so there is little left to drop), while
+  fidelity falls by 0.05 from 0.12 to 0.14 and keeps falling. Repeated arms agree within 0.3 tok/s and 0.01 fidelity.
+- Above 0.12 only sampled decode gains (55 to 58-59 tok/s), at the fidelity cost above and with the overthinking seen at skip
+  0.25 and 1.0 in the agent runs ([route-skip.md](route-skip.md)).
+- 0.12 stays the live setting; 0.10 is the alternative with a little more fidelity for about 4% less speed.

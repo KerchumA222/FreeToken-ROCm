@@ -122,6 +122,14 @@ length, output budget, and warmup procedure.
    FT_ROUTE_BIAS=1 FT_ROUTE_BIAS_PREFILL=0 ft serve ...
    ```
 
+   `FT_ROUTE_SKIP` is an alternative to the bias (setting both is an error). It
+   drops a missed expert that carries less than the given share of the token's
+   routing weight instead of swapping in a cached one. On a 7900 XTX with the GPU
+   cache pinned to this card's 2,939 slots, `FT_ROUTE_SKIP=0.10` ran at 42.8
+   tok/s and reproduced 0.859 of the baseline's text, where bias 2 ran at 43.1
+   tok/s and reproduced 0.757. Not yet measured on the 6800 itself; see
+   [the comparison](investigations/route-skip.md).
+
 2. **Keep prefill bias separate from generation bias.** Start with
    `FT_ROUTE_BIAS_PREFILL=0`. It can alter prompt processing and has not shown
    a reliable TG improvement. A small prefill margin may be worth an A/B if
