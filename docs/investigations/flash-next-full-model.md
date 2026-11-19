@@ -306,3 +306,17 @@ requests, 400 tokens, low effort) agreed within noise and is in the raw files (`
 - Above 0.12 only sampled decode gains (55 to 58-59 tok/s), at the fidelity cost above and with the overthinking seen at skip
   0.25 and 1.0 in the agent runs ([route-skip.md](route-skip.md)).
 - 0.12 stays the live setting; 0.10 is the alternative with a little more fidelity for about 4% less speed.
+
+### 262k context on the hybrid (2026-11-19)
+
+The model's native context is 262,144 tokens. Raising `--kv-reserve-tokens`/`--max-seq-len-override` from 131,072 to 262,144 adds
+0.93 GiB of TurboQuant KV (1.87 GiB in all), which the GPU expert cache gives up: 4,205 to 3,480 slots. Skip 0.12, MTP depth 3:
+
+| context | tok/s T=0 | tok/s T=0.7 | QA |
+|---|---:|---:|---|
+| 131,072 | 60.2, 60.5 | 54.7, 55.0 | 43/44 |
+| 262,144 | 57.8 | 56.1 | 43/44 |
+
+Short-prompt speed costs about 4% greedy and nothing measurable sampled. A needle (passcode at 30% depth in real source files) was
+found at 104,880 and 206,581 prompt tokens; prefill ran at 624 and 599 tok/s (TTFT 168 s and 345 s), decode at 206k depth at
+55 tok/s, and a follow-up question on the same 206k prompt hit the prefix cache (TTFT 1.2 s). 262,144 is now the live default.

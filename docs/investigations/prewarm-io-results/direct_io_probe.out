@@ -1,0 +1,1 @@
+filesystem=ext4 alignment=512 workers=8 extents=12 bytes=8320000 direct_calls=12 exact_matches=12/12 short_reads=0

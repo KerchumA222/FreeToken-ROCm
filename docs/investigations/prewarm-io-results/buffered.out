@@ -1,0 +1,3 @@
+[1m[2026-10-30|22:29:50][0m [32mINFO    [0m packed host tier: 7 width classes, 256.0 slots per layer (12288 experts of 12288) in the RAM of 9500 widest slots
+pid=647575 dontneed=0 experts=256 layers=48 workers=8 packed=1 pin=1 slots=12288 pool_bytes=25146163200
+prewarmed_experts=12288 elapsed_s=7.223

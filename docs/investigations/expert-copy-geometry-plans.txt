@@ -1,0 +1,53 @@
+Captured expert copy plans (FT_COPY_PLAN_TRACE, eager decode)
+source: 192.168.1.61 ~/ft-pack, bench_decode_moe plain / MTP (--speculative-draft-tokens 3)
+capture: NOGRAPH=1 FT_COPY_PLAN_TRACE=<path> /tmp/ft-plan-capture.sh <label>
+
+==============================================================================
+plans-cap-plain-short.jsonl
+ cache0 L=48 E=256 banks=['gate_up', 'down'] banks_per_call=2 classes=7 arena_GiB=[3.64, 2.51]
+   decode launches=1440 steps=30 empty=799 n_median=0.0 n_mean=1.47 n_max=10
+   payload_MiB_total=4248.1 per_launch_KiB=3021
+   n_hist={0: 799, 1: 223, 2: 132, 3: 94, 4: 37, 5: 31, 6: 25, 7: 21, 8: 12, 9: 8, 10: 58}
+   bytes_per_step_MiB=[936.8, 216.7, 242.3, 283.8, 198.2, 145.5, 103.3, 182.2, 564.5, 100.9, 59.3, 55.6, 102.1, 111.4, 146.1, 225.3, 50.1, 73.0, 36.8, 52.4, 35.6, 33.6, 50.1, 125.0, 19.8, 7.0, 17.8, 13.6, 22.2, 37.0]
+   duplicate_dst_plans=0 duplicate_src_plans=0
+   non-decode plans=326 phases=['prefill_gpu', 'prefill_hit'] payload_GiB=53.25 n_max=256
+==============================================================================
+plans-cap-mtp-short.jsonl
+ cache0 L=48 E=256 banks=['gate_up', 'down'] banks_per_call=2 classes=7 arena_GiB=[3.51, 2.42]
+   decode launches=672 steps=14 empty=327 n_median=1.0 n_mean=3.26 n_max=18
+   payload_MiB_total=4395.2 per_launch_KiB=6697
+   n_hist={0: 327, 1: 51, 2: 48, 3: 24, 4: 20, 5: 26, 6: 15, 7: 16, 8: 8, 9: 14, 10: 71, 11: 16, 12: 15, 13: 10, 14: 4, 15: 1, 16: 2, 17: 1, 18: 3}
+   bytes_per_step_MiB=[936.8, 473.9, 885.2, 861.4, 104.9, 126.0, 179.3, 225.3, 127.6, 181.2, 199.6, 20.6, 22.2, 51.1]
+   duplicate_dst_plans=0 duplicate_src_plans=0
+   non-decode plans=326 phases=['prefill_gpu', 'prefill_hit'] payload_GiB=53.22 n_max=256
+ cache1 L=1 E=512 banks=['gate_up', 'down'] banks_per_call=1 classes=0 arena_GiB=[0.45, 0.44]
+   decode launches=40 steps=40 empty=38 n_median=0.0 n_mean=25.60 n_max=512
+   payload_MiB_total=1825.0 per_launch_KiB=46720
+   n_hist={0: 38, 512: 2}
+   bytes_per_step_MiB=[912.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 912.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+   duplicate_dst_plans=0 duplicate_src_plans=0
+==============================================================================
+plans-cap-mtp-long.jsonl
+ cache0 L=48 E=256 banks=['gate_up', 'down'] banks_per_call=2 classes=7 arena_GiB=[3.51, 2.42]
+   decode launches=864 steps=18 empty=355 n_median=2.0 n_mean=3.53 n_max=23
+   payload_MiB_total=6100.3 per_launch_KiB=7230
+   n_hist={0: 355, 1: 54, 2: 60, 3: 54, 4: 43, 5: 47, 6: 42, 7: 39, 8: 24, 9: 19, 10: 79, 11: 15, 12: 11, 13: 7, 14: 7, 15: 2, 16: 1, 17: 1, 18: 2, 19: 1, 23: 1}
+   bytes_per_step_MiB=[936.8, 504.9, 857.5, 645.4, 208.6, 479.9, 708.3, 374.6, 234.1, 230.7, 130.7, 205.1, 149.6, 98.4, 145.8, 113.5, 68.5, 8.0]
+   duplicate_dst_plans=0 duplicate_src_plans=0
+   non-decode plans=326 phases=['prefill_gpu', 'prefill_hit'] payload_GiB=52.29 n_max=256
+ cache1 L=1 E=512 banks=['gate_up', 'down'] banks_per_call=1 classes=0 arena_GiB=[0.45, 0.44]
+   decode launches=50 steps=50 empty=48 n_median=0.0 n_mean=20.48 n_max=512
+   payload_MiB_total=1825.0 per_launch_KiB=37376
+   n_hist={0: 48, 512: 2}
+   bytes_per_step_MiB=[912.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 912.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+   duplicate_dst_plans=0 duplicate_src_plans=0
+
+Width classes (plain/MTP 48-layer cache, 256 experts/layer, one packed host tier region each):
+  key=[1360, 360]  layers= 1  payload/bank=[1740800, 921600]  full-layer=650.0 MiB
+  key=[1100, 360]  layers= 9  payload/bank=[1408000, 921600]  full-layer=568.8 MiB
+  key=[980, 360]   layers=14  payload/bank=[1254400, 921600]  full-layer=531.2 MiB
+  key=[820, 360]   layers=15  payload/bank=[1049600, 921600]  full-layer=481.2 MiB
+  key=[1100, 180]  layers= 1  payload/bank=[1408000, 460800]  full-layer=456.2 MiB
+  key=[980, 180]   layers= 3  payload/bank=[1254400, 460800]  full-layer=418.8 MiB
+  key=[820, 180]   layers= 5  payload/bank=[1049600, 460800]  full-layer=368.8 MiB
+  total expert payload = 23.42 GiB (the 23.42 GiB packed host tier)

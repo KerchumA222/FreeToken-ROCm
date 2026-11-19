@@ -1,0 +1,63 @@
+gpu=AMD Radeon RX 6800
+shape                  MiB       1       2       3       4       5       6       8   (us; x = vs 1 vector)
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/dispatch.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/dispatch.h [skipped, no changes]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/ggml-common.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/ggml-common_hip.h [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/vecdotq.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/vecdotq_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/dequantize.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/dequantize_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/mmvq.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/mmvq_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/mmq.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/mmq_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/moe.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/moe_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/moe_vec.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/moe_vec_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/gguf_kernel.cu -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/gguf_kernel.hip [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/hip.h [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda_runtime.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/hip_runtime.h [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda_runtime_api.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/hip_runtime_api.h [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda_fp16.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda_fp16.h [skipped, no changes]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/thrust/complex.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/thrust/complex.h [skipped, no changes]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/c10/cuda/impl/cuda_cmake_macros.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/c10/hip/impl/hip_cmake_macros.h [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/mmvq.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/mmvq_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/moe_vec.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/moe_vec_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/dequantize.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/dequantize_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/mmq.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/mmq_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/moe.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/moe_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/dispatch.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/dispatch.h [skipped, no changes]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/ggml-common.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/ggml-common_hip.h [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/vecdotq.cuh -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/vecdotq_hip.cuh [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/hip.h [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda_runtime.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/hip_runtime.h [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda_runtime_api.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/hip_runtime_api.h [skipped, already hipified]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda_fp16.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/cuda_fp16.h [skipped, no changes]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/thrust/complex.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/thrust/complex.h [skipped, no changes]
+/home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/c10/cuda/impl/cuda_cmake_macros.h -> /home/ajkerchum/ft-pack-canon/python/freetoken/kernel/csrc/gguf/jit_shim/c10/hip/impl/hip_cmake_macros.h [skipped, already hipified]
+[92mSuccessfully preprocessed all matching files.[0m
+Total number of unsupported CUDA function calls: 0
+
+
+Total number of replaced kernel launches: 195
+ninja: no work to do.
+attn_qkv   Q6_K       20.5    47.4    76.8   106.2   137.1   167.2   196.9   257.5
+                             1.00x   1.62x   2.24x   2.89x   3.53x   4.16x   5.43x
+ssm_out    Q6_K       12.3    35.4    52.4    65.3    86.9   103.5   116.7   155.0
+                             1.00x   1.48x   1.85x   2.46x   2.93x   3.30x   4.38x
+attn_gate  Q6_K       12.3    34.9    52.8    70.8    88.8   106.2   125.1   161.5
+                             1.00x   1.51x   2.02x   2.54x   3.04x   3.58x   4.62x
+attn_out   Q6_K       12.3    35.3    52.1    65.5    87.2   103.9   117.2   155.6
+                             1.00x   1.48x   1.86x   2.47x   2.95x   3.32x   4.41x
+lm_head    Q6_K      497.3  1059.8  1608.5  2212.7  2829.2  3894.8  4417.2  5633.7
+                             1.00x   1.52x   2.09x   2.67x   3.68x   4.17x   5.32x
+attn_qkv   Q5_K       17.2    40.0    56.1    63.7    72.8   122.3   143.4   185.6
+                             1.00x   1.40x   1.59x   1.82x   3.05x   3.58x   4.64x
+attn_q     Q5_K       20.6    42.4    63.3    73.3    83.2   143.7   169.0   231.3
+                             1.00x   1.49x   1.73x   1.96x   3.39x   3.99x   5.46x
+ssm_out    Q5_K       10.3    26.8    42.0    47.0    52.3    75.3    86.7   110.6
+                             1.00x   1.57x   1.75x   1.95x   2.81x   3.24x   4.13x
+attn_gate  Q5_K       10.3    25.9    40.8    46.0    51.1    80.1    92.8   118.1
+                             1.00x   1.57x   1.77x   1.97x   3.09x   3.58x   4.55x
+attn_gate  Q4_K        8.4    24.1    40.0    44.6    49.5    73.8    85.2   108.2
+                             1.00x   1.66x   1.85x   2.05x   3.06x   3.53x   4.49x
+attn_q     IQ4_XS     15.9    37.3    43.9    48.8    54.5   107.1   125.1   161.2
+                             1.00x   1.18x   1.31x   1.46x   2.87x   3.36x   4.32x
+attn_gate  IQ4_XS      8.0    22.4    28.0    35.1    36.5    62.0    71.0    89.2
+                             1.00x   1.25x   1.57x   1.63x   2.77x   3.17x   3.98x
+shexp_down IQ4_NL      0.9    12.0    13.5    15.3    17.3    19.2    21.1    24.7
+                             1.00x   1.13x   1.27x   1.44x   1.60x   1.76x   2.05x

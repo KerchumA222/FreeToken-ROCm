@@ -1,0 +1,15 @@
+attn_qkv   Q6_K vectors=2 exact=True base_us=76.81 reuse_us=62.79 speedup=1.223
+attn_qkv   Q6_K vectors=3 exact=True base_us=106.30 reuse_us=74.54 speedup=1.426
+attn_qkv   Q6_K vectors=4 exact=True base_us=137.18 reuse_us=85.77 speedup=1.599
+ssm_out    Q6_K vectors=2 exact=True base_us=52.13 reuse_us=48.75 speedup=1.069
+ssm_out    Q6_K vectors=3 exact=True base_us=65.23 reuse_us=55.90 speedup=1.167
+ssm_out    Q6_K vectors=4 exact=True base_us=86.85 reuse_us=68.64 speedup=1.265
+attn_gate  Q6_K vectors=2 exact=True base_us=52.74 reuse_us=45.60 speedup=1.156
+attn_gate  Q6_K vectors=3 exact=True base_us=70.77 reuse_us=52.49 speedup=1.348
+attn_gate  Q6_K vectors=4 exact=True base_us=88.75 reuse_us=59.33 speedup=1.496
+attn_out   Q6_K vectors=2 exact=True base_us=52.16 reuse_us=48.13 speedup=1.084
+attn_out   Q6_K vectors=3 exact=True base_us=65.24 reuse_us=55.91 speedup=1.167
+attn_out   Q6_K vectors=4 exact=True base_us=86.87 reuse_us=68.62 speedup=1.266
+lm_head    Q6_K vectors=2 exact=True base_us=1605.53 reuse_us=1526.55 speedup=1.052
+lm_head    Q6_K vectors=3 exact=True base_us=2211.38 reuse_us=1871.48 speedup=1.182
+lm_head    Q6_K vectors=4 exact=True base_us=2830.24 reuse_us=2234.36 speedup=1.267
