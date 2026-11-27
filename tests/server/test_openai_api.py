@@ -1008,3 +1008,51 @@ def test_minimax_http_non_stream_forces_implicit_reasoning_without_request_knob(
     message = response["choices"][0]["message"]
     assert message["reasoning_content"] == "private thought"
     assert message["content"] == "visible answer"
+
+
+def _loop_stream(monkeypatch, retry):
+    from freetoken.env import ENV
+
+    monkeypatch.setattr(ENV.LOOP_STOP_RETRY, "value", retry)
+    state = FakeState([
+        UserReply(uid=42, incremental_output="abab", finished=False, completion_tokens_delta=2),
+        UserReply(uid=42, incremental_output="abab", finished=True, completion_tokens_delta=2, finish_reason="repetition"),
+    ])
+    req = ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "hi"}], stream=True)
+
+    async def collect():
+        spec = chat_request_to_genspec(req, {})
+        return [c async for c in stream_chat_completion_chunks(42, req, state, spec)]
+
+    lines = [c.decode() for c in run(collect())]
+    assert lines[-1] == "data: [DONE]\n\n"
+    return [json.loads(l[6:]) for l in lines[:-1]]
+
+
+def test_a_repetition_stop_reads_as_length():
+    from freetoken.server.generation import wire_finish_reason
+
+    assert [wire_finish_reason(r) for r in ("repetition", "length", "stop", None)] == ["length", "length", "stop", "stop"]
+
+
+def test_stream_repetition_stop_ends_with_length_by_default(monkeypatch):
+    chunks = _loop_stream(monkeypatch, retry=False)
+    assert chunks[-1]["choices"][0]["finish_reason"] == "length" and not any("error" in c for c in chunks)
+
+
+def test_stream_repetition_stop_can_ask_the_client_to_retry(monkeypatch):
+    chunks = _loop_stream(monkeypatch, retry=True)
+    assert chunks[-1]["error"]["code"] == "repetition_loop" and "server_error" in chunks[-1]["error"]["message"]
+    assert not any(c.get("choices") and c["choices"][0]["finish_reason"] for c in chunks)
+
+
+def test_chat_thinking_budget_reaches_sampling_params():
+    from freetoken.server.api_models import ChatCompletionRequest
+    from freetoken.server.openai_api import chat_request_to_genspec
+
+    body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    assert chat_request_to_genspec(ChatCompletionRequest(**body), {}).sampling_params.thinking_budget is None
+    req = ChatCompletionRequest(**body, thinking_budget=500)
+    assert chat_request_to_genspec(req, {}).sampling_params.thinking_budget == 500
+    with pytest.raises(ValueError):
+        ChatCompletionRequest(**body, thinking_budget=0)

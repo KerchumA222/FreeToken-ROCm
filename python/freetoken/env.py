@@ -66,6 +66,9 @@ class EnvClassSingleton:
     SHELL_TOP_K = EnvInt(None)
     SHELL_TOP_P = EnvFloat(None)
     SHELL_TEMPERATURE = EnvFloat(None)
+    # Server default temperature for requests that send none; None = the model's recommended one (generation_config or
+    # GGUF general.sampling.temp). top_k/top_p stay the model's.
+    DEFAULT_TEMPERATURE = EnvFloat(None)
 
     # backend runtime
     FLASHINFER_USE_TENSOR_CORES = EnvOption()
@@ -105,6 +108,12 @@ class EnvClassSingleton:
     SMALL_GEMV = EnvBool(False)
     # Resolve simultaneous stop-string matches by earliest output position; off preserves upstream list order.
     EARLIEST_STOP_MATCH = EnvBool(False)
+    # Opt-in: stop a request once its last this many tokens (0 = off) are one unit of up to 256 tokens repeated at least 8
+    # times; the reply ends like a spent output budget ("length"). 256 is a tested value (scheduler/repetition.py).
+    LOOP_STOP_TOKENS = EnvInt(0)
+    # With LOOP_STOP_TOKENS: a streamed /v1/chat/completions ends with a server_error chunk instead, so that clients
+    # such as Pi sample the turn again (a looping thinking block cut off by "length" ends Pi's run).
+    LOOP_STOP_RETRY = EnvBool(False)
     QWEN35_ROUTER_GEMV = EnvBool(False)
     # Opt-in: on HIP, decode-sized (<= 4 rows) Qwen3.5/3.6 and Flash-Next MoE layers compute the router logits and the shared-expert gate in one Triton GEMV launch.
     FUSED_ROUTER = EnvBool(False)
@@ -123,9 +132,18 @@ class EnvClassSingleton:
     # Opt-in: prefill-sized dense linears time x @ W^T against (W @ x^T)^T once per shape, and GGUF linears from 256
     # rows also try dequantize-then-GEMM against MMQ; each shape keeps the fastest (rocBLAS tiles vary ~5x on RDNA2).
     PREFILL_GEMM_PICK = EnvBool(False)
+    # Opt-in: the reasoning effort ("low"/"medium"/"high"/...) a /v1/messages request runs at when it names none
+    # (output_config.effort); unset keeps the chat template's own default (xhigh for Qwen3.8-Flash-Next).
+    ANTHROPIC_DEFAULT_EFFORT = EnvStr("")
     # Opt-in: a --moe-disk-tier prefill chunk that routes to most experts reads and copies the next MoE layer's experts
     # (on a worker thread and a side stream) while the current layer computes, instead of staging each layer synchronously.
     DISK_TIER_PREFILL_AHEAD = EnvBool(False)
+    # Opt-in thinking budget (tokens; 0 = off): past FREETOKEN_THINKING_BUDGET_RAMP of it the </think> logit gets a bias
+    # growing quadratically to FREETOKEN_THINKING_BUDGET_BIAS, and at the budget </think> is forced. A request's own
+    # smaller budget (Anthropic thinking.budget_tokens, OpenAI chat thinking_budget) wins.
+    THINKING_BUDGET = EnvInt(0)
+    THINKING_BUDGET_RAMP = EnvFloat(0.75)
+    THINKING_BUDGET_BIAS = EnvFloat(10.0)
     # Opt-in: TurboQuant KV decode runs its dot products in fp16 (bf16 is emulated on RDNA2) with 8 warps, ~512 keys per
     # split, and a speculative verify's rows of one request share each key pass (one dequantization for all rows).
     TURBOQUANT_DECODE_FAST = EnvBool(False)

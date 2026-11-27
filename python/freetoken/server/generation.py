@@ -124,6 +124,7 @@ class GenDone:
     completion_tokens: int
     matched_stop: str | None = None
     cached_tokens: int = 0
+    repetition: bool = False  # stopped for a repetition loop (finish_reason then says "length")
     timings: dict[str, Any] | None = None
 
 
@@ -220,6 +221,11 @@ class GenSpec:
 DEFAULT_MAX_OUTPUT_TOKENS = 32768
 
 
+def wire_finish_reason(engine_reason: str | None) -> str:
+    """The engine's reason as clients know it: a repetition stop reads as a spent output budget."""
+    return "length" if engine_reason == "repetition" else engine_reason or "stop"
+
+
 def resolve_sampling(
     *,
     temperature: float | None,
@@ -232,6 +238,7 @@ def resolve_sampling(
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
+    thinking_budget: int | None = None,
     timings_per_token: bool = False,
 ) -> SamplingParams:
     """Map a protocol's sampling fields onto the engine's neutral SamplingParams,
@@ -256,6 +263,7 @@ def resolve_sampling(
         stop_strs=[s for s in stop_list if s],  # drop empty strings (would match everything)
         presence_penalty=presence_penalty,
         frequency_penalty=frequency_penalty,
+        thinking_budget=thinking_budget,
         timings_per_token=timings_per_token,
     )
 
@@ -656,16 +664,23 @@ async def generate_events(
         )
 
 
+_DISCONNECT_POLL_S = 1.0
+
+
 async def generate_full(
-    uid: int, spec: GenSpec, state: Any, *, source: str | None = None
+    uid: int, spec: GenSpec, state: Any, *, source: str | None = None, request: Any = None
 ) -> GenResult:
     """Wraps `_generate_full_impl` to log the request with its totals; the `finally` also records
-    a `GenerationError` as a failed row."""
+    a `GenerationError` as a failed row. With ``request``, a client that disconnects aborts the
+    generation (as `stream_with_cancellation` does for streams) instead of leaving it running."""
     start = time.monotonic()
     result: GenResult | None = None
     error: str | None = None
     try:
-        result = await _generate_full_impl(uid, spec, state)
+        if request is None:
+            result = await _generate_full_impl(uid, spec, state)
+        else:
+            result = await _await_unless_disconnected(_generate_full_impl(uid, spec, state), request, uid, state)
         return result
     except GenerationError as exc:
         error = str(exc)
@@ -677,6 +692,22 @@ async def generate_full(
             completion_tokens=result.completion_tokens if result else 0,
             error=error,
         )
+
+
+async def _await_unless_disconnected(coro, request: Any, uid: int, state: Any):
+    task = asyncio.ensure_future(coro)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=_DISCONNECT_POLL_S)
+            if done:
+                return task.result()
+            if await request.is_disconnected():
+                break
+    except asyncio.CancelledError:
+        pass
+    task.cancel()
+    await state.abort_user(uid)
+    raise asyncio.CancelledError
 
 
 async def _generate_events_impl(
@@ -830,7 +861,7 @@ async def _generate_events_impl(
                 yield ContentDelta(strip_special_tokens(flush_content, specials))
 
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
-    finish_reason = engine_finish_reason or "stop"
+    finish_reason = wire_finish_reason(engine_finish_reason)
 
     if tool_parser is not None:
         # End-of-stream drain: let the detector finalize a call cut off mid-arguments
@@ -874,6 +905,7 @@ async def _generate_events_impl(
     yield GenDone(
         finish_reason, usage.prompt_tokens, usage.completion_tokens,
         matched_stop=engine_matched_stop, cached_tokens=usage.cached_tokens,
+        repetition=engine_finish_reason == "repetition",
         timings=timings,
     )
 
@@ -904,7 +936,7 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
 
     reasoning_text, content_text = _split_reasoning(full_content, spec, state)
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
-    finish_reason = engine_finish_reason or "stop"
+    finish_reason = wire_finish_reason(engine_finish_reason)
     tool_calls: list[ToolCallItem] = []
     parsed = _parse_tool_response(content_text, spec, state)
     if parsed is not None:

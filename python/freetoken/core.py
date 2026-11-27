@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, List, Literal, Tuple
 import torch
 
 if TYPE_CHECKING:
+    from freetoken.scheduler.repetition import RepetitionDetector
     from freetoken.attention import BaseAttnBackend, BaseAttnMetadata
     from freetoken.attention.linear import FLAMetadata
     from freetoken.kvcache import BaseCacheHandle, BaseKVCachePool
@@ -26,6 +27,8 @@ class SamplingParams:
     stop_strs: list[str] = field(default_factory=list)
     presence_penalty: float = 0.0
     frequency_penalty: float = 0.0
+    # tokens of thinking this request allows (Anthropic thinking.budget_tokens); enforced only under FREETOKEN_THINKING_BUDGET
+    thinking_budget: int | None = None
     # Stamp the ReqStats snapshot on every reply, not just the terminal one (llama.cpp's
     # timings_per_token; the API layer has already ANDed it with --enable-timings-report).
     timings_per_token: bool = False
@@ -115,6 +118,7 @@ class Req:
     # handler must not free resources under an in-flight forward; it sets this flag and
     # _process_last_data frees the request when the batch drains (after copy_done.synchronize).
     aborted: bool = False
+    repetition: RepetitionDetector | None = field(default=None, init=False, repr=False)  # FREETOKEN_LOOP_STOP_TOKENS
     # Timing/draft counters shared with every other chunk Req of this request (set by
     # the PrefillManager from the PendingReq's instance; a default blank otherwise).
     stats: ReqStats = field(default_factory=ReqStats, init=False, repr=False)

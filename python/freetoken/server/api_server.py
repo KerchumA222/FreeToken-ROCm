@@ -19,6 +19,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from freetoken import __version__
 from freetoken.core import SamplingParams
+from freetoken.env import ENV
 from freetoken.message import (
     AbortMsg,
     BaseFrontendMsg,
@@ -1039,6 +1040,12 @@ def _serve_and_run_shell(host: str, port: int, api_key: str | None) -> None:
         _reap_backend_workers(_GLOBAL_STATE.backend_processes)
 
 
+def sampling_with_env_defaults(sampling: Dict[str, Any]) -> Dict[str, Any]:
+    """The default sampling with FREETOKEN_DEFAULT_TEMPERATURE, when set, in place of the temperature."""
+    t = ENV.DEFAULT_TEMPERATURE.value
+    return sampling if t is None else {**sampling, "temperature": t}
+
+
 def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_shell: bool) -> None:
     """
     Run the frontend API server (FastAPI + uvicorn) and wire it to the tokenizer process via ZMQ.
@@ -1054,6 +1061,7 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
 
     if config.sampling_defaults == "model" and not config.use_dummy_weight:
         _MODEL_SAMPLING = load_generation_sampling(config.model_path)
+    _MODEL_SAMPLING = sampling_with_env_defaults(_MODEL_SAMPLING)
     # Always surface the effective default sampling (model-recommended where available,
     # else framework defaults), since unspecified request fields resolve to these.
     logger.info(

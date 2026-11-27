@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from freetoken.core import SamplingParams
+from freetoken.env import ENV
 from freetoken.message import TokenizeMsg
 from freetoken.tokenizer.effort import EFFORT_SCALE, KNOWN_REASONING_EFFORTS
 
@@ -41,6 +42,7 @@ from .generation import (
     resolve_sampling,
     timings_block,
     submit_generation,
+    wire_finish_reason,
 )
 
 #: The wire superset plus "off", DeepSeek's disable synonym that
@@ -85,6 +87,7 @@ def chat_request_to_genspec(
             default_max_tokens=default_max_tokens,
             presence_penalty=req.presence_penalty,
             frequency_penalty=req.frequency_penalty,
+            thinking_budget=req.thinking_budget,
             timings_per_token=timings_per_token,
         ),
         chat_template_kwargs=ctk,
@@ -226,7 +229,7 @@ async def handle_chat_completion(
         return StreamingResponse(chunks, media_type="text/event-stream")
 
     try:
-        result = await generate_full(uid, spec, state, source="/v1/chat/completions")
+        result = await generate_full(uid, spec, state, source="/v1/chat/completions", request=request)
     except GenerationError as exc:
         return _reply_error_response(str(exc), exc.code)
     message: dict[str, Any] = {"role": "assistant", "content": result.content}
@@ -399,10 +402,19 @@ async def stream_chat_completion_chunks(
                 tool_calls_sent += 1
         elif isinstance(ev, GenDone):
             timings = ev.timings
-            done = _chat_chunk(req, uid, [{"delta": {}, "index": 0, "finish_reason": ev.finish_reason}])
-            if not include_usage and (t := timings_block(state, timings)) is not None:
-                done["timings"] = t
-            yield emit(done)
+            if ev.repetition and ENV.LOOP_STOP_RETRY:
+                # FREETOKEN_LOOP_STOP_RETRY: a repetition stop reads as a retryable server error
+                yield _sse(
+                    {"error": {
+                        "message": "server_error: the output ran into a repetition loop and was stopped; try again",
+                        "type": "server_error", "code": "repetition_loop",
+                    }}
+                )
+            else:
+                done = _chat_chunk(req, uid, [{"delta": {}, "index": 0, "finish_reason": ev.finish_reason}])
+                if not include_usage and (t := timings_block(state, timings)) is not None:
+                    done["timings"] = t
+                yield emit(done)
 
     if include_usage:
         final: dict[str, Any] = {
@@ -497,7 +509,7 @@ async def handle_completion(
             if ack.finished:
                 if index == 0:
                     first_timings = getattr(ack, "timings", None)
-                finish_reason = getattr(ack, "finish_reason", None) or "stop"
+                finish_reason = wire_finish_reason(getattr(ack, "finish_reason", None))
                 break
         choices.append({"index": index, "text": text, "finish_reason": finish_reason, "logprobs": None})
 
@@ -560,7 +572,7 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
                 }
             )
         if ack.finished:
-            finish_reason = getattr(ack, "finish_reason", None) or "stop"
+            finish_reason = wire_finish_reason(getattr(ack, "finish_reason", None))
             break
 
     done_chunk: dict[str, Any] = {

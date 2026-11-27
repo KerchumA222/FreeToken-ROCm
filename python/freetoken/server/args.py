@@ -245,6 +245,13 @@ def parse_args(
             return "ricursive"
         if "flint" in marker:
             return "glm47"
+        if "laguna" in marker and (
+            os.environ.get("FREETOKEN_ENABLE_LAGUNA_HF", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            or os.environ.get("FREETOKEN_ENABLE_LAGUNA_GGUF", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+        ):
+            return "glm47"
         if "gpt_oss" in marker or "gpt-oss" in marker or "gptoss" in marker:
             return "gpt_oss"
         # M3 first: its marker also contains the bare "minimax" substring, but the
@@ -270,6 +277,10 @@ def parse_args(
         if (
             "qwen3_5" in marker
             or "qwen3.5" in marker
+            or "qwen3_6" in marker
+            or "qwen3.6" in marker
+            or "qwen3-6" in marker
+            or "qwen35" in marker  # GGUF arch / model_type: qwen35moe
             or ("qwen3" in marker and "coder" in marker)
         ):
             return "qwen3_coder"
@@ -308,6 +319,13 @@ def parse_args(
             return "ricursive"
         if "flint" in marker:
             return "flint"
+        if "laguna" in marker and (
+            os.environ.get("FREETOKEN_ENABLE_LAGUNA_HF", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            or os.environ.get("FREETOKEN_ENABLE_LAGUNA_GGUF", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+        ):
+            return "qwen3"
         if "gpt_oss" in marker or "gpt-oss" in marker or "gptoss" in marker:
             return "gpt_oss"
         if "deepseek" in marker and any(
@@ -521,6 +539,16 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--swa-full-tokens-ratio",
+        type=float,
+        default=ServerArgs.swa_full_tokens_ratio,
+        help=(
+            "Size of the hybrid models' sliding-window KV pool as a fraction of the full-attention pool "
+            "(radix cache). Lower values free memory for context or experts but keep fewer windows for prefix reuse."
+        ),
+    )
+
+    parser.add_argument(
         "--attention-backend",
         "--attn",
         type=validate_attn_backend,
@@ -550,13 +578,15 @@ def parse_args(
         "--kv-cache-dtype",
         type=str,
         default=ServerArgs.kv_cache_dtype,
-        choices=["auto", *(name for name in KV_FORMATS if name != NONE.name)],
+        choices=["auto", *(name for name in KV_FORMATS if name != NONE.name), *IN_TREE_KV_DTYPES],
         help="How K and V are stored. 'auto' keeps the compute dtype. The per_token_head formats store 8 bits per "
         "element plus one scale per token and head (two per MLA latent row); the triton, qsa_sparse, m3_sparse and dsa "
         "attention backends read "
         "them. They need --dtype bfloat16 and no tensor parallelism. An mtp draft stores its KV in the same format. "
         "DeepSeek-V4 stores only fp8_ds_mla and DeepSeek-V4.1 only nvfp4_ds_mla (their own packed fp8 / fp4 layouts, "
-        "named as in vLLM); 'auto' picks them there. nvfp4 stores e2m1 values plus one e4m3 scale per 16 channels.",
+        "named as in vLLM); 'auto' picks them there. nvfp4 stores e2m1 values plus one e4m3 scale per 16 channels. FreeToken-ROCm adds 'model' (= auto), 'q8_0' (int8 values, fp16 scale "
+        "per 32) and 'turboquant_4bit_nc' (rotated 4-bit codes; FULL, mixed FULL/SWA, QSA and DSV41 sparse caches), served "
+        "by the in-tree Triton kernels.",
     )
 
     parser.add_argument(
@@ -1088,17 +1118,23 @@ def parse_args(
         type=str,
         default=ServerArgs.speculative_algorithm,
         help=(
-            "Speculative decoding with this draft method (mtp: the checkpoint's own MTP layers; dflash: a DFlash 2 draft "
-            "checkpoint from --speculative-draft-model-path; dspark: the checkpoint's own DSpark draft). Off by default."
+            "Speculative decoding: 'mtp' uses the checkpoint's MTP head through the in-tree drafter (speculative/); "
+            "'dflash2' uses a separate DFlash 2 drafter; 'dspark' uses a DeepSeek V4.1 DSpark GGUF; other names are "
+            "freetoken.spec proposers ('dflash': a DFlash 2 draft checkpoint from --speculative-draft-model-path). Off by default."
         ),
     )
-
+    parser.add_argument(
+        "--speculative-num-draft-tokens",
+        type=int,
+        default=None,
+        help="Draft tokens per verify step of the mtp / dflash2 / dspark drafters (default 1 for MTP, 7 for Flint DFlash2).",
+    )
     parser.add_argument(
         "--speculative-num-steps",
         "--spec-num-steps",
         type=int,
         default=ServerArgs.speculative_num_steps,
-        help="Draft tokens per decode step (k); 0 takes the method's default.",
+        help="Draft tokens per decode step (k) of a freetoken.spec proposer; 0 takes the method's default.",
     )
 
     parser.add_argument(
@@ -1135,6 +1171,15 @@ def parse_args(
 
     # Parse arguments
     kwargs = parser.parse_args(args).__dict__.copy()
+
+    if kwargs["speculative_num_draft_tokens"] is not None and kwargs["speculative_algorithm"] is None:
+        parser.error("--speculative-num-draft-tokens needs --speculative-algorithm mtp")
+    if kwargs["speculative_draft_model_path"] is not None:
+        if kwargs["speculative_algorithm"] is None:
+            parser.error("--speculative-draft-model-path needs --speculative-algorithm mtp")
+        kwargs["speculative_draft_model_path"] = os.path.expanduser(kwargs["speculative_draft_model_path"])
+    if kwargs["speculative_num_draft_tokens"] is None:
+        kwargs["speculative_num_draft_tokens"] = ServerArgs.speculative_num_draft_tokens
 
     # reject a too-long list here with a clear reason, not as a dead rank later
     if len(kwargs["gpu"]) not in (0, kwargs["tensor_parallel_size"]):

@@ -33,10 +33,12 @@ from freetoken.utils import (
 
 from .cache import CacheManager
 from .config import SchedulerConfig
+from freetoken.engine.config import in_tree_mtp as _in_tree_mtp
 from .decode import DecodeManager
 from .io import SchedulerIOMixin
 from .mm import cut_image_spans, plan_mm_batch
 from .prefill import ChunkedReq, PrefillManager
+from .repetition import output_repeats
 from .status import SchedulerStatusReporter
 from .table import TableManager
 
@@ -145,6 +147,17 @@ class Scheduler(SchedulerIOMixin):
                 toolcall_opener_for(getattr(config, "tool_call_parser", "")),
             )
         self.token_pool = self.table_manager.token_pool
+        if ENV.THINKING_BUDGET.value > 0:
+            from freetoken.engine.think_budget import ThinkBudget
+
+            tb = ThinkBudget.from_tokenizer(
+                self.tokenizer, ENV.THINKING_BUDGET.value, ENV.THINKING_BUDGET_RAMP.value, ENV.THINKING_BUDGET_BIAS.value
+            )
+            if tb is None:
+                logger.warning("FREETOKEN_THINKING_BUDGET: the vocabulary has no single <think>/</think> tokens; no budget")
+            else:
+                self.engine.sampler.think_budget = tb
+                logger.info(f"FREETOKEN_THINKING_BUDGET: {tb.budget} tokens, pressure on </think> from {tb.ramp:.0%} up to +{tb.max_bias:g}")
         # Floor the prefill chunk by the cache manager's cap (DSV4: ~half the window pool) so a
         # sliding-window cache chunks long prompts and frees out-of-window pages between chunks
         # instead of OOMing _alloc_window on a prompt longer than the window pool.
@@ -462,9 +475,10 @@ class Scheduler(SchedulerIOMixin):
             if not hit_eos and req.sampling_params.stop_strs
             else None
         )
-        finished = hit_length or hit_eos or matched_stop is not None
+        repeating = output_repeats(req, next_token)
+        finished = hit_length or hit_eos or matched_stop is not None or repeating
         finish_reason = (
-            ("stop" if (hit_eos or matched_stop is not None) else "length")
+            ("stop" if (hit_eos or matched_stop is not None) else "repetition" if repeating else "length")
             if finished
             else None
         )
@@ -735,9 +749,10 @@ class Scheduler(SchedulerIOMixin):
             hit_length = req.input_ids.numel() >= req.max_device_len
             hit_eos = not params.ignore_eos and token in self.eos_token_ids
             matched_stop = self._match_stop_str(req) if not hit_eos and params.stop_strs else None
-            if hit_length or hit_eos or matched_stop is not None:
+            repeating = output_repeats(req, token)
+            if hit_length or hit_eos or matched_stop is not None or repeating:
                 finished = True
-                finish_reason = "stop" if (hit_eos or matched_stop is not None) else "length"
+                finish_reason = "stop" if (hit_eos or matched_stop is not None) else "repetition" if repeating else "length"
                 break
             if token == self.toolcall_anchor_id and req.toolcall_anchor_len is None:
                 req.toolcall_anchor_len = req.input_ids.numel()
@@ -986,6 +1001,9 @@ class Scheduler(SchedulerIOMixin):
         if mtp is not None and hasattr(mtp, "clear"):
             mtp.clear(req)
         req.table_idx = -1
+        think_budget = getattr(getattr(self.engine, "sampler", None), "think_budget", None)
+        if think_budget is not None:
+            think_budget.forget(req.uid)
 
     def _reply_rebuild(self, request_id: str, status: str, error: str | None = None) -> None:
         # Single source of truth with the rollback snapshot (_current_cache_geometry): mamba is
