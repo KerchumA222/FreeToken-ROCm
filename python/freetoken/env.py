@@ -100,8 +100,12 @@ class EnvClassSingleton:
     # Opt-in: drafts 1..k-1 are always verified; draft k joins only when the draft head's joint probability for drafts 1..k
     # (each from the shortlist head when there is one) is at least this. Ignored when SPEC_DRAFT_MIN_P is set.
     SPEC_LAST_MIN_P = EnvFloat(None)
-    # Opt-in: capture the MTP verify (forward, greedy sample, draft head) into CUDA graphs per draft depth; batch size 1, else eager.
+    # Opt-in: capture the MTP verify (forward, greedy sample, draft head) into CUDA graphs per draft depth and request count,
+    # up to the decode graphs' batch (--cuda-graph-max-bs); a verify of more requests runs eagerly.
     SPEC_VERIFY_GRAPH = EnvBool(False)
+    # Opt-in: draft depth cap per batch size, a comma list for 1, 2, ... requests (the last entry covers larger batches),
+    # e.g. "3,1": a lone request verifies up to 3 drafts, two at once 1 each (a wide verify costs more than its drafts win).
+    SPEC_DEPTH_BY_BATCH = EnvStr("")
     # Opt-in: --moe-disk-tier decode (and the MTP verify) runs under CUDA graphs; each MoE layer's expert misses are admitted by a host thread through stream memops.
     DISK_TIER_GRAPH = EnvBool(False)
     # Opt-in: on HIP, decode-sized (<= 4 rows) dense linears run as a Triton GEMV instead of rocBLAS GEMM tiles.

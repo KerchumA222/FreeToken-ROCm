@@ -581,7 +581,8 @@ class _ChainGraphs:
         self.replayed.append((step.positions.tolist(), step.out_loc.tolist(), step.active_table_idx.tolist(), step.metadata_prepared))
         return None if self.confs is None else torch.tensor([self.confs[len(self.replayed) - 1]])
 
-    def finish_chain(self, token_pool, req, steps):
+    def finish_chain(self, token_pool, reqs, tbl, steps):
+        (req,) = reqs
         self.finished = (req.table_idx, steps)
         token_pool[req.table_idx, req.cached_len + 2 : req.cached_len + 2 + steps] = 40 + torch.arange(steps, dtype=torch.int32)
         return torch.arange(steps, dtype=torch.int32).view(1, steps)

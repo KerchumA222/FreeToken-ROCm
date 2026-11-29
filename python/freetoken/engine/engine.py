@@ -1961,8 +1961,12 @@ class Engine:
         if reason is not None:
             logger.info_rank0(f"FREETOKEN_SPEC_VERIFY_GRAPH: the verify stays eager, {reason}")
             return {}
+        # one verify graph per request count up to the batch the decode graphs cover
+        running = getattr(config, "max_running_req", 1) or 1
+        reqs = min(running, config.cuda_graph_max_bs or running)
         return dict(
-            verify_depths=range(1, int(config.speculative_num_draft_tokens) + 1), verify_tail=self._verify_tail, mtp=self.mtp
+            verify_depths=range(1, int(config.speculative_num_draft_tokens) + 1), verify_tail=self._verify_tail, mtp=self.mtp,
+            verify_max_reqs=reqs,
         )
 
     def _verify_tail(self, batch: Batch, logits: torch.Tensor) -> tuple:

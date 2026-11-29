@@ -720,6 +720,7 @@ class Scheduler(SchedulerIOMixin):
                     return batch
                 k = min(k, len(req.pending_drafts))
             k = min(k, req.remain_len - 1)
+        k = min(k, spec_depth_cap(len(reqs), ENV.SPEC_DEPTH_BY_BATCH.value, k))
         if k < 1:
             return batch
         first = [req.pending_draft for req in reqs]
@@ -1482,6 +1483,17 @@ class Scheduler(SchedulerIOMixin):
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
+
+
+def spec_depth_cap(batch_size: int, caps: str, default: int) -> int:
+    """The draft depth FREETOKEN_SPEC_DEPTH_BY_BATCH allows a verify of ``batch_size`` requests (``default`` when unset):
+    ``caps`` lists the cap for 1, 2, ... requests, and its last entry covers larger batches."""
+    values = [int(v) for v in caps.replace(" ", "").split(",") if v]
+    if not values or batch_size < 1:
+        return default
+    return values[min(batch_size, len(values)) - 1]
+
+
 def _to_device(values: List[int], device: torch.device) -> torch.Tensor:
     pin = torch.device(device).type == "cuda"
     return torch.tensor(values, dtype=torch.int64, pin_memory=pin).to(device, non_blocking=True)

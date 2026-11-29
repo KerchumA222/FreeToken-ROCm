@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "cache_limit"])
 def fused_sigmoid_gating_delta_rule_update_kernel(
     A_log,
     a,
@@ -33,6 +33,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     intermediate_states_buffer,
     intermediate_state_indices,
     cache_steps,
+    cache_limit,  # only steps below this are cached (a verify's last row needs no snapshot)
     retrieve_parent_token_ptr,
     stride_retrieve_parent_token_seq: tl.constexpr,
     stride_retrieve_parent_token_token: tl.constexpr,
@@ -228,7 +229,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 
         # Cache intermediate states if enabled
         if CACHE_INTERMEDIATE_STATES:
-            if cache_idx >= 0:
+            if cache_idx >= 0 and step_idx < cache_limit:
                 step_offset = step_idx * HV * K * V
                 cache_ptr = (
                     intermediate_states_buffer
@@ -301,6 +302,7 @@ def fused_sigmoid_gating_delta_rule_update(
     ] = None,  # kept for API compat; stride is derived from ``intermediate_states_buffer.shape[1]``
     retrieve_parent_token: Optional[torch.Tensor] = None,
     input_stash: Optional[tuple] = None,
+    intermediate_steps: Optional[int] = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -315,6 +317,8 @@ def fused_sigmoid_gating_delta_rule_update(
     ``input_stash`` = (k, v, g, beta) fp32 buffers of shape [rows, steps, H, K] / [rows, steps, HV, V] /
     [rows, steps, HV] / [rows, steps, HV], indexed by batch row: each token's l2-normed k,
     raw v and gates, for ``gdn_state_replay``.
+
+    ``intermediate_steps`` caches only each sequence's first that many states (default: all).
     """
     B, T, H, K, V = *k.shape, v.shape[-1]
     stride_q = q.stride()[1]
@@ -384,6 +388,7 @@ def fused_sigmoid_gating_delta_rule_update(
         intermediate_states_buffer=intermediate_states_buffer,
         intermediate_state_indices=intermediate_state_indices,
         cache_steps=cache_stride_steps,
+        cache_limit=(1 << 30) if intermediate_steps is None else intermediate_steps,
         retrieve_parent_token_ptr=retrieve_parent_token,
         stride_retrieve_parent_token_seq=stride_retrieve_parent_token_seq,
         stride_retrieve_parent_token_token=stride_retrieve_parent_token_token,

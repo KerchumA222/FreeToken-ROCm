@@ -128,6 +128,19 @@ class VerifyGraph:
     tail_out: tuple
 
 
+@dataclass
+class ChainGraph:
+    """The captured chained draft step for ``B`` requests, with its own static inputs and outputs."""
+
+    graph: torch.cuda.CUDAGraph
+    buffer: GraphCaptureBuffer
+    state: torch.Tensor  # [B, width] head state fed back into the next step
+    drafts: torch.Tensor  # [steps, B] int32
+    conf: torch.Tensor  # [steps, B] float32
+    next: torch.Tensor  # [1] int64: the step the next replay writes
+    done: int = 0
+
+
 class GraphRunner:
     """CUDA graphs of ``forward`` over padded batches of ``rows_per_req`` rows per request, one graph per batch size; ``replay`` returns the real requests' rows of each output."""
 
@@ -152,7 +165,21 @@ class GraphRunner:
         pool: Any = None,
         out_dtype: torch.dtype | None = None,
         linear_backend: LinearAttnBackend | None = None,
+        verify_depths: Sequence[int] = (),
+        verify_tail: Callable[[Batch, torch.Tensor], tuple] | None = None,
+        mtp: MtpDrafter | None = None,
+        verify_max_reqs: int = 1,
     ) -> None:
+        # MTP verify graphs, one per draft depth: verify_tail(batch, logits) is the greedy sample and draft head
+        # captured after the forward, and the chained step of ``mtp``'s head is captured with them
+        assert not verify_depths or (verify_tail is not None and mtp is not None)
+        self.verify_depths = tuple(verify_depths)
+        # verify and chain graphs are captured for 1..verify_max_reqs requests (rows are step-major, so B requests at
+        # depth k are (k + 1) * B decode rows)
+        self.verify_max_reqs = max(1, int(verify_max_reqs))
+        self._step_events: list = []  # FT_STEP_TIMING
+        self.verify_tail = verify_tail
+        self.mtp = mtp
         cuda_graph_bs = _determine_cuda_graph_bs(
             cuda_graph_bs=cuda_graph_bs,
             cuda_graph_max_bs=cuda_graph_max_bs,
@@ -208,15 +235,18 @@ class GraphRunner:
         # graphs-disabled early return so that config gets the phase too.
         emit_progress("Capturing CUDA graphs / warming up", 0, 0)
         self.graph_map: Dict[int, torch.cuda.CUDAGraph] = {}
-        self.verify_graphs: Dict[int, VerifyGraph] = {}
-        self.chain_graph: torch.cuda.CUDAGraph | None = None
+        self.verify_graphs: Dict[tuple[int, int], VerifyGraph] = {}  # (requests, depth)
+        self.chain_graphs: Dict[int, ChainGraph] = {}  # requests
         if self.max_graph_bs == 0 and not self.verify_depths:
             return logger.info_rank0("CUDA graph is disabled.")
 
-        self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list, rows_per_req=self.rows_per_req)
-        attn_bs = self.graph_bs_list + [k + 1 for k in self.verify_depths] + ([1] if self._chain_depth() else [])
+        # an MTP verify of B requests is a decode batch of (1 + depth) * B rows, a chained draft step one of B rows
+        reqs = range(1, self.verify_max_reqs + 1) if self.verify_depths else ()
+        attn_bs = self.graph_bs_list + [(k + 1) * b for k in self.verify_depths for b in reqs]
+        attn_bs = sorted(set(attn_bs + (list(reqs) if self._chain_depth() else [])))
+        self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=attn_bs, rows_per_req=self.rows_per_req)
         if self.linear_backend is not None:
-            self.linear_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list, rows_per_req=self.rows_per_req)
+            self.linear_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=sorted(set(attn_bs)), rows_per_req=self.rows_per_req)
 
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
@@ -273,18 +303,67 @@ class GraphRunner:
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 
-        """One request's verify at each draft depth, as a decode batch of ``1 + depth`` rows (returns the graph pool).
+    def _capture_verify_graphs(self, pool):
+        """Verifies of ``B`` = 1..verify_max_reqs requests at each draft depth, each a decode batch of ``(1 + depth) * B``
+        step-major rows (returns the graph pool).
 
         Its rows are decode rows and the GDN, PLE and QSA ops step through them with their decode kernels, so it
-        captures like a decode step. One request's snapshot slots are the same on every verify, so they are baked
-        in; the live slot, store rows and attention addressing come from the static buffers."""
-        rows_max = max(self.verify_depths) + 1
-        store_rows = [self.mtp.store_index(self.dummy_req.table_idx, s) for s in range(rows_max)]
+        captures like a decode step. The scheduler gives the request at batch position ``i`` the snapshot slots
+        ``spec_slot(i * K + s)`` on every verify, so they are baked in; the live slots, store rows and attention
+        addressing come from the static buffers."""
+        K = max(self.verify_depths)
+        widest = self.verify_max_reqs
+        rows_max = (K + 1) * widest
+        # capture writes K/V of every row to the dummy request's page, as the decode capture does (upstream 340db81e)
+        dummy_loc = int(get_global_ctx().page_table[self.dummy_req.table_idx, 0])
+        self.vbuffer = GraphCaptureBuffer.init(rows_max, self.device, dummy_loc, mrope=self.mrope)
+        self.v_logits = None
+        store_rows = [self.mtp.store_index(self.dummy_req.table_idx, s) for s in range(K + 1) for _ in range(widest)]
         self.v_store_idx = torch.tensor(store_rows, dtype=torch.int64, device=self.device)
         linear_pool = get_global_ctx().linear_state_pool
         self.v_snap_slots = (
-            [torch.tensor([linear_pool.spec_slot(s)], dtype=torch.int64, device=self.device) for s in range(rows_max - 1)]
+            {
+                b: [torch.tensor([linear_pool.spec_slot(i * K + s) for i in range(b)], dtype=torch.int64, device=self.device)
+                    for s in range(K)]
+                for b in range(1, widest + 1)
+            }
             if linear_pool is not None else None
+        )
+        for b in range(widest, 0, -1):
+            for k in sorted(self.verify_depths, reverse=True):
+                rows = (k + 1) * b
+                batch = Batch(reqs=[VerifyRow(self.dummy_req, s) for s in range(k + 1) for _ in range(b)], phase="decode")
+                batch.padded_reqs = batch.reqs
+                snap_slots = self.v_snap_slots[b][:k] if self.v_snap_slots is not None else None
+                batch.spec = SpecVerify(reqs=[self.dummy_req] * b, k=k, first_drafts=[0] * b, snap_slots=snap_slots)
+                batch.capture_hidden = True
+                batch.mtp_plan = MtpPlan(store_idx=self.v_store_idx[:rows])
+                self.attn_backend.prepare_for_capture(batch)
+                self.vbuffer.set_batch(batch)
+                if self.linear_backend is not None:
+                    self.linear_backend.prepare_for_capture(batch)
+                forward, tail = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+                with get_global_ctx().forward_batch(batch):
+                    out = self.forward()
+                    if self.v_logits is None:
+                        # the widest, deepest verify is captured first, so its logits size the buffer
+                        self.v_logits = torch.empty(rows_max, out.shape[-1], dtype=torch.float32, device=self.device)
+                    logits = self.v_logits[:rows]
+                    logits[:] = out
+                    self.verify_tail(batch, logits)
+                    with torch.cuda.graph(forward, pool=pool, stream=self.stream):
+                        logits[:] = self.forward()
+                    _upload_graph(forward, self.stream)
+                    if pool is None:
+                        pool = forward.pool()
+                    hidden = batch.hidden_states
+                    with torch.cuda.graph(tail, pool=pool, stream=self.stream):
+                        tail_out = self.verify_tail(batch, logits)
+                    _upload_graph(tail, self.stream)
+                    self._reset_moe_offload_cache()
+                self.verify_graphs[(b, k)] = VerifyGraph(forward, tail, hidden, tail_out)
+        logger.info_rank0(
+            f"Captured MTP verify graphs for draft depths {sorted(self.verify_depths)} x 1..{widest} requests"
         )
         return pool
 
@@ -293,89 +372,107 @@ class GraphRunner:
         return max(self.verify_depths, default=1) - 1 if self.mtp is not None else 0
 
     def _capture_chain_graph(self, pool) -> None:
-        """One chained draft step of a single request, replayed once per chained draft.
+        """One chained draft step of ``B`` = 1..verify_max_reqs requests, replayed once per chained draft.
 
-        The step feeds its state and token back into its own inputs and appends its draft (and confidence) at a
-        device counter, so the host only restages the step's position and attention addressing."""
+        The step feeds its state and tokens back into its own inputs and appends its drafts (and confidence) at a
+        device counter, so the host only restages the step's positions and attention addressing."""
         from freetoken.speculative.accept import tracks_confidence
 
         mtp, with_conf = self.mtp, tracks_confidence()
         steps = self._chain_depth()
-        self.c_state = torch.zeros(1, mtp.store.shape[-1], dtype=mtp.store.dtype, device=self.device)
-        self.c_drafts = torch.zeros(steps, dtype=torch.int32, device=self.device)
-        self.c_conf = torch.zeros(steps, dtype=torch.float32, device=self.device)
-        self.c_next = torch.zeros(1, dtype=torch.int64, device=self.device)
-        self.c_done = 0
-        batch = Batch(reqs=[VerifyRow(self.dummy_req, 0)], phase="decode")
-        batch.padded_reqs = batch.reqs
-        self.attn_backend.prepare_for_capture(batch)
-        self.cbuffer.set_batch(batch)
-        token = self.cbuffer.input_ids
-
-        def step() -> None:
-            state, drafted, conf = mtp.chain_step(self.c_state, token, with_conf)
-            self.c_state.copy_(state)
-            token.copy_(drafted)
-            self.c_drafts.index_copy_(0, self.c_next, drafted)
-            if conf is not None:
-                self.c_conf.index_copy_(0, self.c_next, conf)
-            self.c_next += 1
-
-        graph = torch.cuda.CUDAGraph()
-        with get_global_ctx().forward_batch(batch):
-            step()
-            # a head has no trunk layer to rebuild the per-forward plans, so the warmup's would be baked into the graph
+        for b in range(self.verify_max_reqs, 0, -1):
+            c = ChainGraph(
+                graph=torch.cuda.CUDAGraph(),
+                buffer=GraphCaptureBuffer.init(b, self.device, int(get_global_ctx().page_table[self.dummy_req.table_idx, 0]), mrope=self.mrope),
+                state=torch.zeros(b, mtp.store.shape[-1], dtype=mtp.store.dtype, device=self.device),
+                drafts=torch.zeros(steps, b, dtype=torch.int32, device=self.device),
+                conf=torch.zeros(steps, b, dtype=torch.float32, device=self.device),
+                next=torch.zeros(1, dtype=torch.int64, device=self.device),
+            )
+            batch = Batch(reqs=[VerifyRow(self.dummy_req, 0)] * b, phase="decode")
+            batch.padded_reqs = batch.reqs
             self.attn_backend.prepare_for_capture(batch)
-            with torch.cuda.graph(graph, pool=pool, stream=self.stream):
+            c.buffer.set_batch(batch)
+            if self.linear_backend is not None:
+                self.linear_backend.prepare_for_capture(batch)
+            token = c.buffer.input_ids
+
+            def step(c=c, token=token, b=b) -> None:
+                state, drafted, conf = mtp.chain_step(c.state, token, with_conf)
+                c.state.copy_(state)
+                token.copy_(drafted)
+                c.drafts.index_copy_(0, c.next, drafted.view(1, b))
+                if conf is not None:
+                    c.conf.index_copy_(0, c.next, conf.view(1, b).float())
+                c.next += 1
+
+            with get_global_ctx().forward_batch(batch):
                 step()
-            _upload_graph(graph, self.stream)
-        self.c_next.zero_()
-        self.chain_graph = graph
-        self._reset_moe_offload_cache()
-        logger.info_rank0(f"Captured the MTP chained draft step ({steps} per chain at most)")
+                # a head has no trunk layer to rebuild the per-forward plans, so the warmup's would be baked into the graph
+                self.attn_backend.prepare_for_capture(batch)
+                with torch.cuda.graph(c.graph, pool=pool, stream=self.stream):
+                    step()
+                _upload_graph(c.graph, self.stream)
+            c.next.zero_()
+            self.chain_graphs[b] = c
+            self._reset_moe_offload_cache()
+        logger.info_rank0(f"Captured the MTP chained draft step ({steps} per chain at most, 1..{self.verify_max_reqs} requests)")
 
     def can_replay_chain(self, spec: SpecVerify) -> bool:
-        return self.chain_graph is not None and spec.num_reqs == 1
+        return spec.num_reqs in self.chain_graphs
 
     def begin_chain(self, state: torch.Tensor, token: torch.Tensor) -> None:
-        """Load the first chained step's head state and the first draft."""
-        self.c_state.copy_(state)
-        self.cbuffer.input_ids.copy_(token)
-        self.c_next.zero_()
-        self.c_done = 0
+        """Load the first chained step's head states and the first drafts (one row per request)."""
+        c = self.chain_graphs[state.shape[0]]
+        c.state.copy_(state)
+        c.buffer.input_ids.copy_(token)
+        c.next.zero_()
+        c.done = 0
 
     def replay_chain_step(self, step: Batch) -> torch.Tensor | None:
-        """Run the next chained step on ``step`` (a one-row decode batch with its attention metadata); returns its
-        confidence when a min-p mode (FREETOKEN_SPEC_DRAFT_MIN_P, FREETOKEN_SPEC_LAST_MIN_P) tracks it."""
-        buf = self.cbuffer
+        """Run the next chained step on ``step`` (a decode batch of one row per request with its attention metadata);
+        returns its confidence per request when a min-p mode (FREETOKEN_SPEC_DRAFT_MIN_P, FREETOKEN_SPEC_LAST_MIN_P)
+        tracks it."""
+        c = self.chain_graphs[step.size]
+        buf = c.buffer
         buf.positions.copy_(step.positions)
         buf.out_loc.copy_(step.out_loc)
         if buf.mrope_positions is not None:
             buf.mrope_positions.copy_(step.mrope_positions)
         self.attn_backend.prepare_for_replay(step)
-        self.chain_graph.replay()
-        self.c_done += 1
+        c.graph.replay()
+        c.done += 1
         from freetoken.speculative.accept import tracks_confidence
 
-        return self.c_conf[self.c_done - 1 : self.c_done] if tracks_confidence() else None
+        return c.conf[c.done - 1] if tracks_confidence() else None
 
-    def finish_chain(self, token_pool: torch.Tensor, req: Req, steps: int) -> torch.Tensor:
-        """Put the chain's drafts in the token pool where the verify reads them; returns them as ``[1, steps]``."""
-        drafts = self.c_drafts[:steps]
-        token_pool[req.table_idx, req.cached_len + 2 : req.cached_len + 2 + steps] = drafts
-        return drafts.view(1, steps)
+    def finish_chain(self, token_pool: torch.Tensor, reqs: Sequence[Req], tbl: torch.Tensor, steps: int) -> torch.Tensor:
+        """Put the chain's drafts in the token pool where the verify reads them (request ``i`` at
+        ``cached_len + 2 ..``, table row ``tbl[i]``); returns them as ``[B, steps]``."""
+        c = self.chain_graphs[len(reqs)]
+        drafts = c.drafts[:steps].t()  # [B, steps]
+        if len(reqs) == 1:
+            r = reqs[0]
+            token_pool[r.table_idx, r.cached_len + 2 : r.cached_len + 2 + steps] = drafts[0]
+        else:
+            start = torch.tensor([r.cached_len + 2 for r in reqs], dtype=torch.int64, pin_memory=True).to(
+                self.device, non_blocking=True
+            )
+            cols = start.view(-1, 1) + torch.arange(steps, device=self.device).view(1, -1)
+            token_pool[tbl.view(-1, 1), cols] = drafts.to(token_pool.dtype)
+        return drafts.contiguous()
 
     def can_replay_verify(self, batch: Batch) -> bool:
-        """A one-request verify of a captured depth."""
+        """A verify of a captured request count and depth."""
         spec = batch.spec
-        return spec is not None and spec.num_reqs == 1 and spec.step is None and spec.k in self.verify_graphs
+        return spec is not None and spec.step is None and (spec.num_reqs, spec.k) in self.verify_graphs
 
     def replay_verify(self, batch: Batch, with_tail: bool) -> tuple[torch.Tensor, tuple | None]:
         """Replay the verify's graph: (logits of its rows, the tail's (tokens, drafts, confidence) or None).
 
         ``batch.hidden_states`` is the graph's LM-head input for an eager tail."""
         assert self.can_replay_verify(batch)
-        graph = self.verify_graphs[batch.spec.k]
+        graph = self.verify_graphs[(batch.spec.num_reqs, batch.spec.k)]
         rows = batch.padded_size
         if _STEP_TIMING:
             start_event = torch.cuda.Event(enable_timing=True)
@@ -471,5 +568,5 @@ class GraphRunner:
         self.vbuffer = self.cbuffer = None
         self.v_logits = None
         self.v_snap_slots = None
-        self.chain_graph = None
+        self.chain_graphs = {}
         gc.collect()

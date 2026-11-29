@@ -200,7 +200,7 @@ class GatedDeltaNet(BaseOP):
         decode kernels exactly as a plain decode step would run it. The state after each of the first
         ``k`` steps is copied to that step's snapshot slots, so a partial accept restores it."""
         B = spec.num_reqs
-        if ENV.GDN_FUSED_VERIFY and B == 1 and spec.step is None and spec.k >= 1:
+        if ENV.GDN_FUSED_VERIFY and spec.step is None and spec.k >= 1:
             return self._verify_fused(conv_in, a, b, pool, li, fla, spec, dtype)
         steps = range(spec.k + 1) if spec.step is None else (spec.step,)
         cu = fla.cu_seqlens[: B + 1]
@@ -217,19 +217,49 @@ class GatedDeltaNet(BaseOP):
         return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
 
     def _verify_fused(self, conv_in, a, b, pool, li, fla, spec, dtype) -> torch.Tensor:
-        """``_verify`` for one request (FREETOKEN_GDN_FUSED_VERIFY): its ``k + 1`` rows through one conv
-        update, the recurrence over rows ``0..k-1`` in one kernel that writes the state after each row
-        straight into the snapshot slots (``spec_slot(0..k-1)``, contiguous for request 0), then row ``k``
-        as a decode step. The conv snapshots are the window before the verify shifted by ``s + 1`` rows."""
+        """``_verify`` in a fixed number of launches (FREETOKEN_GDN_FUSED_VERIFY): each request's ``k + 1`` rows
+        through one conv update, then one varlen recurrence over every request's rows that writes the state
+        after each of the first ``k`` rows straight into that request's snapshot slots and leaves the state after
+        all ``k + 1`` in the live slot. The conv snapshots are the window before the verify shifted by ``s + 1`` rows.
+
+        Request ``i``'s snapshot slots are contiguous (``spec_slot(i * K + s)``), so the kernel only needs each
+        request's first slot, taken from ``snap_slots[0]`` on the device (graph-safe, no ``K`` on the host)."""
         from freetoken.kernel.fla import fused_sigmoid_gating_delta_rule_update
 
-        k = spec.k
+        k, B = spec.k, spec.num_reqs
         rows = k + 1
-        idx = fla.cache_indices[:1]
+        idx = fla.cache_indices[:B]
         rec, conv = pool.recurrent_states[li], pool.conv_states[li]
         base = pool.spec_slot(0)
         state_len = self._conv_weight().shape[-1] - 1
+        # rows are step-major (row s * B + i); the conv and the varlen recurrence want each request's rows together
+        x = conv_in.view(rows, B, self.conv_dim).permute(1, 2, 0)  # [B, conv_dim, rows], strided
         prior = conv.index_select(0, idx)[..., :state_len]  # the window before this verify (the kernel keeps it first)
+        window = torch.cat([prior, x], dim=-1)  # built before the conv, which may update its input in place
+        mixed = self._conv_decode(x, idx, pool).transpose(1, 2).reshape(B * rows, self.conv_dim)  # request-major
+        dst = torch.cat(spec.snap_slots[:k])  # step-major, like the stack below
+        conv[:, :, :state_len].index_copy_(
+            0, dst, torch.stack([window[:, :, s + 1 : s + 1 + state_len] for s in range(k)]).flatten(0, 1).to(conv.dtype)
+        )
+        qf, kf, vf = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        q = qf.reshape(1, B * rows, self.num_k_heads, self.head_k_dim).to(dtype)
+        kk = kf.reshape(1, B * rows, self.num_k_heads, self.head_k_dim).to(dtype)
+        v = vf.reshape(1, B * rows, self.num_v_heads, self.head_v_dim).to(dtype)
+
+        def by_request(t):
+            return t.view(rows, B, -1).transpose(0, 1).reshape(B * rows, -1)
+
+        first = (spec.snap_slots[0] - base).to(torch.int32)  # request i's snapshots start at spec_slot(first[i])
+        out = fused_sigmoid_gating_delta_rule_update(
+            A_log=self.A_log, a=by_request(a), dt_bias=self.dt_bias, softplus_beta=1.0, softplus_threshold=20.0,
+            q=q, k=kk, v=v, b=by_request(b),
+            initial_state_source=rec, initial_state_indices=idx,
+            scale=self.head_k_dim ** -0.5, use_qk_l2norm_in_kernel=True,
+            cu_seqlens=fla.cu_seqlens[: B + 1] * rows,  # a verify's rows are decode rows: [0, 1, .., B] -> rows apart
+            intermediate_states_buffer=rec[base : base + pool.num_spec_slots].unsqueeze(1),  # one step per slot
+            intermediate_state_indices=first, intermediate_steps=k,
+        )[0]  # [B * rows, num_v, V], request-major
+        return out.view(B, rows, *out.shape[1:]).transpose(0, 1).reshape(rows * B, *out.shape[1:])
 
     def _fused_tail(self, core_out: torch.Tensor, z: torch.Tensor, total: int) -> torch.Tensor | None:
         """Gated norm, head re-tiling and the q8_1 quantize in one generated kernel, straight into ``out_proj``'s vector GEMV.

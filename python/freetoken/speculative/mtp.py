@@ -248,6 +248,23 @@ class MtpDrafter:
         if not spec and not shadow_path:
             return None, None
         from .draft_head import DraftHead, DraftShadow, head_weight, load_rank
+
+        source = head_weight(self.lm_head)
+        if source is None:
+            logger.warning_rank0("MTP draft head: the LM head is not one packed GGUF segment; drafts keep the target's head")
+            return None, None
+        w, ggml_type, k = source
+        rank = load_rank(os.environ.get("FT_MTP_DRAFT_RANK"))
+        head = DraftHead(w, ggml_type, k, spec, rank) if spec else None
+        if head is not None:
+            logger.info_rank0(f"MTP draft head: {spec}, {head.rows} tokens, {head.megabytes:.0f} MB (target head {w.numel() / 1e6:.0f} MB)")
+        shadow = None
+        if shadow_path:
+            specs = [s for s in os.environ.get("FT_MTP_DRAFT_CANDIDATES", "q4_0,q2_0").split(",") if s]
+            shadow = DraftShadow([DraftHead(w, ggml_type, k, s, rank) for s in specs], shadow_path, w.device)
+            logger.info_rank0(f"MTP draft shadow: {[(h.spec, round(h.megabytes)) for h in shadow.heads]} -> {shadow_path}")
+        return head, shadow
+
     def _draft(self, out: torch.Tensor, with_conf: bool) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The head's greedy draft at each row and, when asked, its softmax probability at temperature 1."""
         if self.draft_head is not None and not with_conf and self.draft_shadow is None:
@@ -323,7 +340,8 @@ class MtpDrafter:
         With FREETOKEN_SPEC_DRAFT_MIN_P the chain stops once no request would verify a further draft,
         and returns ``[B, depth - 1]`` for the deepest request's depth (None if that is 1).
 
-        ``graphs`` (the GraphRunner) replays one captured chain step per draft for a single request."""
+        ``graphs`` (the GraphRunner) replays one captured chain step per draft when it holds a chain graph for
+        this many requests."""
         from freetoken.core import Batch, VerifyRow
         from freetoken.speculative.accept import batch_draft_depth, keeps_last_draft, last_min_p
 
@@ -387,7 +405,7 @@ class MtpDrafter:
         if joint is not None and steps == spec.k - 1 and not keeps_last_draft(joint.tolist(), gate):
             steps -= 1  # one sync per verify: the scheduler cuts the verify to the drafts kept
         if replay:
-            return graphs.finish_chain(token_pool, reqs[0], steps) if steps else None
+            return graphs.finish_chain(token_pool, reqs, tbl, steps) if steps else None
         return torch.stack(drafts[:steps], dim=1) if steps else None
 
 

@@ -1,9 +1,11 @@
-"""MTP verify under CUDA graphs (FREETOKEN_SPEC_VERIFY_GRAPH): GraphRunner capture and replay of a one-request verify
-at every draft depth, the chained draft step, and the engine's choice between replaying a graph and running eagerly.
+"""MTP verify under CUDA graphs (FREETOKEN_SPEC_VERIFY_GRAPH): GraphRunner capture and replay of a verify of one or
+more requests at every draft depth, the chained draft step, and the engine's choice between replaying a graph and
+running eagerly.
 
-The model, attention backend and draft head are small fakes with the real contracts: a verify is a decode batch of
-``1 + k`` VerifyRows, the forward advances a per-slot state row by row and snapshots it after each of the first ``k``
-rows (as GDN does), and everything it reads is a static buffer or a device tensor, so a replay must equal the eager run."""
+The model, attention backend and draft head are small fakes with the real contracts: a verify of ``B`` requests is a
+decode batch of ``(1 + k) * B`` step-major VerifyRows, the forward advances a per-slot state one step of ``B`` rows at a
+time and snapshots it after each of the first ``k`` steps (as GDN does), and everything it reads is a static buffer or a
+device tensor, so a replay must equal the eager run."""
 from __future__ import annotations
 
 from contextlib import nullcontext
@@ -75,17 +77,19 @@ class FakeModel:
         ctx = get_global_ctx()
         batch, pool = ctx.batch, ctx.linear_state_pool
         spec = batch.spec
+        B = spec.num_reqs
         state = pool.recurrent_states[0, :, 0, 0, 0]
         slots = batch.fla_metadata.cache_indices
         kvlen = batch.attn_metadata.kvlen
         outs = []
         for s in range(spec.k + 1):
-            idx = slots[s : s + 1].long()
-            new = state.index_select(0, idx) * 2 + batch.input_ids[s : s + 1].float() + batch.positions[s : s + 1].float()
+            rows = slice(s * B, (s + 1) * B)
+            idx = slots[rows].long()
+            new = state.index_select(0, idx) * 2 + batch.input_ids[rows].float() + batch.positions[rows].float()
             state.index_copy_(0, idx, new)
             if s < spec.k:
                 state.index_copy_(0, spec.snap_slots[s], new)
-            outs.append(new + kvlen[s : s + 1].float() + 1.0)
+            outs.append(new + kvlen[rows].float() + 1.0)
         out = torch.cat(outs)
         batch.hidden_states = out[:, None].expand(-1, WIDTH).contiguous()
         target = out.long() % VOCAB
@@ -120,7 +124,7 @@ def _tail(mtp):
 
 
 class Rig:
-    def __init__(self, depths=range(1, K + 1)):
+    def __init__(self, depths=range(1, K + 1), max_reqs=1):
         from freetoken.engine.graph import GraphRunner
         from freetoken.attention.linear import LinearAttnBackend
         from freetoken.kvcache.linear_state_pool import LinearStatePool
@@ -130,7 +134,7 @@ class Rig:
             name="linear", layer_ids=(0,), num_key_heads=1, num_value_heads=1,
             key_head_dim=2, value_head_dim=2, conv_kernel_dim=2, output_gate="silu",
         )
-        self.pool = LinearStatePool(group, NUM_SLOTS, dtype=torch.float32, device=torch.device("cuda"), tp_size=1, spec_slots=K)
+        self.pool = LinearStatePool(group, NUM_SLOTS, dtype=torch.float32, device=torch.device("cuda"), tp_size=1, spec_slots=K * max_reqs)
         self.ctx = Context(page_size=1)
         self.ctx.linear_state_pool = self.pool
         # the runner aims its capture's K/V writes at the dummy request's first page (upstream 340db81e)
@@ -145,7 +149,7 @@ class Rig:
                 stream=self.stream, device=torch.device("cuda"), forward=FakeModel().forward, attn_backend=self.backend,
                 cuda_graph_bs=[], cuda_graph_max_bs=1, free_memory=1 << 30, max_seq_len=64,
                 dummy_req=self.dummy, verify_depths=depths, verify_tail=_tail(self.mtp), mtp=self.mtp,
-                linear_backend=LinearAttnBackend(torch.device("cuda"), self.pool),
+                linear_backend=LinearAttnBackend(torch.device("cuda"), self.pool), verify_max_reqs=max_reqs,
             )
         torch.cuda.synchronize()
 
@@ -172,6 +176,37 @@ class Rig:
         self.backend.prepare_metadata(batch)
         return batch
 
+    def multi_verify(self, k, reqs):
+        """A live verify of several requests ``[(cached_len, slot, tokens), ...]``, step-major as the scheduler stages
+        it, request ``i`` snapshotting into ``spec_slot(i * K + s)``."""
+        from freetoken.attention.linear import FLAMetadata
+
+        dev = "cuda"
+        B = len(reqs)
+        live = [SimpleNamespace(table_idx=slot, linear_slot_idx=slot, cached_len=c, device_len=c + 1 + k, extend_len=1 + k)
+                for c, slot, _ in reqs]
+        rows = [VerifyRow(r, s) for s in range(k + 1) for r in live]
+        batch = Batch(reqs=rows, phase="decode")
+        batch.padded_reqs = rows
+        batch.spec = SpecVerify(
+            reqs=live, k=k, first_drafts=[0] * B,
+            snap_slots=[torch.tensor([self.pool.spec_slot(i * K + s) for i in range(B)], dtype=torch.int64, device=dev)
+                        for s in range(k)],
+        )
+        batch.capture_hidden = True
+        batch.input_ids = torch.tensor([t[s] for s in range(k + 1) for _, _, t in reqs], dtype=torch.int32, device=dev)
+        batch.positions = torch.tensor([c + s for s in range(k + 1) for c, _, _ in reqs], dtype=torch.int32, device=dev)
+        batch.out_loc = batch.positions.clone()
+        batch.linear_table_idx = torch.tensor([slot for _ in range(k + 1) for _, slot, _ in reqs], dtype=torch.int32, device=dev)
+        batch.fla_metadata = FLAMetadata(
+            cu_seqlens=torch.arange(len(rows) + 1, dtype=torch.int32, device=dev), cache_indices=batch.linear_table_idx
+        )
+        batch.mtp_plan = MtpPlan(store_idx=torch.tensor(
+            [self.mtp.store_index(slot, s) for s in range(k + 1) for _, slot, _ in reqs], dtype=torch.int64, device=dev
+        ))
+        self.backend.prepare_metadata(batch)
+        return batch
+
     def state(self):
         return self.pool.recurrent_states.clone()
 
@@ -193,7 +228,7 @@ class Rig:
 @pytest.mark.parametrize("k", [1, 2, 3])
 def test_replay_of_each_depth_equals_the_eager_verify(k):
     rig = Rig()
-    assert sorted(rig.runner.verify_graphs) == [1, 2, 3]
+    assert sorted(rig.runner.verify_graphs) == [(1, 1), (1, 2), (1, 3)]
     tokens = [5, 9, 13, 2]
     start = rig.state()
     start[0, 3, 0, 0, 0] = 7.0  # the request's live state, away from the dummy slot the graphs were captured on
@@ -248,13 +283,13 @@ def test_a_replay_without_the_tail_leaves_the_sample_and_head_to_the_caller():
     assert logits.shape == (3, VOCAB)
 
 
-def test_only_a_single_request_verify_of_a_captured_depth_replays():
+def test_only_a_verify_of_a_captured_depth_and_request_count_replays():
     rig = Rig(depths=[1, 2])
     runner = rig.runner
-    assert sorted(runner.verify_graphs) == [1, 2]
+    assert sorted(runner.verify_graphs) == [(1, 1), (1, 2)]
     assert runner.can_replay_verify(rig.verify_batch(2, 5, 1, [1, 2, 3]))
     assert not runner.can_replay_verify(rig.verify_batch(3, 5, 1, [1, 2, 3, 4])), "depth 3 was not captured"
-    assert not runner.can_replay_verify(rig.verify_batch(2, 5, 1, [1, 2, 3], num_reqs=2)), "two requests"
+    assert not runner.can_replay_verify(rig.verify_batch(2, 5, 1, [1, 2, 3], num_reqs=2)), "two requests were not captured"
     sequential = rig.verify_batch(2, 5, 1, [1, 2, 3])
     sequential.spec.step = 0
     assert not runner.can_replay_verify(sequential), "a sequential verify runs one step per forward"
@@ -276,14 +311,14 @@ def test_the_attention_capture_covers_every_row_count():
 
 def test_no_verify_depths_captures_nothing():
     rig = Rig(depths=[])
-    assert rig.runner.verify_graphs == {} and rig.runner.chain_graph is None
+    assert rig.runner.verify_graphs == {} and rig.runner.chain_graphs == {}
     assert not rig.runner.can_replay_verify(rig.verify_batch(1, 5, 1, [1, 2]))
 
 
 def test_the_chained_step_replays_like_the_eager_chain():
     rig = Rig()
     runner, mtp = rig.runner, rig.mtp
-    assert runner.chain_graph is not None
+    assert sorted(runner.chain_graphs) == [1]
     spec = SimpleNamespace(num_reqs=1)
     assert runner.can_replay_chain(spec) and not runner.can_replay_chain(SimpleNamespace(num_reqs=2))
     token_pool = torch.zeros(NUM_SLOTS, 32, dtype=torch.int32, device="cuda")
@@ -306,7 +341,7 @@ def test_the_chained_step_replays_like_the_eager_chain():
                 step.out_loc = step.positions.clone()
                 rig.backend.prepare_metadata(step)
                 assert runner.replay_chain_step(step) is None
-            drafts = runner.finish_chain(token_pool, req, steps)
+            drafts = runner.finish_chain(token_pool, [req], torch.tensor([req.table_idx], device="cuda"), steps)
         torch.cuda.synchronize()
         return drafts
 
@@ -320,6 +355,100 @@ def test_the_chained_step_replays_like_the_eager_chain():
         assert drafts.tolist() == [expected]
         assert token_pool[2, 11 : 11 + steps].tolist() == expected and token_pool.sum().item() == sum(expected)
     assert rig.backend.replays[-3:] == [1, 1, 1]
+
+
+def test_two_request_graphs_cover_every_row_count():
+    rig = Rig(max_reqs=2)
+    assert sorted(rig.runner.verify_graphs) == [(b, k) for b in (1, 2) for k in (1, 2, 3)]
+    assert sorted(rig.runner.chain_graphs) == [1, 2]
+    # chain steps of 1 and 2 rows, then (1 + depth) * B rows for each depth and request count
+    assert rig.backend.capture_bs == [1, 2, 3, 4, 6, 8]
+
+
+@pytest.mark.parametrize("k", [1, 2, 3])
+def test_a_two_request_replay_equals_the_eager_verify(k):
+    rig = Rig(max_reqs=2)
+    reqs = [(10, 3, [5, 9, 13, 2]), (17, 1, [7, 1, 4, 11])]
+    start = rig.state()
+    start[0, 3, 0, 0, 0] = 7.0
+    start[0, 1, 0, 0, 0] = -2.0
+
+    rig.pool.recurrent_states.copy_(start)
+    rig.mtp.store.zero_()  # capture left the dummy request's head states in the store
+    eager_logits, eager_tokens, eager_drafts, eager_hidden = rig.eager(rig.multi_verify(k, reqs))
+    eager_state, eager_store = rig.state(), rig.mtp.store.clone()
+
+    rig.pool.recurrent_states.copy_(start)
+    rig.mtp.store.zero_()
+    batch = rig.multi_verify(k, reqs)
+    assert rig.runner.can_replay_verify(batch)
+    logits, tail = rig.replay(batch)
+
+    assert torch.equal(logits.float(), eager_logits)
+    assert torch.equal(batch.hidden_states, eager_hidden)
+    assert torch.equal(tail[0], eager_tokens) and torch.equal(tail[1], eager_drafts)
+    assert torch.equal(rig.state(), eager_state), "live states and every request's snapshots"
+    assert torch.equal(rig.mtp.store, eager_store)
+    assert rig.backend.replays[-1] == (k + 1) * 2
+    # the second request's snapshots are its own slots, not the first's
+    for s in range(k):
+        assert not torch.equal(rig.state()[0, rig.pool.spec_slot(s)], rig.state()[0, rig.pool.spec_slot(K + s)])
+
+
+def test_a_one_request_verify_still_replays_on_a_two_request_runner():
+    rig = Rig(max_reqs=2)
+    start = rig.state()
+    rig.pool.recurrent_states.copy_(start)
+    eager = rig.eager(rig.verify_batch(2, 10, 3, [5, 9, 13]))
+    eager_state = rig.state()
+    rig.pool.recurrent_states.copy_(start)
+    logits, tail = rig.replay(rig.verify_batch(2, 10, 3, [5, 9, 13]))
+    assert torch.equal(logits.float(), eager[0]) and torch.equal(tail[0], eager[1])
+    assert torch.equal(rig.state(), eager_state)
+    assert rig.backend.replays[-1] == 3
+
+
+def test_the_two_request_chained_step_replays_like_the_eager_chain():
+    rig = Rig(max_reqs=2)
+    runner, mtp = rig.runner, rig.mtp
+    assert runner.can_replay_chain(SimpleNamespace(num_reqs=2))
+    token_pool = torch.zeros(NUM_SLOTS, 32, dtype=torch.int32, device="cuda")
+    reqs = [SimpleNamespace(table_idx=2, cached_len=9), SimpleNamespace(table_idx=4, cached_len=14)]
+    tbl = torch.tensor([2, 4], device="cuda")
+
+    def eager(state0, token0, steps):
+        state, token, out = state0.clone(), token0.clone(), []
+        for _ in range(steps):
+            state, token, _ = mtp.chain_step(state, token, False)
+            out.append(token.tolist())
+        return [list(col) for col in zip(*out)]  # [B, steps]
+
+    def replayed(state0, token0, steps):
+        runner.begin_chain(state0, token0)
+        with torch.cuda.stream(rig.stream):
+            for j in range(steps):
+                rows = [VerifyRow(r, j) for r in reqs]
+                step = Batch(reqs=rows, phase="decode")
+                step.padded_reqs = rows
+                step.positions = torch.tensor([r.cached_len + j for r in reqs], dtype=torch.int32, device="cuda")
+                step.out_loc = step.positions.clone()
+                rig.backend.prepare_metadata(step)
+                assert runner.replay_chain_step(step) is None
+            drafts = runner.finish_chain(token_pool, reqs, tbl, steps)
+        torch.cuda.synchronize()
+        return drafts
+
+    for steps, base, first in [(2, 3.0, [17, 30]), (1, 11.0, [5, 6])]:
+        state0 = torch.arange(2 * WIDTH, dtype=torch.float32, device="cuda").view(2, WIDTH) + base
+        token0 = torch.tensor(first, dtype=torch.int32, device="cuda")
+        expected = eager(state0, token0, steps)
+        token_pool.zero_()
+        drafts = replayed(state0, token0, steps)
+        assert drafts.tolist() == expected
+        assert token_pool[2, 11 : 11 + steps].tolist() == expected[0]
+        assert token_pool[4, 16 : 16 + steps].tolist() == expected[1]
+        assert token_pool.sum().item() == sum(map(sum, expected))
+    assert rig.backend.replays[-3:] == [2, 2, 2]
 
 
 class FakeGraphs:
