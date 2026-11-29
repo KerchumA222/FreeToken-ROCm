@@ -184,6 +184,17 @@ def test_skip_stacks_with_bias(monkeypatch, bias):
     try:
         importlib.reload(route_skip)
         assert route_skip.enabled() and route_bias.active()
+        cache = _cache({0: [2]}, host={0: [3]})
+        experts = SimpleNamespace(layer_id=0, offload_cache=cache)
+        rows = 9 if bias == "FT_ROUTE_BIAS_PREFILL" else 1
+        assert route_bias.selection_bias(experts, rows, IDS.device).max() == 0.5
+        assert route_skip.apply(cache, 0, IDS, WEIGHTS) is not None
+        with route_bias.exact_routing():
+            assert not route_bias.active()
+            assert route_bias.selection_bias(experts, rows, IDS.device) is None
+            assert route_skip.apply(cache, 0, IDS, WEIGHTS) is None
+        assert route_bias.active()
+        assert route_skip.apply(cache, 0, IDS, WEIGHTS) is not None
     finally:
         monkeypatch.undo()
         importlib.reload(route_bias)

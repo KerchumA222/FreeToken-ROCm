@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import heapq
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import List, NamedTuple, Optional, Tuple
 
@@ -45,6 +46,7 @@ class HybridMatch(NamedTuple):
     cached_len: int               # truncated to the deepest LIVE-snapshot boundary
     mamba_value: Optional[int]    # GDN snapshot slot to restore from (None = cold start)
     node: RadixTreeNode           # the matched node (lock target)
+    spilled: Optional[RadixTreeNode] = None  # a deeper node whose snapshot is in host RAM (restore, then match again)
 
 
 class EvictResult(NamedTuple):
@@ -71,6 +73,10 @@ class HybridRadixCache:
         self.full_protected = 0
         self.mamba_evictable = 0     # number of live, unlocked snapshots
         self.mamba_protected = 0
+        # Optional host tier (HostStateSpill): evicted LEAF snapshots move to host RAM and keep their node and KV.
+        self.spill = None
+        self._spilled: "OrderedDict[int, RadixTreeNode]" = OrderedDict()  # uuid -> node, oldest first
+        self._keep: Optional[RadixTreeNode] = None  # being restored: never dropped to make room
 
     # ---------------------------------------------------------------- match / insert
     def match_prefix(self, input_ids: torch.Tensor) -> HybridMatch:
@@ -80,12 +86,15 @@ class HybridRadixCache:
         node, _ = self._walk(input_ids)
         # walk up to the deepest node whose END boundary has a live snapshot
         cur, end_len = node, self._path_len(node)
+        spilled = None
         while not cur.is_root():
             if cur.mamba_value is not None:
-                return HybridMatch(self._collect_kv(cur), end_len, cur.mamba_value, cur)
+                return HybridMatch(self._collect_kv(cur), end_len, cur.mamba_value, cur, spilled)
+            if spilled is None and cur.mamba_spill is not None:
+                spilled = cur
             end_len -= cur.length
             cur = cur.parent
-        return HybridMatch(self.empty, 0, None, self.root)
+        return HybridMatch(self.empty, 0, None, self.root, spilled)
 
     def insert(self, input_ids: torch.Tensor, kv_indices: torch.Tensor,
                mamba_value: int) -> Tuple[int, bool]:
@@ -162,6 +171,7 @@ class HybridRadixCache:
             kv.append(node.value)
             self.full_evictable -= node.length
             self._free_node_mamba(node, mamba)
+            self._forget_spill(node)
             parent, casc = self._cascade_tombstone_leaves(self._unlink(node), kv)
             freed += casc
             if parent.is_leaf() and parent.ref_count == 0 and not parent.is_root():
@@ -180,7 +190,9 @@ class HybridRadixCache:
             node = heapq.heappop(cands)
             if node.mamba_value is None or node.mamba_ref_count != 0 or node.is_root():
                 continue
-            if node.is_leaf() and node.ref_count == 0:
+            if node.is_leaf() and self._spill_node(node, mamba, kv):
+                freed += 1  # the state moved to host RAM; node and KV stay
+            elif node.is_leaf() and node.ref_count == 0:
                 kv.append(node.value)
                 self.full_evictable -= node.length
                 self._free_node_mamba(node, mamba)
@@ -190,6 +202,57 @@ class HybridRadixCache:
                 self._free_node_mamba(node, mamba)  # tombstone internal (or locked-KV) node
                 freed += 1
         return EvictResult(torch.cat(kv) if kv else self.empty, mamba)
+
+    # ---------------------------------------------------------------- host tier
+    def _spill_node(self, node: RadixTreeNode, mamba: List[int], kv: List[torch.Tensor]) -> bool:
+        """Move a leaf's snapshot to host RAM (dropping the oldest host copy if the tier is full); False if no tier."""
+        if self.spill is None:
+            return False
+        if not self.spill.free and self._spilled:
+            oldest = next(iter(self._spilled.values()))
+            if oldest is self._keep:
+                return False
+            self._drop_spill(oldest, kv)
+        idx = self.spill.save(node.mamba_value)
+        if idx is None:
+            return False
+        self._free_node_mamba(node, mamba)
+        node.mamba_spill = idx
+        self._spilled[node.uuid] = node
+        return True
+
+    def _forget_spill(self, node: RadixTreeNode) -> None:
+        if node.mamba_spill is not None:
+            self.spill.release(node.mamba_spill)
+            node.mamba_spill = None
+            del self._spilled[node.uuid]
+
+    def _drop_spill(self, node: RadixTreeNode, kv: List[torch.Tensor]) -> None:
+        """Discard a host copy; a leaf left with no snapshot goes the way evict_mamba sends one (KV freed, unlinked)."""
+        self._forget_spill(node)
+        if node.is_leaf() and node.ref_count == 0 and not node.is_root():
+            kv.append(node.value)
+            self.full_evictable -= node.length
+            self._cascade_tombstone_leaves(self._unlink(node), kv)
+
+    def touch_spill(self, node: RadixTreeNode) -> None:
+        """Mark a host copy about to be restored: the newest, and not to be dropped while its slot is found."""
+        self._spilled.move_to_end(node.uuid)
+        self._keep = node
+
+    def restore_spilled(self, node: RadixTreeNode, slot: int) -> None:
+        """Copy a host snapshot into ``slot`` and attach it to its node again."""
+        self.spill.load(node.mamba_spill, slot)
+        self._forget_spill(node)
+        self._keep = None
+        node.mamba_value = slot
+        node.timestamp = time.monotonic_ns()
+        if node.mamba_ref_count == 0:
+            self.mamba_evictable += 1
+
+    @property
+    def spilled_count(self) -> int:
+        return len(self._spilled)
 
     @property
     def full_evictable_size(self) -> int:
@@ -211,6 +274,10 @@ class HybridRadixCache:
         # (KV/page conservation is checked by CacheManager.check_integrity.)
         for n in self._snapshot_nodes():
             assert n.mamba_value is not None and n.mamba_ref_count >= 0 and n.ref_count >= 0
+        for n in self._spilled.values():
+            assert n.mamba_value is None and n.mamba_spill is not None
+        if self.spill is not None:
+            assert len(self._spilled) + len(self.spill.free) == self.spill.capacity
 
     # ---------------------------------------------------------------- helpers
     def _free_node_mamba(self, node: RadixTreeNode, out: List[int]) -> None:
@@ -231,7 +298,7 @@ class HybridRadixCache:
         Keeps the 'a leaf always carries a live snapshot' invariant (sglang
         _iteratively_delete_tombstone_leaf). Returns (highest surviving ancestor, freed_tokens)."""
         freed = 0
-        while (parent.mamba_value is None and parent.is_leaf()
+        while (parent.mamba_value is None and parent.mamba_spill is None and parent.is_leaf()
                and parent.ref_count == 0 and not parent.is_root()):
             kv_out.append(parent.value)
             self.full_evictable -= parent.length

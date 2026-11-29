@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, List, Tuple
 import torch
 from freetoken.core import Req
 from freetoken.kvcache import BaseCacheHandle, MatchResult, create_prefix_cache
-from freetoken.utils import align_down, div_ceil
+from freetoken.utils import align_down, div_ceil, init_logger
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from .utils import PendingReq
@@ -103,6 +105,43 @@ class CacheManager:
         # radix_lookahead keys position i by (t_i, t_{i+1}), so a hit also matches the token after it and a draft whose KV slot i depends on t_{i+1} (MTP) never reuses a slot written for a different next token
         assert not (radix_lookahead and self.is_swa), "the SWA radix cache keeps token keys"
         self.radix_lookahead = radix_lookahead
+        self.durable_prefixes = None
+        self._attach_state_spill()
+
+    def _attach_state_spill(self) -> None:
+        """FT_LINEAR_STATE_SPILL=N: keep up to N evicted GDN snapshots in host RAM (kvcache/linear_state_spill.py)."""
+        if not self.is_hybrid or self.linear_state_pool is None:
+            return
+        from freetoken.kvcache.linear_state_spill import HostStateSpill, spill_capacity
+
+        n = spill_capacity()
+        if n > 0:
+            if getattr(self, "_state_spill", None) is None:
+                self._state_spill = HostStateSpill(self.linear_state_pool, n)
+                logger.info("GDN snapshots spill to host RAM: %d x %.1f MiB", n,
+                            self._state_spill.bytes_per_snapshot / 2**20)
+            self._state_spill.reset()
+            self.prefix_cache.spill = self._state_spill
+
+    def match_hybrid(self, keys: torch.Tensor):
+        """``prefix_cache.match_prefix`` that first brings back a host-RAM snapshot deeper than the live match."""
+        m = self.prefix_cache.match_prefix(keys)
+        if m.spilled is None:
+            return m
+        pc, pool = self.prefix_cache, self.linear_state_pool
+        node = m.spilled
+        pc.touch_spill(node)
+        try:
+            if pool.num_free_slots < 1:
+                self.ensure_mamba_slots(1)
+            if pool.num_free_slots < 1 or node.mamba_spill is None:
+                return m
+            slot, = pool.alloc(1)
+            pc.restore_spilled(node, slot)
+        finally:
+            pc._keep = None
+        logger.info("Restored a GDN snapshot from host RAM (%d spilled)", pc.spilled_count)
+        return self.prefix_cache.match_prefix(keys)
 
     # ----- capability hooks (defaults; plugged-in pools may narrow them) -----
     supports_runtime_rebuild = True
@@ -150,7 +189,9 @@ class CacheManager:
             return MatchResult(SWACacheHandle(m.cached_len, m.node, m.kv_indices))
         if self.is_hybrid:
             from freetoken.kvcache.hybrid_radix_cache import HybridCacheHandle
-            m = self.prefix_cache.match_prefix(ids)
+            m = self.durable_prefixes.match(req, limit) if self.durable_prefixes is not None and not req.mm_items else None
+            if m is None:
+                m = self.match_hybrid(ids)
             return MatchResult(
                 HybridCacheHandle(m.cached_len, m.node, m.kv_indices), mamba_value=m.mamba_value)
         return self.prefix_cache.match_prefix(ids)
@@ -413,6 +454,14 @@ class CacheManager:
         if self.is_swa:
             return self._cache_req_swa(req, finished=finished)
         if self.is_hybrid:
+            if req.durable_seed:
+                if not finished:
+                    return  # retain the seed's own exact-routing pages through all chunks
+                if not self.durable_prefixes.save_seed(req):
+                    self.unlock(req.cache_handle)
+                    self._free(self.page_table[req.table_idx, :req.cached_len])
+                    self._free_req_slots(req, keep_live=False)
+                    return
             return self._cache_req_hybrid(req, finished=finished)
         # ==================================== valid cache region ====================================
         # [0, req.cached_len)                       This part is valid for attention kernel read/write.
@@ -482,7 +531,7 @@ class CacheManager:
                 and 0 < L <= req.cached_len
                 and align_down(L, self.page_size) == L
                 and req.mamba_ping_pong is not None
-                and len(keys := self._keys(req.input_ids, L)) == L
+                and len(keys := self._keys(req.input_ids, L, namespace=req.durable_namespace)) == L
             ):
                 frozen_idx = 1 - req.mamba_next_track_idx
                 frozen = req.mamba_ping_pong[frozen_idx]
@@ -498,7 +547,7 @@ class CacheManager:
             # remain as reuse points).
             insert_len = align_down(req.cached_len, self.page_size)
             keep_live = False
-            keys = self._keys(req.input_ids, insert_len)
+            keys = self._keys(req.input_ids, insert_len, namespace=req.durable_namespace)
             if insert_len == req.cached_len and insert_len > 0 and len(keys) == insert_len:
                 prefix_len, mamba_exist = self.prefix_cache.insert(keys, page_indices[:insert_len], req.linear_slot_idx)
                 self.unlock(old_handle)
@@ -514,7 +563,7 @@ class CacheManager:
         L = req.mamba_last_track_seqlen
         if L is None:
             return  # no ×64 boundary crossed this chunk; req keeps its pages (committed later)
-        keys = self._keys(req.input_ids, L)
+        keys = self._keys(req.input_ids, L, namespace=req.durable_namespace)
         if align_down(L, self.page_size) != L or len(keys) != L:
             # page_size>1, or a lookahead key short of the token after L: insert would attach a
             # state that encodes L tokens to a SHORTER node -- a future hit would COW-restore an
@@ -737,6 +786,7 @@ class CacheManager:
         self.page_table = page_table
         self.free_slots = torch.arange(num_pages, dtype=torch.int32, device=device) * self.page_size
         self.prefix_cache = self._make_prefix_cache(device, self.page_size, self.cache_type)
+        self._attach_state_spill()
         # The discarded hybrid tree owned donated GDN-snapshot slots; rebuild is idle-only, so
         # reclaim the whole LinearStatePool free-list (else those slots leak -> admission hangs).
         if self.is_hybrid:
@@ -795,13 +845,19 @@ class CacheManager:
         if len(indices) > 0:
             self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
 
-    def _keys(self, ids: torch.Tensor, n: int) -> torch.Tensor:
+    def _keys(self, ids: torch.Tensor, n: int, *, namespace: int | None = None) -> torch.Tensor:
         """Radix keys of the first ``n`` positions of ``ids``; with radix_lookahead, fewer when the token after them is not known yet."""
-        if not self.radix_lookahead:
-            return ids[:n]
-        m = max(0, min(n, len(ids) - 1))
-        # ids stay below 2^31 (multimodal pseudo ids included), so a pair packs into one int64
-        return (ids[:m].to(torch.int64) << 31) | ids[1 : m + 1].to(torch.int64)
+        if self.radix_lookahead:
+            m = max(0, min(n, len(ids) - 1))
+            # ids stay below 2^31 (multimodal pseudo ids included), so a pair packs into one int64
+            keys = (ids[:m].to(torch.int64) << 31) | ids[1 : m + 1].to(torch.int64)
+        else:
+            keys = ids[:n]
+        if namespace is not None and len(keys):
+            # The verified content hash already binds the original first token and its lookahead.
+            keys = keys.clone()
+            keys[0] = namespace
+        return keys
 
     def rollback_tail(self, req: Req, keep_len: int, drop_len: int) -> None:
         """Free the slots allocated for positions [keep_len, drop_len), rounded out to whole pages as allocate_paged allocates them.

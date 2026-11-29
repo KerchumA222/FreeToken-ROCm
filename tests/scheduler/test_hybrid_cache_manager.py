@@ -272,3 +272,103 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
             print(f"{name}: PASS")
+
+
+# ---------------------------------------------------------------- host-RAM snapshot tier (FT_LINEAR_STATE_SPILL)
+def _spill_cm(monkeypatch, capacity):
+    monkeypatch.setenv("FT_LINEAR_STATE_SPILL", str(capacity))
+    pool = _pool(8)
+    cm = CacheManager(64, 1, torch.zeros(4, 64, dtype=torch.int32), "hybrid_radix", linear_state_pool=pool)
+    assert cm.prefix_cache.spill is not None
+    return cm, pool
+
+
+def _donate(cm, pool, ids, value):
+    """Cache ``ids`` with a snapshot whose state is all ``value``, as a finished request would."""
+    slot, = pool.alloc(1)
+    pool.recurrent_states[:, slot] = value
+    pool.conv_states[:, slot] = value
+    kv = cm._allocate(len(ids))
+    cm.prefix_cache.insert(torch.tensor(ids, dtype=torch.int32), kv, slot)
+    return slot
+
+
+def _hold_all(pool):
+    """Take every free slot, as running requests would."""
+    return pool.alloc(pool.num_free_slots)
+
+
+def _state(pool, slot):
+    return float(pool.recurrent_states[0, slot].float().mean()), float(pool.conv_states[0, slot].float().mean())
+
+
+def test_spilled_snapshot_keeps_its_kv_and_comes_back(monkeypatch):
+    cm, pool = _spill_cm(monkeypatch, 2)
+    _donate(cm, pool, [1, 2, 3, 4], 1.0)      # agent A's last turn (older)
+    _donate(cm, pool, [5, 6, 7, 8], 2.0)      # agent B's
+    held = _hold_all(pool)
+    kv_before = cm.prefix_cache.full_evictable
+
+    cm.ensure_mamba_slots(1)                  # A's snapshot goes to host RAM; node and KV stay
+    assert cm.prefix_cache.spilled_count == 1
+    assert cm.prefix_cache.full_evictable == kv_before
+    reuse, = pool.alloc(1)
+    pool.recurrent_states[:, reuse] = 9.0     # the freed slot is reused at once
+    pool.conv_states[:, reuse] = 9.0
+    held.append(reuse)
+
+    # A's next turn: no free slot, so B's snapshot spills to make room, then A's comes back
+    mr = cm.match_req(_pend([1, 2, 3, 4, 10]))
+    assert mr.cuda_handle.cached_len == 4
+    assert _state(pool, mr.mamba_value) == (1.0, 1.0)
+    assert cm.prefix_cache.spilled_count == 1  # now B's
+    mrB = cm.match_req(_pend([5, 6, 7, 8, 11]))
+    assert mrB.cuda_handle.cached_len == 4 and _state(pool, mrB.mamba_value) == (2.0, 2.0)
+    pool.free(held)
+    cm.check_integrity()
+
+
+def test_a_full_host_tier_never_drops_the_snapshot_being_restored(monkeypatch):
+    cm, pool = _spill_cm(monkeypatch, 1)
+    _donate(cm, pool, [1, 2, 3, 4], 1.0)
+    _donate(cm, pool, [5, 6, 7, 8], 2.0)
+    held = _hold_all(pool)
+    cm.ensure_mamba_slots(1)                  # A spills, filling the one host buffer
+    held += pool.alloc(1)
+    mr = cm.match_req(_pend([1, 2, 3, 4, 10]))
+    # B could not spill (A held the buffer), so it was evicted the old way: KV freed, node gone
+    assert mr.cuda_handle.cached_len == 4 and _state(pool, mr.mamba_value) == (1.0, 1.0)
+    assert cm.match_req(_pend([5, 6, 7, 8, 11])).cuda_handle.cached_len == 0
+    assert cm.prefix_cache.spilled_count == 0
+    pool.free(held)
+    cm.check_integrity()
+
+
+def test_the_oldest_host_copy_is_dropped_with_its_kv(monkeypatch):
+    cm, pool = _spill_cm(monkeypatch, 1)
+    _donate(cm, pool, [1, 2, 3, 4], 1.0)
+    _donate(cm, pool, [5, 6, 7, 8], 2.0)
+    held = _hold_all(pool)
+    cm.ensure_mamba_slots(2)                  # A spills, then B spills and pushes A's copy out
+    assert cm.prefix_cache.spilled_count == 1
+    assert cm.match_req(_pend([1, 2, 3, 4, 10])).cuda_handle.cached_len == 0
+    pool.free(held)
+    cm.check_integrity()
+
+
+def test_evicting_a_spilled_leafs_kv_frees_its_host_copy(monkeypatch):
+    cm, pool = _spill_cm(monkeypatch, 2)
+    _donate(cm, pool, [1, 2, 3, 4], 1.0)
+    held = _hold_all(pool)
+    cm.ensure_mamba_slots(1)
+    assert cm.prefix_cache.spilled_count == 1
+    assert cm.flush() == 4
+    assert cm.prefix_cache.spilled_count == 0 and len(cm.prefix_cache.spill.free) == 2
+    pool.free(held)
+    cm.check_integrity()
+
+
+def test_no_host_tier_by_default(monkeypatch):
+    monkeypatch.delenv("FT_LINEAR_STATE_SPILL", raising=False)
+    cm = CacheManager(64, 1, torch.zeros(4, 64, dtype=torch.int32), "hybrid_radix", linear_state_pool=_pool())
+    assert cm.prefix_cache.spill is None

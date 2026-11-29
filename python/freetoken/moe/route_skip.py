@@ -184,6 +184,8 @@ def apply(cache, layer_id: int, topk_ids: torch.Tensor, topk_weights: torch.Tens
 
     A dropped route repeats its token's top expert, which is fetched anyway, with weight 0: the cache kernel adds a
     per-layer base to every id, so a -1 would read another layer's slot."""
+    if route_bias.exact_routing_enabled.get():
+        return None
     ratio = _ratio_for(layer_id)
     if not ratio or topk_ids.shape[0] > _DECODE_MAX_ROWS:
         return None

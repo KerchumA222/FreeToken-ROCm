@@ -33,6 +33,8 @@ class RadixTreeNode:
         # whose end boundary is unchanged. Forward-compat seam for SWA.
         self.mamba_value: int | None = None
         self.mamba_ref_count: int = 0
+        # Host-RAM copy of an evicted snapshot (HostStateSpill buffer index); the node keeps its KV meanwhile.
+        self.mamba_spill: int | None = None
 
         # SWA second currency (SWARadixCache). Unlike the GDN snapshot above, SWA stores NO
         # separate slot: ``value`` (full-pool page indices) is canonical and each window tier's

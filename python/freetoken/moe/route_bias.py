@@ -10,6 +10,8 @@ softmax routers, sigmoid probabilities for sigmoid routers. Routing weights are 
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 
@@ -17,15 +19,28 @@ _ROUTE_BIAS = float(os.environ.get("FT_ROUTE_BIAS", "0") or 0)
 _PREFILL_BIAS = float(os.environ.get("FT_ROUTE_BIAS_PREFILL", "0") or 0)
 _HOST_BIAS = float(os.environ.get("FT_ROUTE_BIAS_HOST", "0") or 0)
 _DECODE_MAX_ROWS = 8
+exact_routing_enabled = ContextVar("exact_routing_enabled", default=False)
+
+
+@contextmanager
+def exact_routing():
+    """Ignore cache-aware routing approximations for this eager forward."""
+    token = exact_routing_enabled.set(True)
+    try:
+        yield
+    finally:
+        exact_routing_enabled.reset(token)
 
 
 def active() -> bool:
     """Whether any of the three biases is set."""
-    return bool(_ROUTE_BIAS or _PREFILL_BIAS or _HOST_BIAS)
+    return bool(_ROUTE_BIAS or _PREFILL_BIAS or _HOST_BIAS) and not exact_routing_enabled.get()
 
 
 def selection_bias(experts, num_rows: int, device: torch.device) -> torch.Tensor | None:
     """Return per-expert score offsets for the current layer, or ``None`` when disabled."""
+    if exact_routing_enabled.get():
+        return None
     decode = num_rows <= _DECODE_MAX_ROWS
     margin = _ROUTE_BIAS if decode else _PREFILL_BIAS
     host_margin = _HOST_BIAS if decode else 0.0
@@ -55,6 +70,8 @@ def selection_bias(experts, num_rows: int, device: torch.device) -> torch.Tensor
 def fused_terms(experts, num_rows: int):
     """``selection_bias`` as the router kernel's ``cache_terms`` -- ``(slot_row, margin, held_row, host_margin)`` -- so the bias is
     built inside the kernel, or ``None`` when it is off or its host row is not pinned (the copy there is the graph tier's)."""
+    if exact_routing_enabled.get():
+        return None
     decode = num_rows <= _DECODE_MAX_ROWS
     margin = _ROUTE_BIAS if decode else _PREFILL_BIAS
     host_margin = _HOST_BIAS if decode else 0.0

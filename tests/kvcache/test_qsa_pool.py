@@ -147,6 +147,93 @@ def test_shadow_row_is_shared_by_a_whole_group():
     assert pool.cmp_k_cache(1)[16].abs().sum().item() == 0.0
 
 
+def test_durable_prefix_restores_qsa_pages_and_state_to_new_locations(tmp_path):
+    import json
+
+    from freetoken.core import Req, SamplingParams
+    from freetoken.kvcache.durable_prefix import DurablePrefixes, token_digest
+    from freetoken.kvcache.linear_state_pool import LinearStatePool
+    from freetoken.models.config import LinearGatedDeltaGroupConfig, SlotStateSpec
+    from freetoken.scheduler.cache import CacheManager
+    from freetoken.scheduler.utils import PendingReq
+
+    group = LinearGatedDeltaGroupConfig(name="linear", layer_ids=(0,), num_key_heads=2,
+                                        num_value_heads=2, key_head_dim=16, value_head_dim=16,
+                                        conv_kernel_dim=4, output_gate="silu")
+    spec = SlotStateSpec(name="ple_conv", shape=(4, 3), layer_ids=(1,))
+    states = LinearStatePool(group, 8, torch.bfloat16, DEV, tp_size=1, slot_states=(spec,))
+    pool = _pool(kv_cache_dtype="turboquant_4bit_nc")
+    page_table = torch.zeros((1, 256), dtype=torch.int32)
+    source = CacheManager(4, 64, page_table, "hybrid_radix", linear_state_pool=states, radix_lookahead=True)
+    tokens = torch.arange(129, dtype=torch.int32)
+    (tmp_path / "seeds.json").write_text(json.dumps([{"tokens": 129, "sha256": token_digest(tokens)}]))
+    source.durable_prefixes = DurablePrefixes(tmp_path, "test", source, pool, 8 << 20)
+    approximate_start = source._allocate(1)
+    pages = source._allocate(2)
+    approximate_end = source._allocate(1)
+    approximate_slot, = states.alloc(1)
+    slot, = states.alloc(1)
+    locations = (pages[:, None] + torch.arange(64, dtype=torch.int32)).flatten()
+    kk, vv = pool.k_cache(1), pool.v_cache(7)
+    kk[1].fill_(17)
+    kk[2].fill_(93)
+    vv[1:3].fill_(32)
+    pool.k_norm_cache(1)[64:192].fill_(.75)
+    pool.v_scale_cache(1)[64:192].fill_(.125)
+    pool.v_zero_cache(1)[64:192].fill_(.25)
+    pool.cmp_k_cache(0)[16:32].fill_(.5)
+    pool.cmp_k_cache(0)[32:48].fill_(.625)
+    states.conv_states[:, slot].fill_(1.5)
+    states.recurrent_states[:, slot].fill_(2.5)
+    states.slot_states["ple_conv"][:, slot].fill_(3.5)
+    approximate_locations = (
+        torch.cat((approximate_start, approximate_end))[:, None] + torch.arange(64, dtype=torch.int32)
+    ).flatten()
+    source.prefix_cache.insert(source._keys(tokens, 128), approximate_locations, approximate_slot)
+    params = SamplingParams(max_tokens=1)
+    pending = PendingReq(0, tokens, params)
+    assert source.prefix_cache.match_prefix(source._keys(tokens, 128)).cached_len == 128
+    assert source.match_req(pending).cuda_handle.cached_len == 0
+    assert pending.durable_seed
+    page_table[0, :128] = locations
+    spare, = states.alloc(1)
+    seed = Req(input_ids=tokens, table_idx=0, cached_len=128, output_len=1, uid=0,
+               sampling_params=params, cache_handle=None, prompt_len=len(tokens),
+               durable_seed=True, durable_namespace=pending.durable_namespace,
+               mamba_last_track_seqlen=128, mamba_ping_pong=(slot, spare), mamba_next_track_idx=1)
+    assert source.durable_prefixes.save_seed(seed)
+
+    restored_states = LinearStatePool(group, 8, torch.bfloat16, DEV, tp_size=1, slot_states=(spec,))
+    restored_pool = _pool(kv_cache_dtype="turboquant_4bit_nc")
+    dest = CacheManager(4, 64, page_table, "hybrid_radix", linear_state_pool=restored_states, radix_lookahead=True)
+    dest.durable_prefixes = DurablePrefixes(tmp_path, "test", dest, restored_pool, 8 << 20)
+    wrong = tokens.clone()
+    wrong[-1] += 1
+    assert dest.match_req(PendingReq(0, wrong, None)).cuda_handle.cached_len == 0
+    hit = dest.match_req(PendingReq(1, tokens, None))
+    assert hit.cuda_handle.cached_len == 128 and hit.mamba_value != slot
+    assert torch.equal(hit.cuda_handle.get_matched_indices(), torch.arange(128, dtype=torch.int32))
+    torch.testing.assert_close(restored_pool.k_cache(1)[:2], kk[1:3], rtol=0, atol=0)
+    torch.testing.assert_close(restored_pool.v_cache(7)[:2], vv[1:3], rtol=0, atol=0)
+    for name in ("k_norm_cache", "v_scale_cache", "v_zero_cache"):
+        torch.testing.assert_close(getattr(restored_pool, name)(1)[:128], getattr(pool, name)(1)[64:192], rtol=0, atol=0)
+    torch.testing.assert_close(restored_pool.cmp_k_cache(0)[:32], pool.cmp_k_cache(0)[16:48], rtol=0, atol=0)
+    for a, b in ((restored_states.conv_states, states.conv_states),
+                 (restored_states.recurrent_states, states.recurrent_states),
+                 (restored_states.slot_states["ple_conv"], states.slot_states["ple_conv"])):
+        torch.testing.assert_close(a[:, hit.mamba_value], b[:, slot], rtol=0, atol=0)
+
+    assert dest.flush() == 128
+    packed, = (tmp_path / "test").glob("*.safetensors")
+    with packed.open("r+b") as f:
+        f.seek(-1, 2)
+        value = f.read(1)[0]
+        f.seek(-1, 2)
+        f.write(bytes((value ^ 1,)))
+    assert dest.match_req(PendingReq(2, tokens, None)).cuda_handle.cached_len == 0
+    assert len(dest.free_slots) == 4 and restored_states.num_free_slots == 7
+
+
 def test_rebuild_resizes_every_tier_and_keeps_identity():
     pool = _pool(num_pages=4)
     ident = id(pool)

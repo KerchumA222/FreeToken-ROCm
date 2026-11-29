@@ -101,7 +101,13 @@ class Scheduler(SchedulerIOMixin):
                 None,
             ) or getattr(self.engine.kv_cache, "sliding_window_size", None),
             prefix_replay_tokens=(self.engine.dflash.context_window if self.engine.dflash is not None else None),
+            radix_lookahead=(self.spec is not None and self.spec.radix_lookahead)
+            or (bool(os.getenv("FT_DURABLE_PREFIX_DIR")) and _in_tree_mtp(config)),
         )
+        if os.getenv("FT_DURABLE_PREFIX_DIR"):
+            from freetoken.kvcache.durable_prefix import open_durable_prefixes
+
+            self.cache_manager.durable_prefixes = open_durable_prefixes(self.engine, self.cache_manager, config)
         token_headroom = config.decode_rows_per_req - 1
         self.decode_manager = DecodeManager(config.page_size, token_headroom=token_headroom)
         self._bidirectional_mm = any(getattr(g, "bidirectional_mm_blocks", False) for g in config.model_config.attention_groups)
@@ -188,6 +194,7 @@ class Scheduler(SchedulerIOMixin):
         self._mtp = getattr(self.engine, "mtp", None)
         self._dflash = getattr(self.engine, "dflash", None)
         self.spec_stats = {"rounds": 0, "drafted": 0, "accepted": 0}
+        self._log_spec_bench = os.getenv("FT_SPEC_BENCH_COUNTERS") == "1"
         if self._mtp is not None:
             # a chunk's last row needs the next prompt token for the draft head
             self.prefill_manager.write_next_token = True
@@ -464,6 +471,9 @@ class Scheduler(SchedulerIOMixin):
                         # are freed below/already; shipping this token would append past the
                         # client's terminal reply.
                         continue
+                    if spec is not None:
+                        self._commit_verified(batch, i, req, output, reply, new_finished_reqs)
+                        continue
                     msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
                     req.stats.stamp_token(now)
                     reply.append(msg)
@@ -471,6 +481,14 @@ class Scheduler(SchedulerIOMixin):
                     if msg.finished or req.sampling_params.timings_per_token:
                         msg.timings = req.stats.finish(req.input_ids.numel() - req.prompt_len)
                     finished = msg.finished
+                    if draft_tokens_cpu is not None:
+                        req.pending_draft, req.pending_slot = int(draft_tokens_cpu[i]), 0
+                        if getattr(output, "draft_conf_cpu", None) is not None:
+                            req.pending_conf = float(output.draft_conf_cpu[i])
+                    dflash_drafts = getattr(output, "dflash_drafts_cpu", None)
+                    if dflash_drafts is not None:
+                        req.pending_drafts = [int(t) for t in dflash_drafts[i].tolist()]
+                        req.pending_draft = req.pending_drafts[0]
 
                     # NOTE: overlap scheduling may make the request freed twice, skip second free
                     if finished and req not in self.finished_reqs:
@@ -489,6 +507,11 @@ class Scheduler(SchedulerIOMixin):
                         self.cache_manager.cache_req(req, finished=False)
 
         self.finished_reqs = new_finished_reqs
+        if self._log_spec_bench and any(msg.finished for msg in reply):
+            stats = self.spec_stats
+            positions = getattr(self, "spec_position_stats", {})
+            accepted = "/".join(map(str, positions.get("accepted", ()))) or "-"
+            logger.info_rank0(f"SPEC_BENCH {stats['rounds']} {stats['drafted']} {stats['accepted']} {accepted}")
         # Stamp each reply with the post-batch KV page occupancy so the frontend (shell
         # status bar) can show live KV usage without a separate query.
         used, total = self._kv_usage_pages()
@@ -1440,7 +1463,22 @@ class Scheduler(SchedulerIOMixin):
             self.cache_manager.snapshot_toolcall_anchor(batch.reqs)
         if batch.phase == "verify":
             return self.spec.verify_step(batch, sample_args)
-        forward_output = self.engine.forward_batch(batch, sample_args)
+        seeds = [req for req in batch.reqs if req.durable_seed] if batch.is_prefill else []
+        if seeds:
+            from freetoken.moe.route_bias import exact_routing
+
+            for req in seeds:
+                if req.cached_len == req.prompt_len - 1:
+                    # A chunk may end exactly at the seed boundary, leaving only the lookahead.
+                    dst = req.mamba_ping_pong[req.mamba_next_track_idx]
+                    self.cache_manager.linear_state_pool.copy_from(req.linear_slot_idx, dst)
+                    req.mamba_last_track_seqlen = req.cached_len
+                    req.mamba_next_track_idx = 1 - req.mamba_next_track_idx
+            # The routing switch is global, so other prompts sharing this prefill batch get exact routing too.
+            with exact_routing():
+                forward_output = self.engine.forward_batch(batch, sample_args)
+        else:
+            forward_output = self.engine.forward_batch(batch, sample_args)
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
