@@ -1,0 +1,173 @@
+{
+  "short_chat_warmup": {
+    "pairs": [
+      {
+        "cold": {
+          "ttft_s": 2.7230863709992263,
+          "prompt_tokens": 1548,
+          "cached_tokens": null
+        },
+        "warmup": {
+          "ttft_s": 2.6724410860042553,
+          "prompt_tokens": 1544,
+          "cached_tokens": null
+        },
+        "primed": {
+          "ttft_s": 2.6746536530263256,
+          "prompt_tokens": 1545,
+          "cached_tokens": null
+        }
+      },
+      {
+        "warmup": {
+          "ttft_s": 2.6851634990016464,
+          "prompt_tokens": 1542,
+          "cached_tokens": null
+        },
+        "primed": {
+          "ttft_s": 2.6679719789826777,
+          "prompt_tokens": 1543,
+          "cached_tokens": null
+        },
+        "cold": {
+          "ttft_s": 2.6726580529939383,
+          "prompt_tokens": 1546,
+          "cached_tokens": null
+        }
+      },
+      {
+        "cold": {
+          "ttft_s": 2.674180317000719,
+          "prompt_tokens": 1544,
+          "cached_tokens": null
+        },
+        "warmup": {
+          "ttft_s": 2.689623173995642,
+          "prompt_tokens": 1542,
+          "cached_tokens": null
+        },
+        "primed": {
+          "ttft_s": 2.664987045020098,
+          "prompt_tokens": 1543,
+          "cached_tokens": null
+        }
+      }
+    ],
+    "primed_cached_tokens_from_scheduler_log": 0
+  },
+  "long_chat_warmup": {
+    "pairs": [
+      {
+        "cold": {
+          "ttft_s": 11.237001591012813,
+          "prompt_tokens": 6653,
+          "cached_tokens": null
+        },
+        "warmup": {
+          "ttft_s": 11.18782874502358,
+          "prompt_tokens": 6647,
+          "cached_tokens": null
+        },
+        "primed": {
+          "ttft_s": 0.9057654500065837,
+          "prompt_tokens": 6648,
+          "cached_tokens": null
+        }
+      },
+      {
+        "warmup": {
+          "ttft_s": 11.18571545300074,
+          "prompt_tokens": 6654,
+          "cached_tokens": null
+        },
+        "primed": {
+          "ttft_s": 0.9453039809886832,
+          "prompt_tokens": 6655,
+          "cached_tokens": null
+        },
+        "cold": {
+          "ttft_s": 11.179597375012236,
+          "prompt_tokens": 6652,
+          "cached_tokens": null
+        }
+      },
+      {
+        "cold": {
+          "ttft_s": 11.197392878995743,
+          "prompt_tokens": 6654,
+          "cached_tokens": null
+        },
+        "warmup": {
+          "ttft_s": 11.178058841003804,
+          "prompt_tokens": 6651,
+          "cached_tokens": null
+        },
+        "primed": {
+          "ttft_s": 0.9223509969888255,
+          "prompt_tokens": 6652,
+          "cached_tokens": null
+        }
+      }
+    ],
+    "primed_cached_tokens_from_scheduler_log": 6592
+  },
+  "short_aligned_warmup": {
+    "pairs": [
+      {
+        "cold": {
+          "ttft_s": 2.749085507937707,
+          "prompt_tokens": 1545,
+          "cached_tokens": null
+        },
+        "warmup": {
+          "seconds": 2.594955602893606,
+          "prompt_tokens": 1473,
+          "shared_tokens": 1530,
+          "target_cached_tokens": 1472
+        },
+        "primed": {
+          "ttft_s": 0.8783791300375015,
+          "prompt_tokens": 1543,
+          "cached_tokens": null
+        }
+      },
+      {
+        "warmup": {
+          "seconds": 2.6212552739307284,
+          "prompt_tokens": 1473,
+          "shared_tokens": 1528,
+          "target_cached_tokens": 1472
+        },
+        "primed": {
+          "ttft_s": 0.873110800050199,
+          "prompt_tokens": 1541,
+          "cached_tokens": null
+        },
+        "cold": {
+          "ttft_s": 2.758901807013899,
+          "prompt_tokens": 1545,
+          "cached_tokens": null
+        }
+      },
+      {
+        "cold": {
+          "ttft_s": 2.7567869479535148,
+          "prompt_tokens": 1544,
+          "cached_tokens": null
+        },
+        "warmup": {
+          "seconds": 2.5996417329879478,
+          "prompt_tokens": 1473,
+          "shared_tokens": 1529,
+          "target_cached_tokens": 1472
+        },
+        "primed": {
+          "ttft_s": 0.8820935830008239,
+          "prompt_tokens": 1542,
+          "cached_tokens": null
+        }
+      }
+    ],
+    "primed_cached_tokens_from_scheduler_log": 1472
+  }
+}
