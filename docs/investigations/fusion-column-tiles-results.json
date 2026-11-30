@@ -1,0 +1,1618 @@
+[
+  {
+    "case": "softmax_pool",
+    "ratio": 4,
+    "rows": 1,
+    "width": 512,
+    "generated_us": 2.9498305916786194,
+    "hand_us": 3.1968307495117188,
+    "speedup": 1.0837336755981442,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 32,
+        "num_warps": 4,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10
+        ],
+        "axis": "r"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool_norm",
+    "ratio": 4,
+    "rows": 1,
+    "width": 512,
+    "generated_us": 3.0522549152374268,
+    "hand_us": 5.884510278701782,
+    "speedup": 1.927922287658612,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10,
+          11,
+          12,
+          17,
+          19,
+          20
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 13,
+        "fused_users": [
+          15,
+          16,
+          17,
+          19,
+          20
+        ],
+        "axis": "d"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool_norm_q8",
+    "ratio": 4,
+    "rows": 1,
+    "width": 512,
+    "generated_us": 3.2976549863815308,
+    "hand_us": 8.608739376068115,
+    "speedup": 2.6105639952087167,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      }
+    ],
+    "parity": {
+      "code_delta": 0,
+      "changed_code_fraction": 0.0
+    },
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10,
+          11,
+          12,
+          17,
+          19,
+          20,
+          21
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 13,
+        "fused_users": [
+          15,
+          16,
+          17,
+          19,
+          20,
+          21
+        ],
+        "axis": "d"
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 21,
+        "producer": 20
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool",
+    "ratio": 4,
+    "rows": 4,
+    "width": 512,
+    "generated_us": 2.9482048749923706,
+    "hand_us": 3.2058298587799072,
+    "speedup": 1.087383677427846,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 32,
+        "num_warps": 4,
+        "block_m": 4
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10
+        ],
+        "axis": "r"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool_norm",
+    "ratio": 4,
+    "rows": 4,
+    "width": 512,
+    "generated_us": 3.06753009557724,
+    "hand_us": 5.90116024017334,
+    "speedup": 1.9237497453347314,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10,
+          11,
+          12,
+          17,
+          19,
+          20
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 13,
+        "fused_users": [
+          15,
+          16,
+          17,
+          19,
+          20
+        ],
+        "axis": "d"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool_norm_q8",
+    "ratio": 4,
+    "rows": 4,
+    "width": 512,
+    "generated_us": 3.309580087661743,
+    "hand_us": 8.650864362716675,
+    "speedup": 2.6138857902147374,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      }
+    ],
+    "parity": {
+      "code_delta": 0,
+      "changed_code_fraction": 0.0
+    },
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10,
+          11,
+          12,
+          17,
+          19,
+          20,
+          21
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 13,
+        "fused_users": [
+          15,
+          16,
+          17,
+          19,
+          20,
+          21
+        ],
+        "axis": "d"
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 21,
+        "producer": 20
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool",
+    "ratio": 128,
+    "rows": 1,
+    "width": 512,
+    "generated_us": 4.036681950092316,
+    "hand_us": 20.726261138916016,
+    "speedup": 5.134479603586808,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 32,
+        "block_k": 1024,
+        "num_warps": 4,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      512
+    ],
+    "opportunities": [
+      {
+        "kind": "strided_reduction",
+        "root": 3,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 6,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 9,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10
+        ],
+        "axis": "r"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool_norm",
+    "ratio": 128,
+    "rows": 1,
+    "width": 512,
+    "generated_us": 6.860611438751221,
+    "hand_us": 23.188090324401855,
+    "speedup": 3.379886841197144,
+    "kernels": 2,
+    "configs": [
+      {
+        "block_n": 16,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      },
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      512,
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "strided_reduction",
+        "root": 3,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 6,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 9,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10,
+          11,
+          12,
+          17,
+          19,
+          20
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_axis_boundary",
+        "root": 13,
+        "axis": "d",
+        "upstream_axes": [
+          "r"
+        ]
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 13,
+        "fused_users": [
+          15,
+          16,
+          17,
+          19,
+          20
+        ],
+        "axis": "d"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool_norm_q8",
+    "ratio": 128,
+    "rows": 1,
+    "width": 512,
+    "generated_us": 6.898486018180847,
+    "hand_us": 26.2209415435791,
+    "speedup": 3.800970455615078,
+    "kernels": 2,
+    "configs": [
+      {
+        "block_n": 16,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      },
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 1,
+        "block_m": 1
+      }
+    ],
+    "parity": {
+      "code_delta": 0,
+      "changed_code_fraction": 0.0
+    },
+    "column_tiles": [
+      512,
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "strided_reduction",
+        "root": 3,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 6,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 9,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10,
+          11,
+          12,
+          17,
+          19,
+          20,
+          21
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_axis_boundary",
+        "root": 13,
+        "axis": "d",
+        "upstream_axes": [
+          "r"
+        ]
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 13,
+        "fused_users": [
+          15,
+          16,
+          17,
+          19,
+          20,
+          21
+        ],
+        "axis": "d"
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 21,
+        "producer": 20
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool",
+    "ratio": 128,
+    "rows": 4,
+    "width": 512,
+    "generated_us": 5.53010880947113,
+    "hand_us": 20.9143328666687,
+    "speedup": 3.7819025967174116,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 64,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      512
+    ],
+    "opportunities": [
+      {
+        "kind": "strided_reduction",
+        "root": 3,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 6,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 9,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10
+        ],
+        "axis": "r"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool_norm",
+    "ratio": 128,
+    "rows": 4,
+    "width": 512,
+    "generated_us": 8.485663533210754,
+    "hand_us": 23.559086322784424,
+    "speedup": 2.7763399091397014,
+    "kernels": 2,
+    "configs": [
+      {
+        "block_n": 16,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      },
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4,
+        "block_m": 4
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      512,
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "strided_reduction",
+        "root": 3,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 6,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 9,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10,
+          11,
+          12,
+          17,
+          19,
+          20
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_axis_boundary",
+        "root": 13,
+        "axis": "d",
+        "upstream_axes": [
+          "r"
+        ]
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 13,
+        "fused_users": [
+          15,
+          16,
+          17,
+          19,
+          20
+        ],
+        "axis": "d"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "softmax_pool_norm_q8",
+    "ratio": 128,
+    "rows": 4,
+    "width": 512,
+    "generated_us": 8.557137846946716,
+    "hand_us": 26.40641689300537,
+    "speedup": 3.0858935972881962,
+    "kernels": 2,
+    "configs": [
+      {
+        "block_n": 16,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      },
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4,
+        "block_m": 1
+      }
+    ],
+    "parity": {
+      "code_delta": 0,
+      "changed_code_fraction": 0.0
+    },
+    "column_tiles": [
+      512,
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "strided_reduction",
+        "root": 3,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 6,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 6,
+        "fused_users": [
+          7,
+          8
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "stable_softmax",
+        "root": 7,
+        "axis": "r"
+      },
+      {
+        "kind": "strided_reduction",
+        "root": 9,
+        "axis": "r",
+        "contiguous_axes": [
+          "d"
+        ]
+      },
+      {
+        "kind": "softmax_weighted_reduction",
+        "root": 9,
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_epilogue",
+        "root": 9,
+        "fused_users": [
+          10,
+          11,
+          12,
+          17,
+          19,
+          20,
+          21
+        ],
+        "axis": "r"
+      },
+      {
+        "kind": "reduction_axis_boundary",
+        "root": 13,
+        "axis": "d",
+        "upstream_axes": [
+          "r"
+        ]
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 13,
+        "fused_users": [
+          15,
+          16,
+          17,
+          19,
+          20,
+          21
+        ],
+        "axis": "d"
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 21,
+        "producer": 20
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "layernorm",
+    "rows": 1,
+    "width": 512,
+    "generated_us": 2.952454388141632,
+    "hand_us": 2.9763543605804443,
+    "speedup": 1.0080949506061143,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          10,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "centered_variance",
+        "root": 6,
+        "axis": "h"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 6,
+        "fused_users": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "layernorm_q8",
+    "rows": 1,
+    "width": 512,
+    "generated_us": 3.0362293124198914,
+    "hand_us": 5.698734521865845,
+    "speedup": 1.8769117663658685,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 1,
+        "block_m": 1
+      }
+    ],
+    "parity": {
+      "code_delta": 0,
+      "changed_code_fraction": 0.0
+    },
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "centered_variance",
+        "root": 6,
+        "axis": "h"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 6,
+        "fused_users": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 14,
+        "producer": 13
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "layernorm",
+    "rows": 4,
+    "width": 512,
+    "generated_us": 2.9607048630714417,
+    "hand_us": 2.984878718852997,
+    "speedup": 1.0081648988668452,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 2,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          10,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "centered_variance",
+        "root": 6,
+        "axis": "h"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 6,
+        "fused_users": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "layernorm_q8",
+    "rows": 4,
+    "width": 512,
+    "generated_us": 3.047654926776886,
+    "hand_us": 5.718984007835388,
+    "speedup": 1.876519535590476,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 1,
+        "block_m": 1
+      }
+    ],
+    "parity": {
+      "code_delta": 0,
+      "changed_code_fraction": 0.0
+    },
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "centered_variance",
+        "root": 6,
+        "axis": "h"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 6,
+        "fused_users": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 14,
+        "producer": 13
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "layernorm",
+    "rows": 1,
+    "width": 1024,
+    "generated_us": 2.9591792821884155,
+    "hand_us": 2.9839548468589783,
+    "speedup": 1.008372444623308,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          10,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "centered_variance",
+        "root": 6,
+        "axis": "h"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 6,
+        "fused_users": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "layernorm_q8",
+    "rows": 1,
+    "width": 1024,
+    "generated_us": 3.1751543283462524,
+    "hand_us": 5.709284543991089,
+    "speedup": 1.7981124548880472,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      }
+    ],
+    "parity": {
+      "code_delta": 0,
+      "changed_code_fraction": 0.0
+    },
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "centered_variance",
+        "root": 6,
+        "axis": "h"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 6,
+        "fused_users": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 14,
+        "producer": 13
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "layernorm",
+    "rows": 4,
+    "width": 1024,
+    "generated_us": 2.964729368686676,
+    "hand_us": 2.9966551065444946,
+    "speedup": 1.0107685167472675,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4,
+        "block_m": 1
+      }
+    ],
+    "parity": {},
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          10,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "centered_variance",
+        "root": 6,
+        "axis": "h"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 6,
+        "fused_users": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      }
+    ],
+    "selected_backend": "generated"
+  },
+  {
+    "case": "layernorm_q8",
+    "rows": 4,
+    "width": 1024,
+    "generated_us": 3.1917551159858704,
+    "hand_us": 5.738758444786072,
+    "speedup": 1.7979945942730893,
+    "kernels": 1,
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8,
+        "block_m": 1
+      }
+    ],
+    "parity": {
+      "code_delta": 0,
+      "changed_code_fraction": 0.0
+    },
+    "column_tiles": [
+      null
+    ],
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 3,
+        "fused_users": [
+          4,
+          5,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "centered_variance",
+        "root": 6,
+        "axis": "h"
+      },
+      {
+        "kind": "scalar_row_reduction",
+        "root": 6,
+        "fused_users": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "axis": "h"
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 14,
+        "producer": 13
+      }
+    ],
+    "selected_backend": "generated"
+  }
+]

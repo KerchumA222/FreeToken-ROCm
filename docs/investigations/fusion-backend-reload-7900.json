@@ -1,0 +1,32 @@
+{
+  "measurements": null,
+  "selections": {
+    "1": {
+      "key": "ft_native_80f678ef1c2ac7f5",
+      "backend": "hip"
+    },
+    "2": {
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "backend": "hip"
+    },
+    "3": {
+      "backend": "fallback"
+    },
+    "4": {
+      "backend": "fallback"
+    }
+  },
+  "report": {
+    "preparation": {
+      "source": "cache",
+      "selected_rows": [
+        1,
+        2
+      ],
+      "compiled": [
+        "hip:inline",
+        "hip:split"
+      ]
+    }
+  }
+}

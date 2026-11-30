@@ -1,0 +1,19 @@
+{
+  "measurements": null,
+  "selections": {
+    "1": "triton",
+    "4": "triton"
+  },
+  "report": {
+    "preparation": {
+      "source": "cache",
+      "selected_rows": [
+        1,
+        4
+      ],
+      "compiled": [
+        "triton"
+      ]
+    }
+  }
+}

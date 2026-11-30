@@ -1,0 +1,158 @@
+--- a/compile.py
++++ b/compile.py
+@@ -33,7 +33,7 @@
+ 
+ import torch
+ 
+-from .ir import INDEX_DTYPES, ROWS, WEIGHT_BYTES, Graph, Node
++from .ir import IQ4_NL_VALUES, INDEX_DTYPES, ROWS, WEIGHT_BYTES, Graph, Node
+ 
+ MAX_STATIC = 16  # an axis this small or smaller may be unrolled in the program
+ _TORCH_DTYPES = {"f32": torch.float32, "f16": torch.float16, "bf16": torch.bfloat16, "q8_1": torch.uint8,
+@@ -897,6 +897,11 @@
+                         self.inner_lines.append(f"{wt}_bits = tl.load({block} + {header + (4 if five else 0)} + {wt}_e % 16, mask={mask}, other=0)")
+                         self.inner_lines.append(f"{wt}_q = (({wt}_bits >> (({wt}_e % 32 // 16) * 4)) & 15).to(tl.int32)"
+                                                 + (" - 8" if w.dtype == "q4_0" else ""))
++                        if w.dtype == "iq4_nl":
++                            lookup = str(IQ4_NL_VALUES[-1])
++                            for code in range(14, -1, -1):
++                                lookup = f"tl.where({wt}_q == {code}, {IQ4_NL_VALUES[code]}, {lookup})"
++                            self.inner_lines.append(f"{wt}_q = {lookup}")
+                         if five:
+                             self.inner_lines.append(f"{wt}_hi = tl.load({block} + {header} + ({wt}_e % 32 // 8), mask={mask}, other=0)")
+                             self.inner_lines.append(f"{wt}_q = ({wt}_q | ((({wt}_hi >> ({wt}_e % 8)) & 1).to(tl.int32) << 4))"
+@@ -979,6 +984,17 @@
+         self._by_buffer = {name: self._nodes[i] for i, name in plan.buffers.items()}
+         self.output_names = list(g.outputs)
+         self._accumulators: dict[tuple, torch.Tensor] = {}  # per state shape: the INT32 scratch of an accumulating scatter
++        self._buffer_meta = {name: (self.numel(n), ROWS in n.axes, n.op == "scatter")
++                             for name, n in self._by_buffer.items()}
++        self._required = tuple(n.attr["name"] for n in self._nodes.values() if n.op in ("input", "scatter"))
++        self._accumulating = {plan.buffers[n.id]: n for n in self._nodes.values()
++                              if n.op == "scatter" and n.attr.get("accumulate") is not None}
++        self._allocations = tuple((name, self.numel(n), _TORCH_DTYPES[n.dtype],
++                                   n.op == "q8" and self.numel(n) != self.numel(n.args[0]) // Q8_BLOCK * Q8_BLOCK_BYTES)
++                                  for name, n in self._by_buffer.items() if n.op not in ("input", "scatter"))
++        default = KernelConfig()
++        self._default_configs = tuple((default.block_n, default.block_k, default.num_warps, default.block_m) for _ in built)
++        self._launches = {}
+ 
+     def numel(self, n: Node) -> int:
+         k = math.prod(self.plan.graph.sizes[a] for a in n.axes if a != ROWS)
+@@ -1022,68 +1038,84 @@
+         rows = None
+         tensors = dict(tensors)
+         for name, t in tensors.items():
+-            n = self._by_buffer[name]
+-            if ROWS in n.axes and t.dim() == 1 and self.numel(n) == 1:  # one value per row, such as a position
++            count, row_axis, scatter = self._buffer_meta[name]
++            if row_axis and t.dim() == 1 and count == 1:  # one value per row, such as a position
+                 t = tensors[name] = t.view(-1, 1)
+-            if n.op == "scatter":  # the caller's cache or state: any number of rows, contiguous within a row
+-                assert t.dim() == 2 and t.shape[1] == self.numel(n) and t.stride(1) == 1, name
+-            elif ROWS in n.axes:
++            if scatter:  # the caller's cache or state: any number of rows, contiguous within a row
++                assert t.dim() == 2 and t.shape[1] == count and t.stride(1) == 1, name
++            elif row_axis:
+                 rows = t.shape[0] if rows is None else rows
+-                assert t.dim() == 2 and t.shape == (rows, self.numel(n)) and t.stride(1) == 1, name
++                assert t.dim() == 2 and t.shape == (rows, count) and t.stride(1) == 1, name
+             else:
+-                assert t.is_contiguous() and t.numel() == self.numel(n), name
++                assert t.is_contiguous() and t.numel() == count, name
+         assert rows is not None, "no input with a row axis"
+-        accumulators = {name: n for name, n in ((self.plan.buffers[n.id], n) for n in self._nodes.values() if n.op == "scatter")
+-                        if n.attr.get("accumulate") is not None}
+-        missing = [n.attr["name"] for n in self._nodes.values() if n.op == "input" and n.attr["name"] not in tensors]
+-        missing += [n.attr["name"] for n in self._nodes.values() if n.op == "scatter" and n.attr["name"] not in tensors]
++        missing = [name for name in self._required if name not in tensors]
+         assert not missing, f"inputs or scatter buffers not given: {missing}"
+-        self._check_aliases(tensors)
+-        bufs = dict(tensors)
++        if any(name in tensors for name in self.output_names):
++            self._check_aliases(tensors)
++        bufs = tensors
+         device = next(iter(tensors.values())).device
+-        for name in accumulators:  # kept between calls: the finishing launch leaves it zero, so no fill per call
++        for name in self._accumulating:  # kept between calls: the finishing launch leaves it zero, so no fill per call
+             state = tensors[name]
+             key = (name, state.device, tuple(state.shape))
+             if key not in self._accumulators:
+-                self._accumulators[key] = torch.zeros(state.shape, dtype=_accumulator_dtype(accumulators[name].attr["accumulate"])[0],
++                self._accumulators[key] = torch.zeros(state.shape, dtype=_accumulator_dtype(self._accumulating[name].attr["accumulate"])[0],
+                                                       device=state.device)
+             bufs[name + ACC_SUFFIX] = self._accumulators[key]
+-        for nid, name in self.plan.buffers.items():
++        for name, count, dtype, padded in self._allocations:
+             if name not in bufs:
+-                n = self._nodes[nid]
+                 # a q8 row padded past its values must read zero there; an exact fit needs no fill
+-                padded = n.op == "q8" and self.numel(n) != self.numel(n.args[0]) // Q8_BLOCK * Q8_BLOCK_BYTES
+                 alloc = torch.zeros if padded else torch.empty
+-                bufs[name] = alloc((rows, self.numel(n)), dtype=_TORCH_DTYPES[n.dtype], device=device)
++                bufs[name] = alloc((rows, count), dtype=dtype, device=device)
++        key = rows, tuple((c.block_n, c.block_k, c.num_warps, c.block_m) for c in configs) if configs else self._default_configs
++        launches = self._launches.get(key)
++        if launches is None:
++            launches = self._prepare_launches(*key)
++            if len(self._launches) >= 64:
++                self._launches.clear()
++            self._launches[key] = launches
++        for launch, params, strided, options in launches:
++            args = [bufs[p] for p in params] + [bufs[p].stride(0) for p in strided]
++            launch(*args, rows, **options)
++        for name, n in self._accumulating.items():
++            _accumulate_finish(bufs[name], bufs[name + ACC_SUFFIX], n.attr["accumulate"])
++        return {name: bufs[name] for name in self.output_names}
++
++    def _prepare_launches(self, rows, configs):
++        """Cache shape/configuration arithmetic and launch wrappers, never tensors or streams."""
++        assert len(configs) == len(self.built), "one configuration per generated kernel is required"
++        launches = []
+         full_block_m = max(1, 1 << (rows - 1).bit_length())
+-        configs = configs or [KernelConfig() for _ in self.built]
+-        for b, cfg in zip(self.built, configs):
++        for b, values in zip(self.built, configs):
++            cfg = KernelConfig(*values)
+             if cfg.block_m is not None:
+                 block_m = cfg.block_m
+-            elif b.row_block is not None or b.chunk_size is not None:  # untuned row kernel: rows per program within a tile budget
+-                block_m = max(1, min(full_block_m, 16, (1 << 14) // max(b.row_block or cfg.block_k, 1)))
++            elif b.row_block is not None:
++                # Whole-row reductions already fill a tile; separate CTAs expose independent rows.
++                block_m = 1
++            elif b.chunk_size is not None:
++                block_m = max(1, min(full_block_m, 16, (1 << 14) // max(cfg.block_k, 1)))
+             else:
+                 block_m = full_block_m
+             assert block_m > 0 and block_m & (block_m - 1) == 0, "row tile must be a positive power of two"
+             row_groups = triton_cdiv(rows, block_m)
+-            args = [bufs[p] for p in b.params] + [bufs[p].stride(0) for p in b.strided]
++            options = dict(BLOCK_M=block_m, BLOCK_N=1, BLOCK_K=cfg.block_k, num_warps=cfg.num_warps)
+             if b.chunk_size is not None:
+                 assert cfg.block_k % Q8_BLOCK == 0, "a tiled row kernel's block is a multiple of 32"
+-                b.fn[(b.n_size * triton_cdiv(b.chunk_size, cfg.block_k), row_groups)](*args, rows, BLOCK_M=block_m, BLOCK_N=1,
+-                                                                           BLOCK_K=cfg.block_k, num_warps=cfg.num_warps)
++                grid = (b.n_size * triton_cdiv(b.chunk_size, cfg.block_k), row_groups)
+             elif b.row_block is not None:
+                 block_n = cfg.block_n if b.outer_size is not None else 1
+                 assert block_n > 0 and block_n & (block_n - 1) == 0, "column tile must be a positive power of two"
+                 programs = b.n_size * (triton_cdiv(b.outer_size, block_n) if b.outer_size is not None else 1)
+-                b.fn[(programs, row_groups)](*args, rows, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=b.row_block, num_warps=cfg.num_warps)
++                grid = (programs, row_groups)
++                options.update(BLOCK_N=block_n, BLOCK_K=b.row_block)
+             else:
+                 assert cfg.block_m is None, "explicit row tiling currently applies to row kernels"
+                 assert cfg.block_n % b.n_multiple == 0, f"this kernel writes q8 blocks: its output tile must be a multiple of {b.n_multiple}"
+-                b.fn[(triton_cdiv(b.n_size, cfg.block_n),)](*args, rows, BLOCK_M=block_m, BLOCK_N=cfg.block_n,
+-                                                            BLOCK_K=cfg.block_k, num_warps=cfg.num_warps)
+-        for name, n in accumulators.items():
+-            _accumulate_finish(bufs[name], bufs[name + ACC_SUFFIX], n.attr["accumulate"])
+-        return {name: bufs[name] for name in self.output_names}
++                grid = (triton_cdiv(b.n_size, cfg.block_n),)
++                options["BLOCK_N"] = cfg.block_n
++            launches.append((b.fn[grid], b.params, b.strided, options))
++        return launches
+ 
+ 
+ ACC_SUFFIX = "__acc"

@@ -1,0 +1,99 @@
+[
+  [
+    {
+      "rows": 1,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 15.102039575576782,
+      "library_us": 17.46883749961853,
+      "selected": true,
+      "key": "ft_native_d836a17529efa602",
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 2,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 18.950856924057007,
+      "library_us": 16.175161600112915,
+      "selected": false,
+      "key": "ft_native_d836a17529efa602",
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 4,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 29.046452045440674,
+      "library_us": 17.19246506690979,
+      "selected": false,
+      "key": "ft_native_d836a17529efa602",
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    }
+  ],
+  [
+    {
+      "rows": 1,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 16.61785125732422,
+      "library_us": 18.315765857696533,
+      "selected": true,
+      "key": "ft_native_d836a17529efa602",
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 4,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 28.509933948516846,
+      "library_us": 16.37745976448059,
+      "selected": false,
+      "key": "ft_native_d836a17529efa602",
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    }
+  ],
+  [
+    {
+      "rows": 1,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 15.614535808563232,
+      "library_us": 19.02805209159851,
+      "selected": true,
+      "key": "ft_native_d836a17529efa602",
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 4,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 28.411173820495605,
+      "library_us": 16.93432331085205,
+      "selected": false,
+      "key": "ft_native_d836a17529efa602",
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    }
+  ]
+]

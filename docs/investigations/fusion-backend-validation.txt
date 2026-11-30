@@ -1,0 +1,26 @@
+RX 7900 XTX: torch 2.11.0+rocm7.2, gfx1100
+HSA_ENABLE_DXG_DETECTION=1
+PYTHONPATH=python:/tmp/ft-7900-deps
+PATH=/home/ajkerchum/.venvs/sglang/bin:$PATH
+MAX_JOBS=4
+
+python -m pytest tests/fusion tests/models/qwen4_exp/test_mtp.py -q --tb=short
+339 passed in 108.10s
+
+RX 6800 staged overlay:
+python -m pytest tests/fusion/test_fusion_tools.py tests/fusion/test_fusion_glue.py -k "backend or model_region or native_shared" -q --tb=short
+12 passed, 102 deselected in 97.75s
+
+Actual-weight automatic search, then separate-process prepare-only reload:
+Selections matched: inline HIP row 1, split HIP row 2, fallback rows 3/4
+Compiled on reload: hip:inline, hip:split
+Actual model dispatcher outputs matched selected region outputs exactly.
+
+Plain 4096-wide RMSNorm via public PreparedRegion API:
+Automatic selection: Triton rows 1/4
+Fresh-process reload compiled only triton
+Changed-input captured replay matched the Torch formula.
+
+Engine/public API imports passed.
+Packed benchmark --help passed.
+git diff --check passed.

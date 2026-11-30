@@ -1,0 +1,404 @@
+[
+  [
+    {
+      "rows": 1,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 14.923547506332397,
+      "library_us": 17.527765035629272,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          15.422502756118774,
+          15.068293809890747,
+          14.891520738601685,
+          14.878370761871338,
+          14.923547506332397
+        ],
+        "existing": [
+          17.527859210968018,
+          17.46058464050293,
+          17.527765035629272,
+          17.383337020874023,
+          18.021332025527954
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 2,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 13.817479610443115,
+      "library_us": 15.020699501037598,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          14.656533002853394,
+          13.700428009033203,
+          13.817479610443115,
+          13.707371950149536,
+          13.888437747955322
+        ],
+        "existing": [
+          15.979750156402588,
+          15.377368927001953,
+          15.020699501037598,
+          14.905325174331665,
+          14.893739223480225
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 3,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 14.816235303878784,
+      "library_us": 15.742583274841309,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          14.816235303878784,
+          14.865272045135498,
+          14.808286428451538,
+          15.006152391433716,
+          14.760862588882446
+        ],
+        "existing": [
+          15.503381490707397,
+          15.742583274841309,
+          15.596060752868652,
+          15.794851779937744,
+          15.906840562820435
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 4,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 15.820441246032715,
+      "library_us": 16.57215118408203,
+      "selected": false,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          15.792760848999023,
+          16.06671690940857,
+          15.883078575134277,
+          15.820441246032715,
+          15.232987403869629
+        ],
+        "existing": [
+          17.07062602043152,
+          16.89563274383545,
+          16.3036048412323,
+          16.57215118408203,
+          16.434545516967773
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    }
+  ],
+  [
+    {
+      "rows": 1,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 15.521160364151001,
+      "library_us": 17.55703568458557,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          15.6480073928833,
+          15.521160364151001,
+          15.661590099334717,
+          15.10731816291809,
+          15.074620246887207
+        ],
+        "existing": [
+          17.40046262741089,
+          17.296735048294067,
+          18.039289712905884,
+          18.031107187271118,
+          17.55703568458557
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 2,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 13.795647621154785,
+      "library_us": 14.9691903591156,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          14.180699586868286,
+          13.795647621154785,
+          13.691388368606567,
+          13.540692329406738,
+          13.833357095718384
+        ],
+        "existing": [
+          14.9691903591156,
+          15.161492824554443,
+          14.88071084022522,
+          15.077656507492065,
+          14.906014204025269
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 3,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 15.329490900039673,
+      "library_us": 16.519469022750854,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          16.6593599319458,
+          15.164833068847656,
+          14.956119060516357,
+          15.366233587265015,
+          15.329490900039673
+        ],
+        "existing": [
+          18.267306089401245,
+          17.52339005470276,
+          16.519469022750854,
+          16.37395977973938,
+          16.499109268188477
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 4,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 15.62342643737793,
+      "library_us": 16.64629578590393,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          15.309937000274658,
+          15.946882963180542,
+          15.796540975570679,
+          15.530475378036499,
+          15.62342643737793
+        ],
+        "existing": [
+          16.634199619293213,
+          16.64629578590393,
+          16.739693880081177,
+          16.753782033920288,
+          16.429038047790527
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    }
+  ],
+  [
+    {
+      "rows": 1,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 15.886611938476562,
+      "library_us": 18.110666275024414,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          15.354286432266235,
+          16.130614280700684,
+          15.439790487289429,
+          16.036657094955444,
+          15.886611938476562
+        ],
+        "existing": [
+          17.77752995491028,
+          17.642565965652466,
+          18.110666275024414,
+          18.29336643218994,
+          18.27602982521057
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 2,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 13.792095184326172,
+      "library_us": 15.043138265609741,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          13.815306425094604,
+          13.669995069503784,
+          13.792095184326172,
+          14.0084707736969,
+          13.681143522262573
+        ],
+        "existing": [
+          15.043138265609741,
+          14.846574068069458,
+          14.860035181045532,
+          15.252301692962646,
+          15.114823579788208
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 3,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 14.917428493499756,
+      "library_us": 15.898834466934204,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          14.946449995040894,
+          14.80067491531372,
+          14.883519411087036,
+          15.21715760231018,
+          14.917428493499756
+        ],
+        "existing": [
+          15.786195993423462,
+          15.917937755584717,
+          15.795259475708008,
+          15.898834466934204,
+          16.08560800552368
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    },
+    {
+      "rows": 4,
+      "n": 2560,
+      "k": 640,
+      "copies": 8,
+      "dtype": "float16",
+      "columns_per_lane": 2,
+      "lanes": 32,
+      "groups": 4,
+      "global_activation": true,
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "native_us": 15.431498289108276,
+      "library_us": 16.369987726211548,
+      "selected": true,
+      "key": "ft_native_7b4d0998c59cd7dd",
+      "paired_us": {
+        "native": [
+          15.189491510391235,
+          15.105868577957153,
+          15.431498289108276,
+          16.062134504318237,
+          16.02770447731018
+        ],
+        "existing": [
+          16.31873369216919,
+          16.22694730758667,
+          16.369987726211548,
+          16.979373693466187,
+          16.84138298034668
+        ]
+      },
+      "tensor": "blk.0.ffn_down_shexp.weight"
+    }
+  ]
+]

@@ -1,0 +1,558 @@
+[
+  {
+    "case": "scalar_gate",
+    "width": 2560,
+    "rows": 1,
+    "generated_us": 2.9488781094551086,
+    "hand_us": 2.9464030265808105,
+    "speedup": 0.9991606696572631,
+    "hand_launches": 1,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 5,
+        "fused_users": [
+          6
+        ],
+        "axis": "h"
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "gate_and_epilogue",
+    "width": 2560,
+    "rows": 1,
+    "generated_us": 2.954978048801422,
+    "hand_us": 5.640731453895569,
+    "speedup": 1.9088911527391967,
+    "hand_launches": 2,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 7,
+        "fused_users": [
+          8,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "clamped_swiglu",
+    "width": 2560,
+    "rows": 1,
+    "generated_us": 2.945653200149536,
+    "hand_us": 2.947603166103363,
+    "speedup": 1.000661980831188,
+    "hand_launches": 1,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "bounded_pointwise",
+        "root": 5,
+        "bound": 10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 8,
+        "bound": -10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 9,
+        "bound": 10.0
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "clamped_swiglu_q8",
+    "width": 2560,
+    "rows": 1,
+    "generated_us": 2.9501524567604065,
+    "hand_us": 5.674206018447876,
+    "speedup": 1.9233602675160664,
+    "hand_launches": 2,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "bounded_pointwise",
+        "root": 5,
+        "bound": 10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 8,
+        "bound": -10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 9,
+        "bound": 10.0
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 12,
+        "producer": 11
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 32,
+        "num_warps": 4
+      }
+    ],
+    "parity": {
+      "max_code_delta": 0,
+      "changed_code_fraction": 0.0,
+      "max_scale_delta": 0.0,
+      "max_sum_delta": 0.0
+    }
+  },
+  {
+    "case": "scalar_gate",
+    "width": 2560,
+    "rows": 4,
+    "generated_us": 3.0401280522346497,
+    "hand_us": 2.9471030831336975,
+    "speedup": 0.9694009701227637,
+    "hand_launches": 1,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 5,
+        "fused_users": [
+          6
+        ],
+        "axis": "h"
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "gate_and_epilogue",
+    "width": 2560,
+    "rows": 4,
+    "generated_us": 3.2863280177116394,
+    "hand_us": 5.645905137062073,
+    "speedup": 1.7179980533390187,
+    "hand_launches": 2,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 7,
+        "fused_users": [
+          8,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "clamped_swiglu",
+    "width": 2560,
+    "rows": 4,
+    "generated_us": 2.9479780793190002,
+    "hand_us": 2.947778105735779,
+    "speedup": 0.9999321658513595,
+    "hand_launches": 1,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "bounded_pointwise",
+        "root": 5,
+        "bound": 10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 8,
+        "bound": -10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 9,
+        "bound": 10.0
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 32,
+        "num_warps": 4
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "clamped_swiglu_q8",
+    "width": 2560,
+    "rows": 4,
+    "generated_us": 3.0320781469345093,
+    "hand_us": 5.73123037815094,
+    "speedup": 1.8901987681106855,
+    "hand_launches": 2,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "bounded_pointwise",
+        "root": 5,
+        "bound": 10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 8,
+        "bound": -10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 9,
+        "bound": 10.0
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 12,
+        "producer": 11
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 32,
+        "num_warps": 1
+      }
+    ],
+    "parity": {
+      "max_code_delta": 0,
+      "changed_code_fraction": 0.0,
+      "max_scale_delta": 0.0,
+      "max_sum_delta": 0.0
+    }
+  },
+  {
+    "case": "scalar_gate",
+    "width": 4096,
+    "rows": 1,
+    "generated_us": 2.9497280716896057,
+    "hand_us": 2.9503780603408813,
+    "speedup": 1.0002203554481899,
+    "hand_launches": 1,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 5,
+        "fused_users": [
+          6
+        ],
+        "axis": "h"
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "gate_and_epilogue",
+    "width": 4096,
+    "rows": 1,
+    "generated_us": 2.9666781425476074,
+    "hand_us": 5.640105605125427,
+    "speedup": 1.901151838561779,
+    "hand_launches": 2,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 7,
+        "fused_users": [
+          8,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "clamped_swiglu",
+    "width": 4096,
+    "rows": 1,
+    "generated_us": 2.9445531964302063,
+    "hand_us": 2.9444780945777893,
+    "speedup": 0.9999744946525306,
+    "hand_launches": 1,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "bounded_pointwise",
+        "root": 5,
+        "bound": 10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 8,
+        "bound": -10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 9,
+        "bound": 10.0
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 4
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "clamped_swiglu_q8",
+    "width": 4096,
+    "rows": 1,
+    "generated_us": 2.9603031277656555,
+    "hand_us": 5.686831474304199,
+    "speedup": 1.9210301205189222,
+    "hand_launches": 2,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "bounded_pointwise",
+        "root": 5,
+        "bound": 10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 8,
+        "bound": -10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 9,
+        "bound": 10.0
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 12,
+        "producer": 11
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 128,
+        "num_warps": 4
+      }
+    ],
+    "parity": {
+      "max_code_delta": 0,
+      "changed_code_fraction": 0.0,
+      "max_scale_delta": 0.0,
+      "max_sum_delta": 0.0
+    }
+  },
+  {
+    "case": "scalar_gate",
+    "width": 4096,
+    "rows": 4,
+    "generated_us": 3.0702030658721924,
+    "hand_us": 2.9489532113075256,
+    "speedup": 0.9605075456042443,
+    "hand_launches": 1,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 5,
+        "fused_users": [
+          6
+        ],
+        "axis": "h"
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "gate_and_epilogue",
+    "width": 4096,
+    "rows": 4,
+    "generated_us": 3.545503616333008,
+    "hand_us": 5.64703106880188,
+    "speedup": 1.592730308548496,
+    "hand_launches": 2,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "scalar_row_reduction",
+        "root": 7,
+        "fused_users": [
+          8,
+          11,
+          12,
+          13
+        ],
+        "axis": "h"
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 1024,
+        "num_warps": 8
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "clamped_swiglu",
+    "width": 4096,
+    "rows": 4,
+    "generated_us": 2.9481780529022217,
+    "hand_us": 2.9482531547546387,
+    "speedup": 1.0000254739880257,
+    "hand_launches": 1,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "bounded_pointwise",
+        "root": 5,
+        "bound": 10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 8,
+        "bound": -10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 9,
+        "bound": 10.0
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 32,
+        "num_warps": 4
+      }
+    ],
+    "parity": {}
+  },
+  {
+    "case": "clamped_swiglu_q8",
+    "width": 4096,
+    "rows": 4,
+    "generated_us": 3.1238526105880737,
+    "hand_us": 5.824556350708008,
+    "speedup": 1.8645426262961617,
+    "hand_launches": 2,
+    "generated_launches": 1,
+    "opportunities": [
+      {
+        "kind": "bounded_pointwise",
+        "root": 5,
+        "bound": 10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 8,
+        "bound": -10.0
+      },
+      {
+        "kind": "bounded_pointwise",
+        "root": 9,
+        "bound": 10.0
+      },
+      {
+        "kind": "quantized_output_epilogue",
+        "root": 12,
+        "producer": 11
+      }
+    ],
+    "configs": [
+      {
+        "block_n": 4,
+        "block_k": 128,
+        "num_warps": 4
+      }
+    ],
+    "parity": {
+      "max_code_delta": 0,
+      "changed_code_fraction": 0.0,
+      "max_scale_delta": 0.0,
+      "max_sum_delta": 0.0625
+    }
+  }
+]

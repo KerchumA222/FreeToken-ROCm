@@ -58,7 +58,7 @@ the fusable segments (profiled milliseconds, of a 77 ms profiled step):
 All thirteen together would save about 10 ms of the profiled step; the DeepSeek calibration (about 6 us per removed kernel, measured
 without the profiler) puts a realistic share of that at 2-6 ms of the real 66 ms step, and each single chain at about 1%. A vendored
 `hc_combine_norm` kernel already exists in `kernel/triton/hc.py` and is not wired in; it would remove one of the six kernels in chain
-1. The two base arms differed by 0.7% in mean and single requests by several percent, so a 1% change cannot be resolved with four-request A/Bs; none of this was built.
+1. (2026-11-14: wired in, then superseded by generated boundary kernels; see `fusion-compiler-poc.md`.) The two base arms differed by 0.7% in mean and single requests by several percent, so a 1% change cannot be resolved with four-request A/Bs; none of this was built.
 
 ## What would move this model
 

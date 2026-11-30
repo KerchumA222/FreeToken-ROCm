@@ -1,0 +1,131 @@
+stage /tmp/ft-overlay.GJzvyr
+AMD Radeon RX 6800 gfx1030 torch.float16 norm weights torch.float16
+qsa_attend rows=1 shape=24x2x256x2051xtq4xfloat16
+    built-in {'block_n': 16, 'splits': 64, 'warps': 4, 'stages': 2}: 142.5 us
+    stages=1: 99.1 us  (kept)
+    stages=2: 142.0 us
+    stages=3: 138.6 us
+    splits=1: 900.6 us
+    splits=2: 555.2 us
+    splits=4: 296.8 us
+    splits=8: 167.7 us
+    splits=16: 114.1 us
+    splits=32: 98.2 us
+    splits=128: 124.0 us
+    warps=2: 97.3 us  (kept)
+    warps=4: 95.2 us  (kept)
+    warps=8: 99.0 us
+    block_n=32: 136.7 us
+    block_n=64: 136.5 us
+    stages=2: 133.6 us
+    stages=3: 138.5 us
+    splits=1: 897.8 us
+    splits=2: 553.6 us
+    splits=4: 294.3 us
+    splits=8: 167.1 us
+    splits=16: 119.0 us
+    splits=32: 97.2 us
+    splits=128: 124.7 us
+    warps=2: 97.7 us
+    warps=8: 100.4 us
+    block_n=32: 136.8 us
+    block_n=64: 136.4 us
+qsa_attend rows=2 shape=24x2x256x2051xtq4xfloat16
+    built-in {'block_n': 16, 'splits': 64, 'warps': 4, 'stages': 2}: 203.5 us
+    stages=1: 134.9 us  (kept)
+    stages=2: 203.2 us
+    stages=3: 210.5 us
+    splits=1: 1006.9 us
+    splits=2: 555.7 us
+    splits=4: 299.6 us
+    splits=8: 203.6 us
+    splits=16: 147.6 us
+    splits=32: 138.0 us
+    splits=128: 176.5 us
+    warps=2: 152.5 us
+    warps=8: 152.4 us
+    block_n=32: 191.8 us
+    block_n=64: 191.5 us
+    stages=2: 201.7 us
+    stages=3: 210.2 us
+    splits=1: 1000.6 us
+    splits=2: 551.1 us
+    splits=4: 298.0 us
+    splits=8: 203.4 us
+    splits=16: 147.5 us
+    splits=32: 137.9 us
+    splits=128: 177.3 us
+    warps=2: 152.2 us
+    warps=8: 152.6 us
+    block_n=32: 190.9 us
+    block_n=64: 190.8 us
+qsa_attend rows=3 shape=24x2x256x2051xtq4xfloat16
+    built-in {'block_n': 16, 'splits': 32, 'warps': 4, 'stages': 2}: 215.2 us
+    stages=1: 164.9 us  (kept)
+    stages=2: 215.7 us
+    stages=3: 246.0 us
+    splits=1: 1072.0 us
+    splits=2: 566.4 us
+    splits=4: 302.5 us
+    splits=8: 226.8 us
+    splits=16: 164.3 us
+    splits=64: 174.2 us
+    splits=128: 229.4 us
+    warps=2: 156.2 us  (kept)
+    warps=4: 165.0 us
+    warps=8: 205.1 us
+    rejected {'block_n': 32, 'splits': 32, 'warps': 2, 'stages': 1}: failed the check
+    block_n=32: inf us
+    rejected {'block_n': 64, 'splits': 32, 'warps': 2, 'stages': 1}: failed the check
+    block_n=64: inf us
+    stages=2: 238.6 us
+    stages=3: 543.2 us
+    splits=1: 1603.8 us
+    splits=2: 821.0 us
+    splits=4: 436.5 us
+    splits=8: 265.4 us
+    splits=16: 191.7 us
+    splits=64: 181.7 us
+    splits=128: 236.9 us
+    warps=4: 164.9 us
+    warps=8: 205.6 us
+    rejected {'block_n': 32, 'splits': 32, 'warps': 2, 'stages': 1}: failed the check
+    block_n=32: inf us
+    rejected {'block_n': 64, 'splits': 32, 'warps': 2, 'stages': 1}: failed the check
+    block_n=64: inf us
+qsa_attend rows=4 shape=24x2x256x2051xtq4xfloat16
+    built-in {'block_n': 16, 'splits': 32, 'warps': 4, 'stages': 2}: 278.8 us
+    stages=1: 205.2 us  (kept)
+    stages=2: 278.9 us
+    stages=3: 343.7 us
+    splits=1: 1074.0 us
+    splits=2: 562.6 us
+    splits=4: 365.3 us
+    splits=8: 266.7 us
+    splits=16: 222.7 us
+    splits=64: 213.2 us
+    splits=128: 286.4 us
+    warps=2: 222.8 us
+    warps=8: 254.7 us
+    block_n=32: 274.2 us
+    block_n=64: 274.0 us
+    stages=2: 278.1 us
+    stages=3: 344.1 us
+    splits=1: 1077.3 us
+    splits=2: 562.2 us
+    splits=4: 366.3 us
+    splits=8: 267.2 us
+    splits=16: 222.4 us
+    splits=64: 211.5 us
+    splits=128: 279.1 us
+    warps=2: 222.0 us
+    warps=8: 252.3 us
+    block_n=32: 277.3 us
+    block_n=64: 276.6 us
+
+case            rows  hand us  generated us  ratio  kernels  variant; against the hand path
+(for a hand-written kernel: built-in settings us, tuned us, the settings)
+qsa_attend         1   133.14         95.19   1.40x        1  block_n=16 splits=64 warps=4 stages=1; 0 of 6144 values differ from the built-in settings' result, at most 0 step(s)
+qsa_attend         2   198.11        134.02   1.48x        1  block_n=16 splits=64 warps=4 stages=1; 0 of 12288 values differ from the built-in settings' result, at most 0 step(s)
+qsa_attend         3   215.23        156.20   1.38x        1  block_n=16 splits=32 warps=2 stages=1; 0 of 18432 values differ from the built-in settings' result, at most 0 step(s)
+qsa_attend         4   276.40        204.18   1.35x        1  block_n=16 splits=32 warps=4 stages=1; 0 of 24576 values differ from the built-in settings' result, at most 0 step(s)

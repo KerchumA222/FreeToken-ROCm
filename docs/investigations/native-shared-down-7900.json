@@ -1,0 +1,28 @@
+[
+  {
+    "rows": 1,
+    "n": 2560,
+    "k": 640,
+    "copies": 8,
+    "dtype": "float16",
+    "gpu": "AMD Radeon RX 7900 XTX",
+    "native_us": 20.12395143508911,
+    "library_us": 17.283425331115723,
+    "selected": false,
+    "key": "ft_native_6d19223e263b90ba",
+    "tensor": "blk.0.ffn_down_shexp.weight"
+  },
+  {
+    "rows": 4,
+    "n": 2560,
+    "k": 640,
+    "copies": 8,
+    "dtype": "float16",
+    "gpu": "AMD Radeon RX 7900 XTX",
+    "native_us": 37.16269016265869,
+    "library_us": 15.933188199996948,
+    "selected": false,
+    "key": "ft_native_6d19223e263b90ba",
+    "tensor": "blk.0.ffn_down_shexp.weight"
+  }
+]

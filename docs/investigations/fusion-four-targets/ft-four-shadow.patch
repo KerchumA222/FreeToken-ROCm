@@ -1,0 +1,87 @@
+--- /home/ajkerchum/FreeToken-ROCm/python/freetoken/fusion/glue.py	2026-11-14 19:05:58.947628775 -0500
++++ glue.py	2026-11-14 20:10:56.253834935 -0500
+@@ -54,6 +54,42 @@
+         _trace_once(region, getattr(kernel, "key", None), signature)
+ 
+ 
++_SHADOW = os.environ.get("FT_GLUE_SHADOW")
++_shadow_stats = {}
++
++
++def _shadow_dump():
++    import threading, time
++
++    def loop():
++        while True:
++            time.sleep(5)
++            try:
++                Path(_SHADOW).write_text(json.dumps({k: v.tolist() for k, v in list(_shadow_stats.items())}))
++            except Exception as exc:  # diagnostics only
++                Path(_SHADOW + ".err").write_text(repr(exc))
++
++    threading.Thread(target=loop, daemon=True).start()
++
++
++def shadow(name, got, want):
++    """[calls, differing elements, elements, max abs difference, max abs library value, non-finite library values], on the GPU."""
++    st = _shadow_stats.get(name)
++    if st is None:
++        if not _shadow_stats:
++            _shadow_dump()
++        st = _shadow_stats[name] = torch.zeros(6, dtype=torch.float64, device=got.device)
++    g, w = got.reshape(-1), want.reshape(-1)
++    assert g.shape == w.shape and g.dtype == w.dtype, (name, got.shape, want.shape, got.dtype, want.dtype)
++    gd, wd = g.double(), w.double()
++    st[0] += 1
++    st[1] += (g != w).sum()
++    st[2] += g.numel()
++    st[3] = torch.maximum(st[3], torch.nan_to_num(gd - wd, nan=1e30, posinf=1e30, neginf=1e30).abs().max())
++    st[4] = torch.maximum(st[4], torch.nan_to_num(wd, nan=0.0, posinf=0.0, neginf=0.0).abs().max())
++    st[5] += (~torch.isfinite(wd)).sum()
++
++
+ def vector_gemv_ready(layer, rows: int) -> bool:
+     """Whether ``layer`` is a GGUF linear whose every segment runs ggml's vector kernel at ``rows`` (so it can take ``xq=``)."""
+     from freetoken.distributed import get_tp_info
+@@ -107,6 +143,17 @@
+         return None
+     xq = choice[0]({"gu": gate_up}, choice[1])["xq"]
+     record_use("act.used", choice[0], {"gu": gate_up})
++    if _SHADOW:
++        from freetoken.kernel import ggml
++        from freetoken.kernel.triton.activation import silu_and_mul
++
++        assert act == "silu"
++        y = silu_and_mul(gate_up)
++        shadow(f"act.xq rows={rows}", xq, ggml.quantize_q8_1(y))
++        want = down.forward(y)
++        shadow(f"act.out rows={rows}", run_quantized_gemv(down, xq, rows, gate_up.shape[1] // 2, gate_up.dtype), want)
++        shadow(f"act.out-libxq rows={rows}", run_quantized_gemv(down, ggml.quantize_q8_1(y), rows, gate_up.shape[1] // 2, gate_up.dtype), want)
++        return want
+     return run_quantized_gemv(down, xq, rows, gate_up.shape[1] // 2, gate_up.dtype)
+ 
+ 
+--- /home/ajkerchum/FreeToken-ROCm/python/freetoken/models/qwen4_exp/attention.py	2026-11-14 19:05:58.971628775 -0500
++++ attention.py	2026-11-14 20:10:56.253891823 -0500
+@@ -166,7 +166,9 @@
+         gate = qg[..., self.head_dim :].reshape(-1, self.qo_attn_dim)
+         v = v.contiguous()
+         fused = self._fused_qk(qg2, k2, batch.get_attn_positions())
+-        if fused is not None:
++        from freetoken.fusion import glue as _glue
++
++        if fused is not None and not _glue._SHADOW:
+             q, k = fused
+         else:
+             q = qg[..., : self.head_dim].contiguous()
+@@ -176,6 +178,10 @@
+             q, k = self.rotary.forward(
+                 batch.get_attn_positions(), q.view(-1, self.qo_attn_dim), k.view(-1, self.kv_attn_dim)
+             )
++        if fused is not None and _glue._SHADOW:
++            rows = q.shape[0]
++            _glue.shadow(f"qk.q rows={rows}", fused[0].reshape(rows, -1), q.reshape(rows, -1))
++            _glue.shadow(f"qk.k rows={rows}", fused[1].reshape(rows, -1), k.reshape(rows, -1))
+         index = self.indexer.forward(x)
+         o = get_global_ctx().attn_backend.qsa_forward(
+             q.view(-1, self.num_q, self.head_dim), k, v, index, self.layer_id, batch

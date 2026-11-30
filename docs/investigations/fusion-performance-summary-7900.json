@@ -1,0 +1,56 @@
+{
+  "model_runs": [
+    {
+      "before": 15.026906062530543,
+      "generated": 13.511844468723666,
+      "hand": 13.645545125029912,
+      "run": 1,
+      "samples": {
+        "before": 16,
+        "generated": 16,
+        "hand": 24
+      },
+      "new_vs_before_pct": -10.082325579878814,
+      "new_vs_hand_pct": -0.9798117633351255
+    },
+    {
+      "before": 15.42306882805633,
+      "generated": 13.993025812510496,
+      "hand": 14.081538640709823,
+      "run": 2,
+      "samples": {
+        "before": 16,
+        "generated": 16,
+        "hand": 24
+      },
+      "new_vs_before_pct": -9.272104219261623,
+      "new_vs_hand_pct": -0.6285735561839534
+    }
+  ],
+  "compiler_sha256": "cdfc27d7b7f7f5c01c96549a602b06df7547881d92ff1c810c0ccc47f9711f39",
+  "baseline_compiler_sha256": "365e9fefe4ff3a2162444ff31baf40cbd62cb7e34851a228b0dd4a8c3cc6cc50",
+  "before_codebook_compiler_sha256": "18aa8fdcc9464a1bcce8b5f6b89306793a61875fc5a933fb3cb853b3b3b6d50a",
+  "selected_rows": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "native_us": {
+    "1": 9.268425107002258,
+    "2": 7.575948238372803,
+    "3": 8.910986185073853,
+    "4": 9.217774271965027
+  },
+  "fallback_us": {
+    "1": 11.3743257522583,
+    "2": 8.796021938323975,
+    "3": 9.620115160942078,
+    "4": 10.80006718635559
+  },
+  "tests": {
+    "rx7900xtx": 339,
+    "rx6800_subset": 26
+  },
+  "fresh_process_reload": "matched selections, selected recipes only, no timing"
+}
