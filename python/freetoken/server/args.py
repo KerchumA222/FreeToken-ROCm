@@ -1119,9 +1119,9 @@ def parse_args(
         default=ServerArgs.speculative_algorithm,
         help=(
             "Speculative decoding: 'mtp' uses the checkpoint's MTP head through the in-tree drafter (speculative/); "
-            "'dflash2' uses a separate DFlash 2 drafter; 'dspark' uses a DeepSeek V4.1 DSpark GGUF; 'ngram' drafts from repeats "
-            "in the request's own context (no draft model); other names are freetoken.spec proposers ('dflash': a DFlash 2 "
-            "draft checkpoint from --speculative-draft-model-path). Off by default."
+            "'dflash2' uses a separate DFlash 2 drafter; 'dspark' uses a DeepSeek V4.1 DSpark GGUF; 'dfly2' an AngelSpec DFly2 "
+            "checkpoint directory; 'ngram' drafts from repeats in the request's own context (no draft model); other names are "
+            "freetoken.spec proposers ('dflash': a DFlash 2 draft checkpoint from --speculative-draft-model-path). Off by default."
         ),
     )
     parser.add_argument(
@@ -1185,7 +1185,7 @@ def parse_args(
     if kwargs["speculative_num_draft_tokens"] is None:
         kwargs["speculative_num_draft_tokens"] = (
             7 if kwargs["speculative_algorithm"] == "dflash2"
-            else 4 if kwargs["speculative_algorithm"] == "dspark"
+            else 4 if kwargs["speculative_algorithm"] in ("dspark", "dfly2")
             else 6 if kwargs["speculative_algorithm"] == "ngram"
             else ServerArgs.speculative_num_draft_tokens
         )

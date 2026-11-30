@@ -25,7 +25,7 @@ MAMBA_SSM_CACHE_DTYPES = ("float32", "bfloat16", "float16")
 
 
 # speculative algorithms served by the in-tree drafters (speculative/), outside freetoken.spec's SpecRunner
-DRAFTER_ALGORITHMS = ("mtp", "dflash2", "dspark", "ngram")
+DRAFTER_ALGORITHMS = ("mtp", "dflash2", "dspark", "ngram", "dfly2")
 
 
 def in_tree_mtp(config) -> bool:
@@ -207,8 +207,8 @@ class EngineConfig:
             if self.speculative_algorithm == "ngram" and self.speculative_num_draft_tokens > 7:
                 # a verify of more than 8 rows leaves the small-GEMV decode kernels (9 rows measured 3x slower than 7)
                 raise ValueError("--speculative-algorithm ngram supports at most 7 draft tokens per step")
-            if self.speculative_algorithm == "dspark" and not self.speculative_draft_model_path:
-                raise ValueError("--speculative-algorithm dspark requires --speculative-draft-model-path")
+            if self.speculative_algorithm in ("dspark", "dfly2") and not self.speculative_draft_model_path:
+                raise ValueError(f"--speculative-algorithm {self.speculative_algorithm} requires --speculative-draft-model-path")
         if self.online_quant_modules and not self.online_quant:
             raise ValueError("--online-quant-modules names the modules --online-quant converts; pass --online-quant too")
         if self.online_quant is not None and self.online_quant not in (known := sorted(str(k) for k in online_kinds())):

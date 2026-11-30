@@ -741,6 +741,11 @@ class Engine:
 
             with _weight_load_context():
                 self.dflash = DSparkDrafter(config, self.model, device=self.device)
+        elif config.speculative_algorithm == "dfly2":
+            from freetoken.speculative.dfly2 import DFly2Drafter
+
+            with _weight_load_context():
+                self.dflash = DFly2Drafter(config, self.model, device=self.device)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
 

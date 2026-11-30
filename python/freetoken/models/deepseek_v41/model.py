@@ -234,7 +234,7 @@ class Transformer(BaseOP):
         batch = get_global_ctx().batch
         tap_layers = set(batch.dflash_layer_ids) if batch.capture_hidden_taps else set()
         taps = []
-        if tap_layers:
+        if tap_layers or batch.dfly_layers:
             if rows is None:
                 batch.hidden_tap_source_rows = tuple(range(input_ids.numel()))
             else:
@@ -267,7 +267,15 @@ class Transformer(BaseOP):
                 len(tap_layers), 0, self.args.dim, dtype=self.residual_dtype, device=input_ids.device
             )
         pad = [torch.zeros(1, self.args.dim, dtype=dtype, device=input_ids.device)] if md.decoder_pad else []
-        return torch.cat([self._exit(s)] + pad) if s is not None else pad[0]
+        if s is None:
+            return pad[0]
+        out = self._exit(s)
+        if batch.dfly_layers:
+            from freetoken.speculative.dfly2 import DFlyTaps
+
+            source = torch.tensor(batch.hidden_tap_source_rows, dtype=torch.int64, device=input_ids.device)
+            batch.hidden_taps = DFlyTaps.build(out, input_ids.index_select(0, source), batch.dfly_topk, 1)
+        return torch.cat([out] + pad)
 
     def decode(self, input_ids: torch.Tensor, pos: torch.Tensor, md: DSV41AttnMetadata, cmp_stage_cap: int) -> torch.Tensor:
         B = input_ids.shape[0]
@@ -287,7 +295,15 @@ class Transformer(BaseOP):
         if tap_layers:
             batch.hidden_tap_source_rows = tuple(range(B))
             batch.hidden_taps = torch.stack(taps)
-        return self._exit(s)
+        out = self._exit(s)
+        if batch.dfly_layers:
+            from freetoken.speculative.dfly2 import DFlyTaps
+
+            spec = batch.spec
+            steps = spec.k + 1 if spec is not None and B == (spec.k + 1) * spec.num_reqs else 1
+            batch.hidden_taps = DFlyTaps.build(out, input_ids.view(-1)[:B], batch.dfly_topk, steps)
+            batch.hidden_tap_source_rows = tuple(range(B))
+        return out
 
 
 class DeepseekV41ForCausalLM(BaseLLMModel):

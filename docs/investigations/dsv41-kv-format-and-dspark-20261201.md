@@ -84,3 +84,17 @@ Steady state on the RX 6800: the 5-row verify ~240 ms; the draft ~55 ms (blocks 
 context 6, Markov + confidence 3.4, head 1.6). The draft's fp32 linears now run as half GEMMs with per-row scaling (QA 24/24,
 acceptance 76-77%, Markov 5.8 -> 3.5 ms), worth ~1-2% of a step. The draft is eager and launch-bound; even a free draft leaves
 DSpark at about plain speed, so the lever is the verify.
+
+## DFly2 on unified (ported from `dfly2`, 2026-12-01)
+
+`--speculative-algorithm dfly2 --speculative-draft-model-path <AngelSlim DS-V4.1-Flash-DFly2-B6 dir>`, memory ratio 0.84, QA 24/24:
+
+| drafts | accepted | tokens a verify | tok/s |
+|---|---|---|---|
+| 2 | 91-92% | 2.8 | 13.0-13.6 |
+| 4 | 77-80% | 4.1 | 10.6-14.3 |
+
+Better than on 2026-11-30 (8.7-12.5) but under plain graph decode (21-24). VRAM: 1.52 GiB dense + its 1 GiB packed-expert
+cache against DSpark's ~1.2 + 1 GiB, about 45 fewer target expert slots. The drafter has no fp32 math left to cut (it runs in
+half); its expert cache hits 54-59% (6 of 384 experts per layer). Biasing its router toward cached experts (tried, not kept)
+lifted hits to 92-97% but cut acceptance to 65% (3.6 tokens a verify) for the same 12-14 tok/s: the verify is the cost here too.

@@ -316,6 +316,9 @@ class Batch:
     dflash_layer_ids: tuple[int, ...] = field(default=(), init=False)
     hidden_taps: torch.Tensor | None = field(default=None, init=False)
     hidden_tap_source_rows: tuple[int, ...] = field(default=(), init=False)
+    # DFly2: the target layers whose attended key lists (window | top-k rows) the drafter reads, and those lists
+    dfly_layers: tuple[int, ...] = field(default=(), init=False)
+    dfly_topk: dict = field(default_factory=dict, init=False)
     # the draft head's probability for the token it drafted at each draft row (FREETOKEN_SPEC_DRAFT_MIN_P only)
     draft_conf: torch.Tensor | None = field(default=None, init=False)
     # per-row hidden states a draft model reads from this forward; None when nothing reads them

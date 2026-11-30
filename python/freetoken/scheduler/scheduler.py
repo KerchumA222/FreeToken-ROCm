@@ -1419,6 +1419,7 @@ class Scheduler(SchedulerIOMixin):
             if dflash is not None and getattr(dflash, "needs_taps", True):
                 batch.capture_hidden_taps = True
                 batch.dflash_layer_ids = dflash.target_layers
+                batch.dfly_layers = getattr(dflash, "kv_layers", ())
         if _LOOP_TIMING:
             t1 = time.perf_counter()
         forward_input = self._prepare_batch(batch)

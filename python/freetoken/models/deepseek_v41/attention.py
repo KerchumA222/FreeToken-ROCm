@@ -243,6 +243,9 @@ class DSV41Attention(BaseOP):
         win = torch.cat(win_parts, dim=1)
         topk = torch.cat([win, torch.cat(cmp_parts, dim=1)], dim=-1) if role.compresses else win
 
+        batch = get_global_ctx().batch
+        if self.layer_id in batch.dfly_layers:
+            batch.dfly_topk[self.layer_id] = (topk[0].to(torch.int32), None)
         o = attn.attend(q.unsqueeze(0), self.layer_id, topk.to(torch.int32), self.window, self.attn_sink, self.softmax_scale)[0]
         apply_rotary_emb(o[..., -self.rope_dim :], freqs, inverse=True)
         return self._wo(o)
@@ -306,6 +309,9 @@ class DSV41Attention(BaseOP):
         else:
             topk = tier.window_topk
 
+        if self.layer_id in get_global_ctx().batch.dfly_layers:
+            # later layers rewrite the step's shared buffer, so the drafter keeps a copy
+            get_global_ctx().batch.dfly_topk[self.layer_id] = (topk[:, 0].clone(), None if cmp_counts is None else cmp_counts.reshape(B).clone())
         q = q.view(B, 1, self.n_heads, self.head_dim)
         parts = []
         for lo in range(0, B, n):
