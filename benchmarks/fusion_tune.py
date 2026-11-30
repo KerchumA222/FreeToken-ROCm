@@ -21,11 +21,12 @@ from freetoken.fusion.compile import compile_graph
 from freetoken.fusion.trace import TensorSpec, trace
 
 DT = torch.float16
+NORM_DT = torch.float16
 HIDDEN, HC, LOWRANK, PAD, EPS = 2560, 4, 320, 12, 1e-6
 
 
-def rand(*shape, dtype=DT, scale=1.0):
-    return (torch.randn(*shape, device="cuda") * scale).to(dtype)
+def rand(*shape, dtype=None, scale=1.0):
+    return (torch.randn(*shape, device="cuda") * scale).to(dtype or DT)
 
 
 def case_hc(rows, combine=True, inject=True):
@@ -53,6 +54,39 @@ def case_hc(rows, combine=True, inject=True):
     return variants, feeds, hand
 
 
+def case_hc_tail(rows, inject=True, routes=10):
+    """A boundary after a MoE block, with the block's output still in pieces: the routing-weighted sum of the routed experts and the
+    gated shared expert are summed in the boundary's own kernel (hand: ggml.moe_weighted_sum, shared_gate_mul_add, then the boundary)."""
+    from freetoken.fusion.hc import boundary_kernels
+    from freetoken.kernel import ggml
+    from freetoken.kernel.triton.hc import grouped_gemma_rmsnorm, hc_combine, hc_gate_mix, hc_silu
+    from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add
+    from freetoken.kernel.triton.small_gemv import dense_linear
+
+    pad = PAD if inject else 0
+    args = (HIDDEN, HC, LOWRANK, pad, EPS, DT, True, inject)
+    variants = {"row kernel first": boundary_kernels(*args, True, None, False, routes),
+                "statistics in the GEMV": boundary_kernels(*args, False, None, False, routes)}
+    R, s = rand(rows, HC * HIDDEN), rand(rows, HC)
+    pieces = {"routes": rand(rows, routes * HIDDEN), "weights": torch.rand(rows, routes, device="cuda") / routes * 2,
+              "shared": rand(rows, HIDDEN), "gate": torch.rand(rows, device="cuda")}
+    feeds = []
+    for _ in range(16):
+        w_down = rand(LOWRANK + (HC + PAD if inject else 0), HC * HIDDEN, scale=0.02)
+        w_down[LOWRANK + HC:] = 0
+        feeds.append({"R": R, "s_prev": s, "w_norm": rand(HC * HIDDEN, scale=0.1), "w_down": w_down,
+                      "w_up": rand(HC * HIDDEN, LOWRANK, scale=0.05)} | pieces)
+
+    def hand(f):
+        y = shared_gate_mul_add(ggml.moe_weighted_sum(f["routes"].view(rows, routes, HIDDEN), f["weights"]), f["shared"], f["gate"])
+        R2 = hc_combine(f["R"], y, f["s_prev"], HC)
+        rn = grouped_gemma_rmsnorm(R2, f["w_norm"], EPS, HC)
+        gate = dense_linear(hc_silu(dense_linear(rn, f["w_down"])[:, :LOWRANK], HC), f["w_up"])
+        return hc_gate_mix(rn, gate, HC)
+
+    return variants, feeds, hand
+
+
 def case_gdn_tail(rows, kh=16, ratio=3, v=128):
     from freetoken.fusion.gdn import tail_kernel
     from freetoken.kernel import ggml
@@ -73,13 +107,32 @@ def case_rmsnorm_q8(rows, h=4096):
     from freetoken.kernel.triton.norm_q8 import rmsnorm_q8_1
 
     def formula(x, w):
-        return {"y": (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS) * w.float()).half()}
+        return {"y": (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS) * w.float()).to(w.dtype)}
 
     g = trace(formula, sizes={"h": h}, inputs={"x": TensorSpec(("m", "h"), torch.float32), "w": TensorSpec(("h",), DT)})
     g.output_q8("xq", g.outputs["y"])
     feed = {"x": rand(rows, h, dtype=torch.float32, scale=2.0), "w": rand(h, scale=0.1) + 1}
     torch.testing.assert_close(reference.evaluate(g, feed)["y"], formula(**feed)["y"], rtol=0, atol=0)
     return {"row kernel": compile_graph(g)}, [feed] * 8, lambda f: rmsnorm_q8_1(f["x"], f["w"], EPS, DT), g
+
+
+def case_dsv41_norm_q8(rows, width=5120, eps=1e-20):
+    """DeepSeek V4.1's sublayer norm as the model builds it (``glue.norm_outputs_kernel``, ``FT_DSV41_GENERATED_NORM=1``): the
+    fp32 mHC mix in, the fp16 norm and its q8_1 blocks out. The hand path is the RMSNorm kernel, then the shared quantize the next
+    Q5_K GEMVs read."""
+    from freetoken.fusion import glue
+    from freetoken.kernel import ggml
+    from freetoken.kernel.triton.norm import rmsnorm
+
+    kernel = glue.norm_outputs_kernel(width, eps, torch.float32, torch.float16, rows == 1)
+    feeds = [{"x": rand(rows, width, dtype=torch.float32, scale=2.0), "w": rand(width, dtype=torch.float16, scale=0.1) + 1}
+             for _ in range(8)]
+
+    def hand(f):
+        y = rmsnorm(f["x"], f["w"], eps, out=torch.empty(f["x"].shape, dtype=torch.float16, device="cuda"))
+        return (y, ggml.quantize_q8_1(y)) if rows == 1 else (y,)
+
+    return {"row kernel": kernel}, feeds, hand, kernel.plan.graph
 
 
 def case_grouped_norm(rows):
@@ -117,29 +170,23 @@ def against_hand(compiled, configs, hand, feed) -> str:
 
 
 def case_combine_norm(rows):
-    """Flash-Next combine + grouped norm, hand-fused as hc_combine_norm."""
+    """Flash-Next combine + grouped norm, hand-fused as hc_combine_norm; the kernel the model runs past decode sizes."""
+    from freetoken.fusion.hc import combine_norm_kernel
     from freetoken.kernel.triton.hc import hc_combine_norm
 
-    def formula(R, y, s_prev, w_norm):
-        inj = 2.0 * torch.sigmoid(s_prev.float() / HC)
-        combined = (R.float() + y.float().unsqueeze(1) * inj.unsqueeze(-1)).half()
-        t = combined.float() * torch.rsqrt(combined.float().square().mean(-1, keepdim=True) + EPS)
-        return {"R_out": combined, "rn": (t + t * w_norm.float()).half()}
-
-    g = trace(formula, sizes={"s": HC, "h": HIDDEN}, inputs={
-        "R": TensorSpec(("m", "s", "h"), DT), "y": TensorSpec(("m", "h"), DT),
-        "s_prev": TensorSpec(("m", "s"), DT), "w_norm": TensorSpec(("s", "h"), DT),
-    })
+    kernel = combine_norm_kernel(HIDDEN, HC, EPS, DT, DT)
     feed = {"R": rand(rows, HC * HIDDEN), "y": rand(rows, HIDDEN), "s_prev": rand(rows, HC), "w_norm": rand(HC * HIDDEN, scale=0.1)}
     hand = lambda f: hc_combine_norm(f["R"], f["y"], f["s_prev"], f["w_norm"], EPS, HC)
-    return {"row kernel": compile_graph(g)}, [feed] * 8, hand, g
+    return {"row kernel": kernel}, [feed] * 8, hand
 
 
 def case_gate_mix(rows):
     """Flash-Next gate mix (hc_gate_mix): a mean over the four streams, elementwise otherwise."""
+    from freetoken.fusion.hc import gate_mix_kernel
     from freetoken.kernel.triton.hc import hc_gate_mix
 
     feed = {"gate": rand(rows, HC * HIDDEN), "rn": rand(rows, HC * HIDDEN)}
+    return {"tiled": gate_mix_kernel(HIDDEN, HC, DT)}, [feed] * 8, lambda f: hc_gate_mix(f["rn"], f["gate"], HC)
 
 
 def case_swiglu_q8(rows, d=1024):
@@ -149,7 +196,7 @@ def case_swiglu_q8(rows, d=1024):
 
     def formula(gu):
         gate, up = gu.chunk(2, dim=-1)
-        return {"y": (torch.nn.functional.silu(gate.float()) * up.float()).half()}
+        return {"y": (torch.nn.functional.silu(gate.float()) * up.float()).to(gu.dtype)}
 
     g = trace(formula, sizes={"j": 2 * d}, inputs={"gu": TensorSpec(("m", "j"), DT)})
     y = g.outputs.pop("y")
@@ -169,6 +216,129 @@ def case_flash_act_q8(rows, width=640):
     return {"tiled": kernel}, [feed] * 8, lambda f: ggml.quantize_q8_1(silu_and_mul(f["gu"])), kernel.plan.graph
 
 
+def case_qk_norm_rope(rows, hq=16, hk=8):
+    """Qwen3 per-head q/k RMSNorm and NeoX rotary, traced from the Transformers reference (tests/fusion/test_fusion_rope.py);
+    the hand path is FreeToken's RMSNorm.forward_inplace twice and RotaryEmbedding.forward."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    from fusion.test_fusion_rope import D, EPS, case, graph_for
+
+    from freetoken.layers import RMSNorm
+    from freetoken.layers.rotary import RotaryEmbedding
+
+    module, feed, _ = case(rows, hq, hk, DT, "cuda")
+    g = graph_for(module, hq, hk, DT)
+    q_norm, k_norm = RMSNorm(D, EPS), RMSNorm(D, EPS)
+    q_norm.weight, k_norm.weight = feed["q_norm_weight"], feed["k_norm_weight"]
+    rope = RotaryEmbedding(D, D, feed["cos_sin"], is_neox=True)
+    q, k = feed["q"].clone(), feed["k"].clone()
+
+    def hand(f):  # in place, as the model runs it; repeated calls only change the values
+        q_norm.forward_inplace(q.view(rows, hq, D))
+        k_norm.forward_inplace(k.view(rows, hk, D))
+        return rope.forward(f["positions"], q, k)
+
+    return {"row kernel": compile_graph(g)}, [feed] * 8, hand, g
+
+
+def case_hc_q8_0(rows):
+    """The hyper-connection boundary over Q8_0 weights, as the MTP draft head ships them; the hand path is what that head runs:
+    combine, norm, ggml mul_mat (quantize + mul_mat_vec_q) for down, SiLU, ggml mul_mat for up, gate mix."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    from fusion.test_fusion_q8_0 import pack_q8_0
+
+    from freetoken.fusion.hc import boundary_kernels
+    from freetoken.kernel import ggml
+    from freetoken.kernel.triton.hc import grouped_gemma_rmsnorm, hc_combine, hc_gate_mix, hc_silu
+
+    variants = {"row kernel first": boundary_kernels(HIDDEN, HC, LOWRANK, PAD, EPS, DT, True, True, True, "q8_0"),
+                "statistics in the GEMV": boundary_kernels(HIDDEN, HC, LOWRANK, PAD, EPS, DT, True, True, False, "q8_0")}
+    R, y, s = rand(rows, HC * HIDDEN), rand(rows, HIDDEN), rand(rows, HC)
+    feeds = []
+    for _ in range(16):
+        w_down = torch.randn(LOWRANK + HC + PAD, HC * HIDDEN, device="cuda") * 0.02
+        w_down[LOWRANK + HC:] = 0
+        feeds.append({"R": R, "y": y, "s_prev": s, "w_norm": rand(HC * HIDDEN, scale=0.1), "w_down": pack_q8_0(w_down),
+                      "w_up": pack_q8_0(torch.randn(HC * HIDDEN, LOWRANK, device="cuda") * 0.05)})
+
+    def hand(f):
+        R2 = hc_combine(f["R"], f["y"], f["s_prev"], HC)
+        rn = grouped_gemma_rmsnorm(R2, f["w_norm"], EPS, HC)
+        down = ggml.mul_mat(f["w_down"], 8, rn)
+        gate = ggml.mul_mat(f["w_up"], 8, hc_silu(down[:, :LOWRANK].contiguous(), HC))
+        return hc_gate_mix(rn, gate, HC)
+
+    return variants, feeds, hand
+
+
+def _tests_path():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+
+
+def case_mtp_prologue(rows):
+    """Qwen3.8 MTP head before eh_proj: hnorm, enorm, expand, cat and eh_proj's quantize (library: 4 launches + quantize)."""
+    _tests_path()
+    from fusion.test_fusion_glue import _mtp_case
+
+    from freetoken.fusion import glue
+    from freetoken.kernel import ggml
+    from freetoken.models.qwen4_exp.hc import GroupedPlusOneRMSNorm
+
+    kernel = glue.mtp_prologue_kernel(4, 2560, 1e-6, 1e-6, DT, NORM_DT)
+    feed, _ = _mtp_case(rows, "cuda", weight_dtype=NORM_DT)
+    hnorm, enorm = GroupedPlusOneRMSNorm(4 * 2560, 1e-6, 4), GroupedPlusOneRMSNorm(2560, 1e-6, 1)
+    hnorm.weight, enorm.weight = feed["w_h"], feed["w_e"]
+
+    def hand(f):
+        h = hnorm.forward(f["R"]).view(rows, 4, 2560)
+        e = enorm.forward(f["e"]).unsqueeze(1).expand(-1, 4, -1)
+        return ggml.quantize_q8_1(torch.cat([e, h], dim=-1).view(rows * 4, -1))
+
+    return {"row kernel": kernel}, [feed] * 8, hand, kernel.plan.graph
+
+
+def case_flash_qk_prep(rows, hq=24):
+    """Qwen3.8 attention before QSA: q out of its [q | gate] pairs, k, plus-one norms and partial rotary (library: 2 copies,
+    2 norms and the rope kernel). 24 query heads, 2 key heads and int32 positions, as the Flash-Next model calls it: any other
+    shape is a different kernel and its tuning would never be looked up."""
+    _tests_path()
+    from fusion.test_fusion_glue import _flash_qk
+
+    from freetoken.fusion import glue
+    from freetoken.layers.norm import GemmaPlusOneRMSNorm
+    from freetoken.layers.rotary import RotaryEmbedding
+
+    qg, k, wq, wk, cache, pos = _flash_qk(rows, "cuda", hq=hq, weight_dtype=NORM_DT)
+    pos = pos.int()
+    kernel = glue.qk_norm_rope_kernel(hq, 2, 256, 64, cache.shape[0], 1e-6, DT, NORM_DT, True, True, pos.dtype)
+    feed = {"q": qg.flatten(1), "k": k.flatten(1), "cos_sin": cache, "positions": pos, "q_norm_weight": wq, "k_norm_weight": wk}
+    qn, kn = GemmaPlusOneRMSNorm(256, 1e-6), GemmaPlusOneRMSNorm(256, 1e-6)
+    qn.weight, kn.weight = wq, wk
+    rope = RotaryEmbedding(256, 64, cache, is_neox=True)
+
+    def hand(f):
+        q = qg[..., :256].contiguous()
+        k2 = k.contiguous()
+        qn.forward_inplace(q)
+        kn.forward_inplace(k2)
+        return rope.forward(pos, q.view(rows, -1), k2.view(rows, -1))
+
+    return {"row kernel": kernel}, [feed] * 8, hand, kernel.plan.graph
+
+
+CASES = {"hc": case_hc,  # a layer boundary; then the mix after PLE, the top-level mixer after the last combine, the MTP head's mixer
+         "hc_mix": lambda rows: case_hc(rows, False, True), "hc_top": lambda rows: case_hc(rows, True, False),
+         "hc_head": lambda rows: case_hc(rows, False, False), "hc_tail": case_hc_tail,
+         "hc_tail_top": lambda rows: case_hc_tail(rows, False), "gdn_tail": case_gdn_tail, "rmsnorm_q8": case_rmsnorm_q8, "combine_norm": case_combine_norm,
+         "flash_qk_prep": case_flash_qk_prep, "dsv41_norm_q8": case_dsv41_norm_q8, "flash_act_q8": case_flash_act_q8, "qk_norm_rope_32x8": lambda rows: case_qk_norm_rope(rows, 32, 8)}
 
 
 def library_qsa_attend(rows, hq=24, kvh=2, d=256, page=64, topk=2051, context=32768):
@@ -201,15 +371,113 @@ def library_qsa_attend(rows, hq=24, kvh=2, d=256, page=64, topk=2051, context=32
     return attend.attend_tunable(), attend.attend_shape(q, k, indices, True), run, space, attend.attend_default(rows, hq, kvh)
 
 
-LIBRARY = {"qsa_attend": library_qsa_attend}  # hand-written kernels whose launch settings are searched (fusion.library)
-LIBRARY = {"qsa_attend": library_qsa_attend}  # hand-written kernels whose launch settings are searched (fusion.library)
+def library_dsv41_attend(rows, h=64, d=512, window=128, cmp=512, layers=8):
+    """DeepSeek V4.1's decode sparse attention at the model's shape: 64 heads over a 512-wide TurboQuant latent, 128 window rows
+    and 512 compressed rows a query. One launch per layer on its own pools, so the rows are cold as in a decode step. The
+    rotations around it are held at their built-in settings (``dsv41_rotate`` tunes those)."""
+    from freetoken.kernel.triton.dsv41 import sparse_attn as sa
+    from freetoken.kernel.triton.dsv4.pack import pack_turboquant_rows
+    from freetoken.kernel.triton.turboquant import gaussian_centroids, hadamard_rotation
+    from freetoken.kvcache.dsv4.v41_row_format import TURBOQUANT_4BIT_NC as FMT
+
+    assert rows == 1, "the split decode kernel serves one query row"
+    rotation = hadamard_rotation(d, torch.device("cuda"))
+    centers, mids = gaussian_centroids(d)
+    centers, mids = centers.cuda().contiguous(), mids.cuda().contiguous()
+    pools, idx = [], []
+    for _ in range(layers):
+        pair = []
+        for n in (2048, 20000):
+            pool = torch.zeros(n, d // 2 + 2, dtype=torch.uint8, device="cuda")
+            for lo in range(0, n, 4096):
+                hi = min(n, lo + 4096)
+                pack_turboquant_rows(rand(hi - lo, d, dtype=torch.float16), pool, torch.arange(lo, hi, device="cuda", dtype=torch.int32),
+                                     rotation, mids)
+            pair.append(pool)
+        pools.append(pair)
+        idx.append(torch.cat([torch.randint(0, 2048, (1, 1, window), device="cuda", dtype=torch.int32),
+                              torch.randint(0, 20000, (1, 1, cmp), device="cuda", dtype=torch.int32)], dim=-1))
+    q = rand(layers, 1, 1, h, d, dtype=torch.float16)
+    sink = torch.randn(h, device="cuda") * 0.5
+    counts = torch.full((1, 1), cmp, dtype=torch.int32, device="cuda")
+
+    def run(params):
+        with _rotations_at_default(sa):
+            return torch.stack([sa.sparse_attn_packed(q[i], pools[i][0], FMT, pools[i][1], FMT, sink, idx[i], window, d ** -0.5,
+                                                      cmp_counts=counts, turboquant_rotation=rotation,
+                                                      turboquant_centroids=centers, tuning=params) for i in range(layers)])
+
+    start = sa.attend_default(sa.split_count(1, 1, h, window + cmp, q.device))
+    space = {"stages": [1, 2, 3], "splits": [2, 4, 8, 16, 32], "warps": [2, 4, 8], "block_t": [16, 32], "block_h": [16, 32]}
+    return sa.attend_tunable(), sa.attend_shape(q[0], window + cmp, window, FMT, FMT), run, space, start, layers
 
 
-def tune_library(name, rows, save, board) -> None:
+class _rotations_at_default:
+    """While tuning the attention kernel, its two rotations use their built-in settings whatever the table says."""
+
+    def __init__(self, module):
+        self.module = module
+
+    def __enter__(self):
+        self.saved, self.module._TUNED = self.module._TUNED, False
+
+    def __exit__(self, *exc):
+        self.module._TUNED = self.saved
+
+
+def library_dsv41_rotate(rows, d=512, transpose=True, layers=8):
+    """The TurboQuant rotation before (``transpose``) and after DeepSeek's decode attention: ``rows`` head vectors of 512 times
+    a 512 x 512 fp32 rotation, written back in fp16."""
+    from freetoken.kernel.triton.dsv41 import sparse_attn as sa
+    from freetoken.kernel.triton.turboquant import hadamard_rotation
+
+    rotation = hadamard_rotation(d, torch.device("cuda"))
+    x = rand(layers, rows, d, dtype=torch.float16)
+
+    def run(params):
+        return torch.stack([sa.rotate_rows(x[i], rotation, transpose=transpose, tuning=params) for i in range(layers)])
+
+    space = {"stages": [None, 1, 2, 3], "block_k": [16, 32, 64, 128], "block_n": [16, 32, 64], "warps": [1, 2, 4, 8]}
+    return sa.rotate_tunable(), sa.rotate_shape(x[0], transpose), run, space, dict(sa.ROTATE_DEFAULT), layers
+
+
+def library_small_gemv(rows, n=4096, k=2560, dtype="float16", copies=8):
+    """A dense ``x @ w.T`` at decode rows: the small-row Triton GEMV's tiles, or the torch library (``backend``), per shape. Eight
+    weight copies so they stream from memory."""
+    from freetoken.kernel.triton import small_gemv as sg
+
+    dt = getattr(torch, dtype)
+    ws = [torch.randn(n, k, device="cuda").mul_(0.02).to(dt) for _ in range(copies)]
+    x = torch.randn(rows, k, device="cuda").to(dt)
+
+    def run(params):
+        return torch.stack([sg.dense_linear(x, w, tuning=params) for w in ws])
+
+    space = {"backend": ["small", "library"], "block_k": [256, 512, 1024, 2048], "block_n": [1, 2, 4, 8], "warps": [1, 2, 4, 8]}
+    return sg.gemv_tunable(), sg.gemv_shape(ws[0]), run, space, sg.gemv_default(rows, n, k), copies
+
+
+# A miss recorded by a run (FT_FUSION_MISSES) names a kernel and its shape; these rebuild the case from the shape.
+FROM_SHAPE = {
+    "small_gemv": lambda rows, s: library_small_gemv(rows, int(s[0]), int(s[1]), s[2]),
+    "qsa_attend": lambda rows, s: library_qsa_attend(rows, hq=int(s[0]), kvh=int(s[1]), d=int(s[2]), topk=int(s[3])),
+    "dsv41_attend": lambda rows, s: library_dsv41_attend(rows, h=int(s[0]), d=int(s[1]), window=int(s[3]), cmp=int(s[2]) - int(s[3])),
+}
+
+
+# hand-written kernels whose launch settings are searched (fusion.library); DeepSeek's take their own row counts (--rows 1 and 64)
+LIBRARY = {"qsa_attend": library_qsa_attend, "small_gemv": library_small_gemv, "dsv41_attend": library_dsv41_attend, "dsv41_rotate": library_dsv41_rotate,
+           "dsv41_unrotate": lambda rows: library_dsv41_rotate(rows, transpose=False)}
+# DeepSeek's attention is keyed by its candidate width in powers of two (it grows with the context): one case per bucket, 128 window
+# rows plus compressed ones
+LIBRARY.update({f"dsv41_attend_{w}": (lambda rows, w=w: library_dsv41_attend(rows, cmp=w - 128)) for w in (128, 256, 512, 1024)})
+
+
+def tune_library(name, rows, save, board, build=None) -> None:
     from freetoken.fusion import library
 
-    tunable, shape, run, space, start = LIBRARY[name](rows)
-    tunable, shape, run, space, start = LIBRARY[name](rows)
+    tunable, shape, run, space, start, *rest = (build or LIBRARY[name])(rows)
+    calls = rest[0] if rest else 1  # launches per run(): the times below are per launch
     print(f"{name} rows={rows} shape={'x'.join(str(s) for s in shape)}")
     want = run(start).clone()
     worst = {}
@@ -221,7 +489,7 @@ def tune_library(name, rows, save, board) -> None:
         worst[key] = report
         return bool((got.float() - want.float()).abs().max() <= 2e-3 * want.float().abs().max())
 
-    params, us, start_us = library.search(tunable, shape, rows, run, space, start, save=save, check=check)
+    params, us, start_us = library.search(tunable, shape, rows, run, space, start, save=save, check=check, calls=calls)
     report = worst.get(tuple(sorted(params.items())), {"differing": 0, "elements": 1, "max_steps": 0})
     diff = (f"{report['differing']} of {report['elements']} values differ from the built-in settings' result, "
             f"at most {report['max_steps']} step(s)")
@@ -229,10 +497,60 @@ def tune_library(name, rows, save, board) -> None:
 
 
 def main() -> None:
+    global DT, NORM_DT
     ap = argparse.ArgumentParser()
+    ap.add_argument("--cases", nargs="+", default=list(CASES) + ["qsa_attend"])
     ap.add_argument("--rows", type=int, nargs="+", default=[1, 4])
     ap.add_argument("--no-save", action="store_true")
+    ap.add_argument("--misses", help="tune what a run recorded with FT_FUSION_MISSES=path (hand-written kernels by shape) instead")
+    ap.add_argument("--dtype", choices=("float16", "bfloat16"), default="float16")
+    ap.add_argument("--norm-weight-dtype", choices=("activation", "float32"), default="activation")
     args = ap.parse_args()
+    DT = getattr(torch, args.dtype)
+    NORM_DT = DT if args.norm_weight_dtype == "activation" else torch.float32
+    if NORM_DT != DT and any(name not in ("mtp_prologue", "flash_qk_prep") for name in args.cases):
+        raise ValueError("--norm-weight-dtype currently applies to MTP and Flash-QK cases")
     torch.manual_seed(0)
+    if DT != torch.float16 and any(name in ("mtp_prologue", "flash_qk_prep") for name in args.cases):
+        raise ValueError("MTP and Flash-QK fixtures currently require float16; select other cases for bf16")
+    print(torch.cuda.get_device_name(0), tune.device_arch(), DT, "norm weights", NORM_DT)
     board = []
-    print("\ncase            rows  hand us  generated us  ratio  kernels  variant; against the hand path")
+    if args.misses:
+        import json
+
+        seen = set()
+        for line in open(args.misses):
+            miss = json.loads(line)
+            key = (miss["kernel"], tuple(miss["shape"]), miss["rows"])
+            if miss["arch"] != tune.device_arch() or key in seen:
+                continue
+            seen.add(key)
+            if miss["kernel"] not in FROM_SHAPE:
+                print(f"no case builds {miss['kernel']} from its shape; skipped {key}")
+                continue
+            tune_library(miss["kernel"], miss["rows"], not args.no_save, board,
+                         build=lambda rows, m=miss: FROM_SHAPE[m["kernel"]](rows, m["shape"]))
+        args.cases = []
+    for name in args.cases:
+        for rows in args.rows:
+            if name in LIBRARY:
+                tune_library(name, rows, not args.no_save, board)
+                continue
+            variants, feeds, hand, *rest = CASES[name](rows)
+            print(f"{name} rows={rows}")
+            for compiled in variants.values():  # correctness first: the torch reference of the same graph
+                reference.check(rest[0] if rest else compiled.plan.graph, compiled(feeds[0]), feeds[0])
+            best, configs, us = tune.tune(variants, feeds, rows, save=not args.no_save)
+            hand_us = tune.time_us(lambda: [hand(f) for f in feeds]) / len(feeds)
+            if not args.no_save:  # lets tune.select keep the library path at row counts where it wins
+                tune.record_library(list(variants.values()), rows, hand_us)
+            diff = against_hand(variants[best], configs, hand, feeds[0])
+            board.append((name, rows, hand_us, us, best, len(variants[best].built), diff))
+    print("\ncase            rows  hand us  generated us  ratio  kernels  variant; against the hand path"
+          "\n(for a hand-written kernel: built-in settings us, tuned us, the settings)")
+    for name, rows, hand_us, us, best, n, diff in board:
+        print(f"{name:15s} {rows:4d}  {hand_us:7.2f}  {us:12.2f}  {hand_us / us:5.2f}x  {n:7d}  {best}; {diff}")
+
+
+if __name__ == "__main__":
+    main()

@@ -11,6 +11,11 @@ export FREETOKEN_DISK_TIER_GRAPH=${GRAPH:-1}
 # fewer kernels per graph step: each costs about 4 us of dispatch gap (+17% tok/s over no fusion measured, QA 24/24)
 export FT_FUSE_ROUTER_BIAS=${FUSE:-1} FT_FUSE_SHARED_Q8=${FUSE:-1} FT_FUSE_WO_A=${FUSE:-1}
 export FT_FUSE_NORM_CAST=${FUSE:-1} FT_FUSE_TQ_PACK=${FUSE:-1} FT_FUSE_TQ_ROTATE=${FUSE:-1} FT_FUSE_INDEXER_ROWS=${FUSE:-1}
+# the unquantized linears (indexer, compressor) as the small-row Triton GEMV instead of hipBLASLt: 2.3 -> 1.5 ms of GPU work a step
+export FREETOKEN_SMALL_GEMV=${SMALL_GEMV:-1}
+# the sublayer norms as the generated kernel that also writes the q8_1 blocks the next Q5_K GEMVs read (4.0 against 6.0 us for
+# RMSNorm + quantize, bit-identical; fusion_tune.py case dsv41_norm_q8)
+export FT_DSV41_GENERATED_NORM=${FUSE:-1} FT_FUSE_NORM_Q8=${FUSE:-1}
 port=${PORT:-8123}
 log=${LOG:-/tmp/dsv41-serve.log}
 python -m freetoken.cli serve --model "$MODEL" --host 127.0.0.1 --port "$port" \
