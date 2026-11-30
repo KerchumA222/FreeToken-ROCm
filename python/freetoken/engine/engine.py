@@ -709,12 +709,21 @@ class Engine:
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)
+        from freetoken.fusion.backend import prepare_model
+        prepare_model(self.model, self.dtype, self.device)
         self.mtp = None
         self.dflash = None
         if in_tree_mtp(config):
             with _weight_load_context():
                 if config.speculative_draft_device == "cpu":
                     from freetoken.speculative.mtp_cpu import CPUMtpDrafter
+
+                    self.mtp = CPUMtpDrafter(config, self.model, device=self.device)
+                else:
+                    from freetoken.speculative.mtp import MtpDrafter
+
+                    self.mtp = MtpDrafter(config, self.model, device=self.device, page_table_ref=lambda: self.page_table)
+                    prepare_model(self.mtp.head, self.dtype, self.device)
         elif config.speculative_algorithm == "dflash2":
             from freetoken.speculative.dflash2 import DFlash2Drafter
 

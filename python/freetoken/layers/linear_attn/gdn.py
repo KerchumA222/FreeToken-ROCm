@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
@@ -10,6 +12,11 @@ from freetoken.layers import BaseOP, GatedRMSNorm, LinearRowParallel
 from freetoken.layers.linear import _LinearTPImpl
 from freetoken.layers.quantization import QuantConfig
 from freetoken.utils import div_even
+
+# FT_GDN_FUSE=graph (default): at decode sizes the output norm, re-tiling and q8_1 quantize run as one generated kernel
+# (freetoken.fusion.gdn); 0: the separate launches
+_GDN_FUSE = os.environ.get("FT_GDN_FUSE", "graph")
+_FUSE_MAX_ROWS = 8
 
 
 class _DepthwiseConv1d(BaseOP):
@@ -224,6 +231,37 @@ class GatedDeltaNet(BaseOP):
         state_len = self._conv_weight().shape[-1] - 1
         prior = conv.index_select(0, idx)[..., :state_len]  # the window before this verify (the kernel keeps it first)
 
+    def _fused_tail(self, core_out: torch.Tensor, z: torch.Tensor, total: int) -> torch.Tensor | None:
+        """Gated norm, head re-tiling and the q8_1 quantize in one generated kernel, straight into ``out_proj``'s vector GEMV.
+
+        ``None`` when that does not apply (FT_GDN_FUSE=0, a prefill-sized batch, an ``out_proj`` that is not all vector-kernel GGUF)."""
+        if _GDN_FUSE != "graph" or not core_out.is_cuda or total > _FUSE_MAX_ROWS:
+            return None
+        if core_out.dtype != z.dtype or core_out.dtype not in (torch.float16, torch.bfloat16) or self.head_v_dim % 32:
+            return None
+        if self.norm.weight.dtype != core_out.dtype or self.num_v_heads % self.num_k_heads:
+            return None
+        from freetoken.kernel import ggml
+        from freetoken.layers.quantization.ggml_types import is_quantized
+        from freetoken.layers.quantization.linear.gguf import GGUFLinearMethod
+
+        proj = self.out_proj
+        if not isinstance(getattr(proj, "quant_method", None), GGUFLinearMethod) or not all(
+            is_quantized(s.ggml_type) and ggml.uses_mmvq(s.ggml_type, total) for s in proj._ggml_segments
+        ):
+            return None
+        from freetoken.fusion.gdn import tail_configs, tail_kernel
+
+        kernel = tail_kernel(self.num_k_heads, self.num_v_heads // self.num_k_heads, self.head_v_dim, float(self.norm.eps),
+                             core_out.dtype, self.norm.activation, self._out_heads_tiled)
+        core = core_out.reshape(total, -1)
+        z2 = z.reshape(total, -1)
+        if core.stride(1) != 1 or z2.stride(1) != 1:
+            return None
+        xq = kernel({"core": core, "z": z2, "w": self.norm.weight}, tail_configs(kernel, total, core.device.index))["xq"]
+        # the vector GEMV reads only the blocks; the float input gives it the shape and dtype
+        return proj.quant_method.kernel.apply(proj, core.new_empty(total, self.value_dim), xq=xq)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         ctx = get_global_ctx()
         batch = ctx.batch
@@ -309,6 +347,9 @@ class GatedDeltaNet(BaseOP):
             if fla.track_dst is not None:
                 self._write_track_snapshot(pool, li, conv_in, h, fla)
 
+        fused = self._fused_tail(core_out, z, total)
+        if fused is not None:
+            return fused
         core_out = core_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
         out = self.norm.forward(core_out, z).reshape(total, -1)
