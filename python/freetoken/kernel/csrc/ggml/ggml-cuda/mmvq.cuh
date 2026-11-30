@@ -8,6 +8,12 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 // based on the quantization type and GPU architecture (compute capability).
 int get_mmvq_mmid_max_batch(ggml_type type, int cc);
 
+#define MMVQ_MOE_GROUPED_MAX_TOKENS 32 // FreeToken: the most tokens mul_mat_vec_q_moe_grouped takes
+
+// FreeToken: the most tokens a MUL_MAT_ID takes on the vector kernels: the per-type caps above for the stock kernel, the grouped
+// kernel's own cap when that one is on
+int ggml_cuda_mmvq_moe_max_tokens(ggml_type type, int cc);
+
 // FreeToken: src1_q8_1_pre skips the internal quantization of src1
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr,

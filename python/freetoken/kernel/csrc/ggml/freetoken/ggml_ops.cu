@@ -347,7 +347,7 @@ void op_mul_mat_id_impl(TensorView w, int64_t type_id, TensorView x, TensorView 
     auto & ctx = context(x.device());
     const cudaStream_t stream = ctx.stream();
     const int cc = device_cc();
-    const bool mmvq = t <= MMVQ_MAX_BATCH_SIZE && t <= get_mmvq_mmid_max_batch(type, cc);
+    const bool mmvq = t <= ggml_cuda_mmvq_moe_max_tokens(type, cc);
     RuntimeCheck(mmvq || ggml_cuda_should_use_mmq(type, cc, t, e), "no ggml MoE kernel for ", ggml_type_name(type), " with T=", t);
     ggml_cuda_pool_alloc<float> x32(ctx.pool());
     const Activation a = activation(x, mmvq || mmq_reads_16bit(type), x32, stream);
@@ -417,7 +417,7 @@ void op_mul_mat_id_glu_impl(TensorView w, int64_t type_id, TensorView x, TensorV
                  "out must be a contiguous [T, k, I] tensor");
     const ggml_type otype = io_type(x, out);
     const int cc = device_cc();
-    RuntimeCheck(t <= MMVQ_MAX_BATCH_SIZE && t <= get_mmvq_mmid_max_batch(type, cc), "mul_mat_id_glu is the small-batch path, T=", t);
+    RuntimeCheck(t <= ggml_cuda_mmvq_moe_max_tokens(type, cc), "mul_mat_id_glu is the small-batch path, T=", t);
     if (t == 0) {
         return;
     }
@@ -561,7 +561,7 @@ bool op_uses_mmvq(int64_t type_id, int64_t m) { return ggml_cuda_should_use_mmvq
 bool op_uses_mmq(int64_t type_id, int64_t m, int64_t n_experts) { return ggml_cuda_should_use_mmq((ggml_type) type_id, device_cc(), m, n_experts); }
 
 int64_t op_mmvq_max_tokens(int64_t type_id) {
-    return std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, get_mmvq_mmid_max_batch((ggml_type) type_id, device_cc()));
+    return ggml_cuda_mmvq_moe_max_tokens((ggml_type) type_id, device_cc());
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(quantize_q8_1, op_quantize_q8_1);

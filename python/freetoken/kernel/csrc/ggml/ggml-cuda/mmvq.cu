@@ -5,6 +5,7 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
@@ -1033,6 +1034,383 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// FreeToken: acc[m] += dot(x block kbx, token m's q8_1 blocks y[m]) for m < N. The default decodes x once per token; the
+// specializations decode it once for all of them.
+template <ggml_type type, int N>
+struct vec_dot_tokens {
+    static __device__ __forceinline__ void run(const void * __restrict__ vx, const block_q8_1 * const (&y)[N], const int kbx,
+            const int kqs, float (&acc)[N]) {
+        constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+#pragma unroll
+        for (int m = 0; m < N; ++m) {
+            acc[m] += vec_dot_q_cuda(vx, y[m], kbx, kqs);
+        }
+    }
+};
+
+template <int lut, int N>
+static __device__ __forceinline__ void vec_dot_q2_0_tokens(const void * __restrict__ vbq, const block_q8_1 * const (&y)[N],
+        const int kbx, const int iqs, float (&acc)[N]) {
+    const block_q2_0 * bq2_0 = (const block_q2_0 *) vbq + kbx;
+    const float     d2 = bq2_0->d;
+    const int16_t * qs = (const int16_t *) bq2_0->qs + iqs * 4;
+
+    int sumi[N] = {0};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int q = qs[j];
+#if defined(GGML_USE_HIP)
+        const uint32_t qx_indices = (q & 0x03) | ((q & 0x0C) << 6) | ((q & 0x30) << 12) | ((q & 0xC0) << 18);
+        const uint32_t qy_bits    = q >> 8;
+        const uint32_t qy_indices = (qy_bits & 0x03) | ((qy_bits & 0x0C) << 6) | ((qy_bits & 0x30) << 12) | ((qy_bits & 0xC0) << 18);
+        const int qx = __builtin_amdgcn_perm(lut, lut, qx_indices);
+        const int qy = __builtin_amdgcn_perm(lut, lut, qy_indices);
+#else
+        const int qe = __byte_perm(lut, lut, q >> 0);
+        const int qo = __byte_perm(lut, lut, q >> 2);
+        const int qx = __byte_perm(qe, qo, 0x5140);
+        const int qy = __byte_perm(qe, qo, 0x7362);
+#endif // defined(GGML_USE_HIP)
+#pragma unroll
+        for (int m = 0; m < N; ++m) {
+            const block_q8_1 * chunk = y[m] + iqs;
+            sumi[m] = ggml_cuda_dp4a(get_int_b4(chunk->qs, j*2+0), qx, sumi[m]);
+            sumi[m] = ggml_cuda_dp4a(get_int_b4(chunk->qs, j*2+1), qy, sumi[m]);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < N; ++m) {
+        acc[m] += d2 * __low2float(y[m][iqs].ds) * sumi[m];
+    }
+}
+
+template <int N>
+struct vec_dot_tokens<GGML_TYPE_Q2_0, N> {
+    static __device__ __forceinline__ void run(const void * __restrict__ vx, const block_q8_1 * const (&y)[N], const int kbx,
+            const int kqs, float (&acc)[N]) {
+        vec_dot_q2_0_tokens<Q2_0_LUT, N>(vx, y, kbx, kqs, acc);
+    }
+};
+
+template <int N>
+struct vec_dot_tokens<GGML_TYPE_Q2_0_SYM, N> {
+    static __device__ __forceinline__ void run(const void * __restrict__ vx, const block_q8_1 * const (&y)[N], const int kbx,
+            const int kqs, float (&acc)[N]) {
+        vec_dot_q2_0_tokens<Q2_0_SYM_LUT, N>(vx, y, kbx, kqs, acc);
+    }
+};
+
+// One warp's rows of one expert for the N tokens routed there: token tok[c] through its route rt[c]. The K dimension of an
+// expert is short (2560, 640), so a row is split over `lanes` lanes, not the whole warp: the warp holds warp_size/lanes row
+// groups of rows_per_group rows each, and the reduction at the end takes log2(lanes) steps for all of them at once.
+template <ggml_type type, int lanes, int rows_per_group, int N, int max_tokens, bool has_fusion, typename dst_t>
+static __device__ __forceinline__ void moe_grouped_rows(
+        const void * __restrict__ vx, const void * __restrict__ vgate, const block_q8_1 * __restrict__ vy,
+        const ggml_cuda_mm_fusion_args_device & fusion, dst_t * __restrict__ dst, const int32_t expert,
+        const int (&tok)[max_tokens], const int (&rt)[max_tokens], const int row_warp, const uint32_t nrows_x,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const uint32_t stride_col_dst, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
+        const uint32_t stride_channel_dst) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    static_assert(lanes >= qi/vdr, "a row needs at least one lane per vec_dot of a block");
+
+    const int lane  = threadIdx.x % lanes;
+    const int row0  = row_warp + (threadIdx.x / lanes)*rows_per_group;
+
+    const block_q8_1 * y[N];
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        y[c] = vy + fastmodulo(rt[c], nchannels_y)*stride_channel_y + tok[c]*stride_col_y;
+    }
+
+    const int blocks_per_row_x = ncols_x / qk;
+    constexpr int blocks_per_iter = vdr * lanes / qi;
+    int row_offset[rows_per_group];
+#pragma unroll
+    for (int i = 0; i < rows_per_group; ++i) {
+        row_offset[i] = expert*stride_channel_x + min(row0 + i, (int) nrows_x - 1)*stride_row_x;
+    }
+
+    float tmp[rows_per_group][N] = {{0.0f}};
+    float tmp_gate[rows_per_group][N] = {{0.0f}};
+
+    for (int kbx = lane / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (lane % (qi/vdr));
+        const block_q8_1 * yk[N];
+#pragma unroll
+        for (int c = 0; c < N; ++c) {
+            yk[c] = y[c] + kby;
+        }
+#pragma unroll
+        for (int i = 0; i < rows_per_group; ++i) {
+            vec_dot_tokens<type, N>::run(vx, yk, row_offset[i] + kbx, kqs, tmp[i]);
+            if constexpr (has_fusion) {
+                if (vgate) {
+                    vec_dot_tokens<type, N>::run(vgate, yk, row_offset[i] + kbx, kqs, tmp_gate[i]);
+                }
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+#pragma unroll
+        for (int i = 0; i < rows_per_group; ++i) {
+            float result = warp_reduce_sum<lanes>(tmp[i][c]);
+            [[maybe_unused]] float gate_value = 0.0f;
+            if constexpr (has_fusion) {
+                if (vgate) {
+                    gate_value = warp_reduce_sum<lanes>(tmp_gate[i][c]);
+                }
+            }
+            if (lane != 0 || row0 + i >= (int) nrows_x) {
+                continue;
+            }
+            if constexpr (has_fusion) {
+                const uint32_t bias_idx = expert*stride_channel_dst + row0 + i;
+                if constexpr (type == GGML_TYPE_NVFP4) {
+                    if (fusion.x_scale) {
+                        result *= ((const float *) fusion.x_scale)[expert * fusion.x_scale_stride];
+                    }
+                }
+                if (fusion.x_bias) {
+                    result += ((const float *) fusion.x_bias)[bias_idx];
+                }
+                if (vgate) {
+                    if constexpr (type == GGML_TYPE_NVFP4) {
+                        if (fusion.gate_scale) {
+                            gate_value *= ((const float *) fusion.gate_scale)[expert * fusion.gate_scale_stride];
+                        }
+                    }
+                    if (fusion.gate_bias) {
+                        gate_value += ((const float *) fusion.gate_bias)[bias_idx];
+                    }
+                    switch (fusion.glu_op) {
+                        case GGML_GLU_OP_SWIGLU:
+                            result *= ggml_cuda_op_silu_single(gate_value);
+                            break;
+                        case GGML_GLU_OP_GEGLU:
+                            result *= ggml_cuda_op_gelu_single(gate_value);
+                            break;
+                        case GGML_GLU_OP_SWIGLU_OAI:
+                            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                            break;
+                        case GGML_GLU_OP_SWIGLU_CLAMP:
+                            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
+                            break;
+                        default:
+                            result = result * gate_value;
+                            break;
+                    }
+                }
+            }
+            dst[rt[c]*stride_channel_dst + tok[c]*stride_col_dst + row0 + i] = ggml_cuda_cast<dst_t>(result);
+        }
+    }
+}
+
+// FreeToken: the multi-token MoE GEMV grouped by expert. The tokens of a verify step route many of the same experts, and the
+// per-token kernel above reads and decodes such an expert once per token. Here the tokens routing an expert go in chunks of
+// `chunk`, in token order, and the block of each chunk's first token owns that chunk: one pass over the expert's rows decodes
+// each weight block once and dots it with every token of the chunk. The blocks of the other routes exit at once. A chunk keeps
+// the registers (and so the occupancy) of a `chunk`-token kernel however many tokens share the expert: one pass for all of
+// them spills nothing but runs at the occupancy of its widest case (RX 6800, a DeepSeek V4.1 layer at 16 tokens: 1979 us in one
+// pass, 1369 us in chunks of 4). Grid: (row groups, ntokens * nchannels_dst), token-major; ntokens <= 32, and <= chunk when
+// `one_chunk`, which records each token's route during the ballot instead of looking it up again afterwards (a few us a layer on
+// the short Q2_0 experts of Flash-Next).
+template <ggml_type type, int lanes, int rows_per_group, int nwarps, int chunk, bool one_chunk, bool has_fusion, typename dst_t>
+__launch_bounds__(nwarps*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_moe_grouped(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
+        dst_t * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint32_t ntokens, const uint32_t nchannels_dst, const uint32_t ids_stride) {
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    dst_t         * GGML_CUDA_RESTRICT dst = dst_ptr;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    const uint32_t slot  = blockIdx.y;
+    const uint32_t t0    = slot / nchannels_dst;
+    const uint32_t j0    = slot - t0*nchannels_dst;
+    constexpr int rows_per_warp = (warp_size/lanes)*rows_per_group;
+    const int      row0  = (blockIdx.x*nwarps + threadIdx.y)*rows_per_warp;
+
+    ggml_cuda_pdl_sync();
+    const int32_t expert = ids[j0 + t0*ids_stride];
+
+    if (row0 >= (int) nrows_x) {
+        return;
+    }
+    // an inactive route (hybrid decode, route skip): zero rows, no expert read
+    if (expert < 0) {
+        for (int i = threadIdx.x; i < rows_per_warp && row0 + i < (int) nrows_x; i += warp_size) {
+            dst[j0*stride_channel_dst + t0*stride_col_dst + row0 + i] = ggml_cuda_cast<dst_t>(0.0f);
+        }
+        return;
+    }
+
+    // the tokens routing this expert, from one ballot per warp-wide pass over the route table (a serial scan per block costs
+    // more than the GEMV). An expert is in a token's routes at most once.
+    uint32_t mask = 0;
+    int token_route[one_chunk ? chunk : 1] = {0};
+    const uint32_t nslots = ntokens*nchannels_dst;
+    for (uint32_t base = 0; base < nslots; base += warp_size) {
+        const uint32_t s = base + threadIdx.x;
+        const uint32_t t = s / nchannels_dst;
+        const bool hit = s < nslots && ids[s - t*nchannels_dst + t*ids_stride] == expert;
+#if defined(GGML_USE_HIP)
+        uint64_t hits = __ballot(hit);
+#else
+        uint32_t hits = __ballot_sync(0xffffffff, hit);
+#endif // defined(GGML_USE_HIP)
+        while (hits) {
+            const uint32_t hs = base + __ffsll((unsigned long long) hits) - 1;
+            hits &= hits - 1;
+            const uint32_t ht = hs / nchannels_dst;
+            mask |= 1u << ht;
+            if constexpr (one_chunk) {
+#pragma unroll
+                for (int m = 0; m < chunk; ++m) {
+                    if (m == (int) ht) {
+                        token_route[m] = hs - ht*nchannels_dst;
+                    }
+                }
+            }
+        }
+    }
+    int n;
+    if constexpr (one_chunk) {
+        // the earliest token routing this expert owns all of them
+        if (mask & ((1u << t0) - 1)) {
+            return;
+        }
+        n = __popc(mask);
+    } else {
+        const int rank = __popc(mask & ((1u << t0) - 1));
+        if (rank % chunk != 0) {
+            return;
+        }
+        for (int r = 0; r < rank; ++r) {
+            mask &= mask - 1;
+        }
+        n = min(chunk, __popc(mask));
+    }
+    // each chunk token's route slot to this expert
+    int tok[chunk];
+    int rt[chunk];
+#pragma unroll
+    for (int c = 0; c < chunk; ++c) {
+        tok[c] = mask ? __ffs(mask) - 1 : 0;
+        mask &= mask - 1;
+        rt[c] = 0;
+        if constexpr (one_chunk) {
+#pragma unroll
+            for (int m = 0; m < chunk; ++m) {
+                if (m == tok[c]) {
+                    rt[c] = token_route[m];
+                }
+            }
+        } else if (c < n) {
+            for (uint32_t j = 0; j < nchannels_dst; ++j) {
+                if (ids[j + tok[c]*ids_stride] == expert) {
+                    rt[c] = j;
+                }
+            }
+        }
+    }
+
+    const void * vgate = nullptr;
+    if constexpr (has_fusion) {
+        vgate = fusion.gate;
+    }
+    const block_q8_1 * vy = (const block_q8_1 *) vy_ptr;
+#define MMVQ_GROUPED_CASE(N_) \
+    case N_: \
+        if constexpr (N_ <= chunk) { \
+            moe_grouped_rows<type, lanes, rows_per_group, N_, chunk, has_fusion, dst_t>(vx_ptr, vgate, vy, fusion, dst, expert, \
+                tok, rt, row0, nrows_x, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, \
+                stride_channel_dst); \
+        } \
+        break;
+    static_assert(chunk <= 4, "add cases for a wider chunk");
+    switch (n) {
+        MMVQ_GROUPED_CASE(1)
+        MMVQ_GROUPED_CASE(2)
+        MMVQ_GROUPED_CASE(3)
+        MMVQ_GROUPED_CASE(4)
+        default:
+            break;
+    }
+#undef MMVQ_GROUPED_CASE
+}
+
+// FT_MMVQ_MOE_GROUPED: 1 / 0 turns mul_mat_vec_q_moe_grouped on / off for the MoE GEMVs; unset, it is on for RDNA, where it
+// was measured (RX 6800: a 4-token verify's expert GEMVs 40-45% faster, a single token's 5-25%)
+static bool mmvq_moe_grouped_enabled() {
+    static const bool enabled = [] {
+        const char * v = getenv("FT_MMVQ_MOE_GROUPED");
+        if (v != nullptr && v[0] != '\0') {
+            return v[0] == '1';
+        }
+        return GGML_CUDA_CC_IS_RDNA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+    }();
+    return enabled;
+}
+
+// FreeToken: llama.cpp's per-type MUL_MAT_ID caps (get_mmvq_mmid_max_batch) were tuned for the stock kernel, which reads and decodes
+// an expert once per token that routes it and so loses to MMQ early (RDNA2: from 5 tokens for the IQ2/IQ3 types). The grouped kernel
+// reads it once per chunk of tokens and beats MMQ up to its cap, MMVQ_MOE_GROUPED_MAX_TOKENS, for every type: a DeepSeek V4.1 layer's
+// routed experts on the RX 6800 (IQ1_M / IQ2_XXS / IQ2_XS) run 1.8-2.3x faster at 5-10 tokens, 1.3-1.6x at 32.
+// FT_MMVQ_MOE_MAX_TOKENS=N lowers that cap to N; 0 keeps the per-type caps (the stock dispatch, for A/B runs).
+int ggml_cuda_mmvq_moe_max_tokens(ggml_type type, int cc) {
+    const int stock = std::min(MMVQ_MAX_BATCH_SIZE, get_mmvq_mmid_max_batch(type, cc));
+    if (!mmvq_moe_grouped_enabled()) {
+        return stock;
+    }
+    static const int cap = [] {
+        const char * v = getenv("FT_MMVQ_MOE_MAX_TOKENS");
+        if (v == nullptr || v[0] == '\0') {
+            return MMVQ_MOE_GROUPED_MAX_TOKENS;
+        }
+        return std::max(0, std::min(atoi(v), MMVQ_MOE_GROUPED_MAX_TOKENS));
+    }();
+    return cap == 0 ? stock : cap;
+}
+
+template <ggml_type type, int lanes, int rows_per_group, int nwarps, int chunk, bool one_chunk, typename dst_t>
+static void mul_mat_vec_q_moe_grouped_launch(
+        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, dst_t * dst,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint32_t ncols_dst, const uint32_t ids_stride, const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+    GGML_ASSERT(ncols_dst <= (one_chunk ? chunk : MMVQ_MOE_GROUPED_MAX_TOKENS));
+    constexpr int min_lanes = ggml_cuda_type_traits<type>::qi / get_vdr_mmvq(type);
+    constexpr int l = lanes < min_lanes ? min_lanes : lanes;
+    const int rows_per_block = (warp_size/l)*rows_per_group*nwarps;
+    const dim3 block_nums((nrows_x + rows_per_block - 1) / rows_per_block, ncols_dst * nchannels_dst);
+    const dim3 block_dims(warp_size, nwarps);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+    if (has_fusion) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, l, rows_per_group, nwarps, chunk, one_chunk, true, dst_t>, launch_params,
+            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+            stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, (uint32_t) nchannels_dst, ids_stride);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, l, rows_per_group, nwarps, chunk, one_chunk, false, dst_t>, launch_params,
+            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+            stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, (uint32_t) nchannels_dst, ids_stride);
+    }
+}
+
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
@@ -1086,6 +1464,22 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
+    if (mmvq_moe_grouped_enabled() && fusion.shared_up == nullptr) {
+        // rows over 4 lanes (or the fewest a block's vec_dot needs), 4 warps, chunks of 4 tokens: the best of sweeps on RDNA2.
+        // Two rows per lane group from 5 tokens on (one activation load feeds both rows), one below.
+        if (ncols_dst <= 4) {
+            mul_mat_vec_q_moe_grouped_launch<type, 4, 1, 4, 4, true>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x,
+                stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_stride,
+                warp_size, nchannels_dst, stream);
+        } else {
+            mul_mat_vec_q_moe_grouped_launch<type, 4, 2, 4, 4, false>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x,
+                stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_stride,
+                warp_size, nchannels_dst, stream);
+        }
+        return;
+    }
+    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
@@ -1121,7 +1515,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, cudaStream_t stream) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(ncols_dst <= (ids != nullptr && mmvq_moe_grouped_enabled() ? MMVQ_MOE_GROUPED_MAX_TOKENS : MMVQ_MAX_BATCH_SIZE));
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
@@ -1200,7 +1594,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return idle * 8 <= iters_wide * 2;
     };
 
-    if (has_ids && ncols_dst > 1) {
+    // a single token's routes take the grouped kernel too, when it is on
+    if (has_ids && (ncols_dst > 1 || (mmvq_moe_grouped_enabled() && fusion.shared_up == nullptr && nsamples_dst == 1))) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
         mul_mat_vec_q_moe_launch<type>(
             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
@@ -1483,7 +1878,7 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(!ids || ne12 <= ggml_cuda_mmvq_moe_max_tokens(src0->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc));
 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
@@ -1493,7 +1888,7 @@ void ggml_cuda_mul_mat_vec_q(
 
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+        GGML_ASSERT( !ids || dst->ne[2] <= ggml_cuda_mmvq_moe_max_tokens(src0->type, cc));
         GGML_ASSERT(  ids || dst->ne[1] == 1);
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b

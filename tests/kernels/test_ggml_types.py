@@ -128,7 +128,9 @@ def test_expert_ops_match_cpu_dequant(ggml_type, k):
     raw = _random_rows(ggml_type, experts * n, k, seed=k + 1)
     ref = torch.from_numpy(dequantize_cpu(raw, ggml_type, k)).view(experts, n, k)
     w = _device_weight(raw, k, ggml_type).view(experts, n, -1)
-    for t in (1, 4, 48):
+    # 6: the small-batch kernels' 8-token variants where a type allows it; 12, 32: the grouped MoE GEMV's chunks where it is on
+    # (else MMQ); 48: MMQ
+    for t in (1, 4, 6, 12, 32, 48):
         x = _activation((t, k), seed=t)
         # a router's top-k never repeats an expert within a token; the MoE MMQ id helper relies on that
         rng = np.random.default_rng(t)
