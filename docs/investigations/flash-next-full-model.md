@@ -220,6 +220,66 @@ Four more drafts add 0.28 tokens a step and 30 ms (estimated beforehand at about
 3.8 ms of ggml vector kernels, 0.4 ms of attention and about 1 ms of chained draft step per added row). The tile padding is a
 minor part of a deeper verify's cost; the per-row work and the falling chance that every earlier draft held are the rest.
 
+### Expert GEMVs grouped by expert
+
+The stock multi-token MoE kernel (`mul_mat_vec_q_moe`) gives each token its own warp and reads and decodes an expert once per
+token that routes it; a 4-row verify costs 4 times a single token's expert GEMVs whatever the overlap (microbench on layer 0 of the
+Q2_0 Coder: 144 us whether the rows share all 10 experts or none). `mul_mat_vec_q_moe_grouped` (mmvq.cu) has the earliest token
+that routes an expert own it: its blocks go over that expert's rows once, decoding each weight block once (explicitly for Q2_0, by
+the compiler hoisting it out of the per-token loop for the other types) and dotting it with every token routed there; the other
+routes' blocks exit after a ballot over the route table. Most of the gain came from the layout, not from the sharing: K is 2560 or
+640, so a whole warp per row loops 1-3 times and then reduces for as long; with a row over 4 lanes (or the fewest a type's
+`vec_dot` needs) and 8 rows per warp it loops longer and reduces in 2 steps. On by default on RDNA, `FT_MMVQ_MOE_GROUPED=0/1`
+overrides. Outputs match the stock kernel to within 1e-3 (summation order); the ggml kernel tests pass with it.
+
+Gate/up plus down, one layer, 64 experts, top-10, rows overlapping like a verify's (each row keeps 7 of the previous row's experts):
+
+| expert types | 1 row stock / grouped | 4 rows stock / grouped |
+|---|---:|---:|
+| Q2_0 (Q2_0 Coder) | 58 / 43 us | 144 / 81 us |
+| IQ3_XXS + IQ4_NL (IQ1_M Coder, layer 0) | 63 / 59 us | 196 / 111 us |
+| IQ3_S + IQ4_NL (IQ1_M Coder, layer 44) | 67 / 63 us | 211 / 116 us |
+
+Serving, depth 3, skip 0.12 (QA 43/44 in every arm):
+
+| model | arm | tok/s | tokens per step | ms per step |
+|---|---|---:|---:|---:|
+| IQ1_M Coder | stock | 50.2, 49.0 | 2.93, 2.89 | 58.4, 59.0 |
+| IQ1_M Coder | grouped | 51.6, 51.4 | 2.86, 2.85 | 55.4, 55.4 |
+| Q2_0 Coder | stock | 53.1, 53.3 | 2.58, 2.61 | 48.6, 49.0 |
+| Q2_0 Coder | grouped | 54.6, 57.8 | 2.55, 2.70 | 46.7, 46.7 |
+
+About 2-3.5 ms a step. In the server profile the routed-expert GEMVs of a Q2_0 Coder step fall from 6.94 to 4.32 ms. The same
+row layout for the dense multi-column GEMVs was tried and dropped: IQ4_XS and Q2_0 gained a few us a call, the K-quants lost
+(they need 16 lanes a row for their `vec_dot` anyway), so the stock dense kernel stays.
+
+#### Past 4 tokens: chunks of 4, any type, up to 32 tokens (2026-11-30)
+
+llama.cpp's per-type MUL_MAT_ID caps (`get_mmvq_mmid_max_batch`) still decided which steps reached the grouped kernel: on RDNA2
+the IQ2/IQ3 types left it for MMQ above 4 tokens, the rest above 8, and IQ1_M (no MMQ) fell to a dequantize + GEMM per expert.
+They were tuned for the stock kernel. `ggml_cuda_mmvq_moe_max_tokens` now lets the grouped kernel take up to 32 tokens of any
+type when it is on (`FT_MMVQ_MOE_MAX_TOKENS=N` lowers that, 0 restores the per-type caps). One pass over an expert for all its
+tokens ran at the occupancy of its widest case, so the tokens of an expert now go in chunks of 4, each owned by the block of its
+first token, with 2 rows per lane group from 5 tokens on (one activation load feeds both rows); steps of up to 4 tokens run
+exactly as before. Decoding the IQ grids once per block for all tokens (explicit `vec_dot_tokens` specializations) was tried and
+changed nothing: the compiler already hoists it.
+
+Routed experts of one layer, RX 6800, `benchmarks/bench_moe_grouped_tokens.py` (real rows, routes keeping 4 of 6 / 7 of 10
+experts from the previous row), us, per-type caps -> chunked grouped kernel:
+
+| layer (gate-up / down) | 5 tokens | 8 | 16 | 32 |
+|---|---:|---:|---:|---:|
+| DeepSeek V4.1 IQ2_XXS / IQ2_XXS | 1166 -> 504 | 1555 -> 778 | 2398 -> 1355 | 3677 -> 2572 |
+| DeepSeek V4.1 IQ2_XS / IQ2_XS | 1180 -> 564 | 1596 -> 789 | 2392 -> 1513 | 3575 -> 2756 |
+| DeepSeek V4.1 IQ1_M / IQ1_M | 508 -> 427 | 781 -> 620 | 2254 -> 1282 | 3718 -> 2350 |
+| Flash-Next hybrid Q2_0 (1 request) | | 162 -> 139 | 653 -> 240 | |
+
+1-4 tokens are unchanged (Flash-Next Q2_0 within 0.1%, bit-identical). End to end it moved nothing we run today:
+DFly2 on DeepSeek (6-row verify) spends ~420 instead of ~530+ ms per block outside the drafter, but its verify waits on expert
+fetches and tok/s stayed at 8.7-9.5 (5 drafts); Flash-Next at batch 2 (`arms8.sh`, live tree, 3 short + 2 ~22k pairs per arm)
+still does best at depth 1 there: combined 87-97 / 76 tok/s at 3,1 (old and new library alike), 82-89 / 69 at 3,3, 71-80 / 68-74
+at 3,2; QA 43/44 on both streams. The gain is for steps of 5-32 tokens: wider verifies, more requests, short prefill chunks.
+
 ### Route skip on the hybrid (2026-11-19)
 
 The live server moved to the hybrid (Coder dense weights + Q2_0 experts, grouped MoE GEMV, MTP depth 3) with skip 0.12 kept from
