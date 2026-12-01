@@ -2284,7 +2284,7 @@ def _adjust_dsv41_config(config: EngineConfig, override) -> None:
     args.max_seq_len = config.max_seq_len
     args.max_batch_size = config.max_running_req + 1  # +1 dummy
     args.swa_decoder_replay = config.swa_decoder_replay
-    if getattr(config, "kv_cache_dtype", "auto") == "auto":
+    if getattr(config, "kv_cache_dtype", "auto") in ("auto", "model"):  # FreeToken-ROCm: "model" is the old name of auto
         override("kv_cache_dtype", NVFP4_DS_MLA.name)
     P = args.window_size
     override("page_size", P)
@@ -2317,7 +2317,7 @@ def _adjust_dsv4_config(config: EngineConfig, override) -> None:
     model_config = config.model_config
     if (dtype := getattr(config, "dtype", None)) is not None and dtype != torch.bfloat16:
         raise ValueError(f"DeepSeek-V4 runs in bfloat16 only, got --dtype {dtype}")
-    if getattr(config, "kv_cache_dtype", "auto") == "auto":
+    if getattr(config, "kv_cache_dtype", "auto") in ("auto", "model"):  # FreeToken-ROCm: "model" is the old name of auto
         override("kv_cache_dtype", FP8_DS_MLA.name)
     model_config.dsv4_args.max_seq_len = config.max_seq_len
     model_config.dsv4_args.max_batch_size = config.max_running_req + 1  # +1 dummy
