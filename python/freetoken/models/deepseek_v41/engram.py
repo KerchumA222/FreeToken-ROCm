@@ -223,6 +223,9 @@ class ZeroEngramTable:
 # ----- the layer -----------------------------------------------------------------------------------
 
 
+ENGRAM_PREFILL_CHUNK = 512
+
+
 class EngramLayer(BaseOP):
     """``streams [T, hc, dim] += gate * value`` with key / value from the gathered n-gram rows."""
 
@@ -247,17 +250,30 @@ class EngramLayer(BaseOP):
         if rows is None:
             assert self._table is not None, "Engram table was never attached"
             rows = self._table.lookup(T)
-        kv = self.wkv.forward(rows.to(streams.dtype))
+        rows = rows.to(streams.dtype)
+        weight = self.q_weight * self.k_weight  # only ever used as a product
+        # FreeToken-ROCm: in token chunks; the fp32 temporaries cost ~0.4 MB a token, which ran a 4k-token prefill out of memory
+        # on a 16 GB GPU whose expert cache takes the rest (same arithmetic per token, so the result is unchanged)
+        if T <= ENGRAM_PREFILL_CHUNK:
+            out = self._gate(streams, rows, weight)
+        else:
+            out = torch.empty_like(streams)
+            for lo in range(0, T, ENGRAM_PREFILL_CHUNK):
+                hi = min(T, lo + ENGRAM_PREFILL_CHUNK)
+                out[lo:hi] = self._gate(streams[lo:hi], rows[lo:hi], weight)
+        return out if image_mask is None else torch.where(image_mask[:, None, None], streams, out)
+
+    def _gate(self, streams: torch.Tensor, rows: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        T = streams.shape[0]
+        kv = self.wkv.forward(rows)
         key, value = kv.split([self.hc_mult * self.dim, self.dim], dim=-1)
         key = key.float().view(T, self.hc_mult, self.dim)
-        weight = self.q_weight * self.k_weight  # only ever used as a product
         h = streams.float()
         # normalized per (token, stream) over dim, not jointly over the streams
         rstd = torch.rsqrt(h.square().mean(-1) + self.eps) * torch.rsqrt(key.square().mean(-1) + self.eps)
         dot = (h * weight * key).sum(-1) * rstd * self.dim**-0.5
         gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(self.clamp_value).sqrt(), dot))
-        out = (h + gate.unsqueeze(-1) * value.float().unsqueeze(1)).to(streams.dtype)
-        return out if image_mask is None else torch.where(image_mask[:, None, None], streams, out)
+        return (h + gate.unsqueeze(-1) * value.float().unsqueeze(1)).to(streams.dtype)
 
 
 __all__ = [
