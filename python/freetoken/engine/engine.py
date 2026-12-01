@@ -373,7 +373,9 @@ def _validate_attention_backend_choice(config, override, required: frozenset[Att
                 f"{', '.join(valid)} (or auto), got {config.attention_backend!r}."
             )
         kv_format = getattr(config, "kv_format", NONE)
-        if kv_format.name not in info.kv_formats:
+        # FreeToken-ROCm: the in-tree q8_0 / TurboQuant caches are served by their own pools and kernel arms, outside KVFormat
+        in_tree_quant = getattr(config, "kv_cache_dtype", "auto") in ("q8_0", "turboquant_4bit_nc")
+        if kv_format.name not in info.kv_formats and not in_tree_quant:
             raise ValueError(
                 f"--kv-cache-dtype {kv_format.name}: backend {part!r} cannot read that format, "
                 f"got {config.attention_backend!r}."
