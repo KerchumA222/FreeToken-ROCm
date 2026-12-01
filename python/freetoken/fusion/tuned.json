@@ -3188,75 +3188,75 @@
   },
   "us": 92.04
  },
- "gfx1030|lib:qsa_attend:a9c074d716d3:24x2x256x2051xtq4xfloat16|1": {
-  "default_us": 133.14,
+ "gfx1030|lib:qsa_attend:baf3159a5971:24x2x256x2051xtq4xfloat16|1": {
+  "default_us": 127.06,
   "params": {
    "block_n": 16,
    "splits": 64,
    "stages": 1,
    "warps": 4
   },
-  "us": 95.19
+  "us": 91.1
  },
- "gfx1030|lib:qsa_attend:a9c074d716d3:24x2x256x2051xtq4xfloat16|2": {
-  "default_us": 198.11,
+ "gfx1030|lib:qsa_attend:baf3159a5971:24x2x256x2051xtq4xfloat16|2": {
+  "default_us": 191.63,
   "params": {
    "block_n": 16,
    "splits": 64,
    "stages": 1,
    "warps": 4
   },
-  "us": 134.02
+  "us": 128.11
  },
- "gfx1030|lib:qsa_attend:a9c074d716d3:24x2x256x2051xtq4xfloat16|2048": {
-  "default_us": 230122.52,
+ "gfx1030|lib:qsa_attend:baf3159a5971:24x2x256x2051xtq4xfloat16|2048": {
+  "default_us": 229285.45,
   "params": {
    "block_n": 16,
    "splits": 1,
    "stages": 1,
    "warps": 2
   },
-  "us": 54077.86
+  "us": 53133.52
  },
- "gfx1030|lib:qsa_attend:a9c074d716d3:24x2x256x2051xtq4xfloat16|3": {
-  "default_us": 215.23,
+ "gfx1030|lib:qsa_attend:baf3159a5971:24x2x256x2051xtq4xfloat16|3": {
+  "default_us": 208.74,
   "params": {
    "block_n": 16,
    "splits": 32,
    "stages": 1,
    "warps": 2
   },
-  "us": 156.2
+  "us": 153.49
  },
- "gfx1030|lib:qsa_attend:a9c074d716d3:24x2x256x2051xtq4xfloat16|4": {
-  "default_us": 276.4,
+ "gfx1030|lib:qsa_attend:baf3159a5971:24x2x256x2051xtq4xfloat16|4": {
+  "default_us": 276.26,
   "params": {
    "block_n": 16,
    "splits": 32,
    "stages": 1,
    "warps": 4
   },
-  "us": 204.18
+  "us": 199.36
  },
- "gfx1030|lib:qsa_attend:a9c074d716d3:24x2x256x2051xtq4xfloat16|5": {
-  "default_us": 301.76,
+ "gfx1030|lib:qsa_attend:baf3159a5971:24x2x256x2051xtq4xfloat16|5": {
+  "default_us": 302.38,
   "params": {
    "block_n": 16,
    "splits": 32,
    "stages": 1,
    "warps": 4
   },
-  "us": 231.36
+  "us": 227.58
  },
- "gfx1030|lib:qsa_attend:a9c074d716d3:24x2x256x2051xtq4xfloat16|512": {
-  "default_us": 63531.19,
+ "gfx1030|lib:qsa_attend:baf3159a5971:24x2x256x2051xtq4xfloat16|512": {
+  "default_us": 63213.48,
   "params": {
    "block_n": 16,
    "splits": 2,
    "stages": 1,
    "warps": 2
   },
-  "us": 13788.89
+  "us": 13764.24
  },
  "gfx1030|lib:small_gemv:f6534b4865ba:10240x2560xfloat16|1": {
   "default_us": 115.43,
