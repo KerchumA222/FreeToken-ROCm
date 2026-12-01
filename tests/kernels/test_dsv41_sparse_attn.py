@@ -110,7 +110,7 @@ def test_all_masked_query_yields_zeros():
 def _turbo_pools(d, seed):
     from freetoken.kernel.triton.dsv4.pack import pack_turboquant_rows, unpack_rows
     from freetoken.kernel.triton.turboquant import gaussian_centroids, hadamard_rotation
-    from freetoken.kvcache.dsv4.v41_row_format import TURBOQUANT_4BIT_NC
+    from freetoken.kvcache.dsv4.row_format import TURBOQUANT_4BIT_NC
 
     torch.manual_seed(seed)
     device = torch.device("cuda")
@@ -129,7 +129,7 @@ def _turbo_pools(d, seed):
 @pytest.mark.parametrize("m", [1, 3])
 def test_turboquant_pools_match_reference(m):
     from freetoken.kernel.triton.dsv41.sparse_attn import sparse_attn_packed
-    from freetoken.kvcache.dsv4.v41_row_format import TURBOQUANT_4BIT_NC as F
+    from freetoken.kvcache.dsv4.row_format import TURBOQUANT_4BIT_NC as F
 
     d, h, b = 128, 8, 2
     (win_pool, cmp_pool), (win_deq, cmp_deq), rotation, centroids = _turbo_pools(d, seed=7)

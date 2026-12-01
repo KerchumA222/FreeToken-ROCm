@@ -68,7 +68,7 @@ class DSV41PagedKVCache(WindowTierPagedPool):
             if dtype not in (torch.float16, torch.bfloat16):
                 raise ValueError("TurboQuant KV cache requires float16 or bfloat16 model compute")
             from freetoken.kernel.triton.turboquant import gaussian_centroids, hadamard_rotation
-            from .v41_row_format import TURBOQUANT_4BIT_NC
+            from .row_format import TURBOQUANT_4BIT_NC
 
             if args.head_dim < 2 or args.head_dim & (args.head_dim - 1):
                 raise ValueError(f"TurboQuant requires an even power-of-two DSV41 head_dim, got {args.head_dim}")

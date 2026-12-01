@@ -37,6 +37,7 @@ class RowFormat:
     code: int  # Triton constexpr selector
     rope: int = 0  # trailing channels stored unquantized as bf16
     align: int = 1  # row stride multiple
+    metadata_bytes: int = 0  # FreeToken-ROCm: per-row bytes after the scales (TurboQuant's fp16 norm)
 
     def value_bytes(self, dim: int) -> int:
         assert ((dim - self.rope) * self.elem_bits) % 8 == 0, (dim, self.elem_bits)
@@ -49,7 +50,7 @@ class RowFormat:
         return (dim - self.rope) // self.group
 
     def row_bytes(self, dim: int) -> int:
-        n = self.value_bytes(dim) + 2 * self.rope + self.scale_bytes(dim)
+        n = self.value_bytes(dim) + 2 * self.rope + self.scale_bytes(dim) + self.metadata_bytes
         return -(-n // self.align) * self.align
 
     def num_groups(self, dim: int) -> int:
@@ -66,8 +67,12 @@ FP8_E8M0_B32 = RowFormat("fp8_e8m0_b32", elem_bits=8, group=32, scale="e8m0", co
 FP4_E4M3_B16 = RowFormat("fp4_e4m3_b16", elem_bits=4, group=16, scale="e4m3", code=2)
 FP4_E8M0_B32 = RowFormat("fp4_e8m0_b32", elem_bits=4, group=32, scale="e8m0", code=3)
 FP8_E8M0_B64_ROPE = RowFormat("fp8_e8m0_b64_rope", elem_bits=8, group=64, scale="e8m0", code=4, rope=64, align=8)
+# FreeToken-ROCm: DSV41's TurboQuant KV (--kv-cache-dtype turboquant_4bit_nc), Gaussian-centroid nibbles then the row's fp16 norm
+TURBOQUANT_4BIT_NC = RowFormat("turboquant_4bit_nc", elem_bits=4, group=0, scale=None, code=5, metadata_bytes=2)
 
-ROW_FORMATS: dict[str, RowFormat] = {f.name: f for f in (BF16, FP8_E8M0_B32, FP4_E4M3_B16, FP4_E8M0_B32, FP8_E8M0_B64_ROPE)}
+ROW_FORMATS: dict[str, RowFormat] = {
+    f.name: f for f in (BF16, FP8_E8M0_B32, FP4_E4M3_B16, FP4_E8M0_B32, FP8_E8M0_B64_ROPE, TURBOQUANT_4BIT_NC)
+}
 
 
 def row_format(name: str) -> RowFormat:
@@ -77,4 +82,6 @@ def row_format(name: str) -> RowFormat:
         raise ValueError(f"unknown row format {name!r}; one of {sorted(ROW_FORMATS)}") from None
 
 
-__all__ = ["RowFormat", "BF16", "FP8_E8M0_B32", "FP4_E4M3_B16", "FP4_E8M0_B32", "FP8_E8M0_B64_ROPE", "ROW_FORMATS", "row_format"]
+__all__ = [
+    "RowFormat", "BF16", "FP8_E8M0_B32", "FP4_E4M3_B16", "FP4_E8M0_B32", "FP8_E8M0_B64_ROPE", "TURBOQUANT_4BIT_NC", "ROW_FORMATS", "row_format",
+]

@@ -108,7 +108,7 @@ def _sparse_attn_packed_kernel(
         offs_t = start + tl.arange(0, BLOCK_T)
         idxs = tl.load(idx_base + offs_t * stride_it)
         valid = idxs >= 0
-        if WIN_FMT == 5:  # TurboQuant (kvcache.dsv4.v41_row_format)
+        if WIN_FMT == 5:  # TurboQuant (kvcache.dsv4.row_format)
             kv = load_turboquant_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, centroids_ptr)
         else:
             kv = load_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, WIN_FMT)
@@ -192,7 +192,7 @@ def _sparse_attn_packed_splitk_kernel(
             offs_t = start + tl.arange(0, BLOCK_T)
             idxs = tl.load(idx_base + offs_t * stride_it)
             valid = idxs >= 0
-            if WIN_FMT == 5:  # TurboQuant (kvcache.dsv4.v41_row_format)
+            if WIN_FMT == 5:  # TurboQuant (kvcache.dsv4.row_format)
                 kv = load_turboquant_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, centroids_ptr)
             else:
                 kv = load_rows(win_ptr, idxs, valid, offs_d, D, WIN_ROW_BYTES, WIN_FMT)

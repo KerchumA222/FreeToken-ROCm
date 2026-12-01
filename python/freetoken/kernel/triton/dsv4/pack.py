@@ -226,7 +226,7 @@ def pack_rows(
     """
     assert x.dim() == 2, x.shape
     m, d = x.shape
-    if fmt.code == 5:  # TurboQuant (kvcache.dsv4.v41_row_format)
+    if fmt.code == 5:  # TurboQuant (kvcache.dsv4.row_format)
         raise ValueError("TurboQuant rows require pack_turboquant_rows with the model's rotation and codebook")
     fmt.validate_dim(d)
     row_bytes = fmt.row_bytes(d)

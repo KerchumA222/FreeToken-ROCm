@@ -383,7 +383,7 @@ def library_dsv41_attend(rows, h=64, d=512, window=128, cmp=512, layers=8):
     from freetoken.kernel.triton.dsv41 import sparse_attn as sa
     from freetoken.kernel.triton.dsv4.pack import pack_turboquant_rows
     from freetoken.kernel.triton.turboquant import gaussian_centroids, hadamard_rotation
-    from freetoken.kvcache.dsv4.v41_row_format import TURBOQUANT_4BIT_NC as FMT
+    from freetoken.kvcache.dsv4.row_format import TURBOQUANT_4BIT_NC as FMT
 
     assert rows == 1, "the split decode kernel serves one query row"
     rotation = hadamard_rotation(d, torch.device("cuda"))

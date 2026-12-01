@@ -16,7 +16,7 @@ import torch
 from freetoken.kernel.triton.dsv4.pack import pack_turboquant_rows, unpack_rows
 from freetoken.kernel.triton.dsv41.sparse_attn import sparse_attn_packed
 from freetoken.kernel.triton.turboquant import gaussian_centroids, hadamard_rotation
-from freetoken.kvcache.dsv4.v41_row_format import TURBOQUANT_4BIT_NC
+from freetoken.kvcache.dsv4.row_format import TURBOQUANT_4BIT_NC
 
 
 def build(args, device):
