@@ -100,6 +100,16 @@ class EnvClassSingleton:
     # Opt-in: drafts 1..k-1 are always verified; draft k joins only when the draft head's joint probability for drafts 1..k
     # (each from the shortlist head when there is one) is at least this. Ignored when SPEC_DRAFT_MIN_P is set.
     SPEC_LAST_MIN_P = EnvFloat(None)
+    # --speculative-algorithm ngram: the shortest and longest history n-gram the drafter matches (the longest match wins).
+    SPEC_NGRAM_MIN = EnvInt(3)
+    SPEC_NGRAM_MAX = EnvInt(12)
+    # --speculative-algorithm ngram: a match of n tokens drafts at most SLOPE * (n - 1) tokens (a short match is a weak signal and each verified row is costly).
+    SPEC_NGRAM_SLOPE = EnvInt(2)
+    # --speculative-algorithm ngram: a verify step costs BASE + PER_DRAFT * drafts plain decode steps (measured on DeepSeek V4.1 on an RX 6800:
+    # 3 rows 174 ms, 5 rows 236, 7 rows 307, against ~80 ms for a plain step, because the eager verify has no CUDA graph); a request whose
+    # verifies keep committing fewer tokens than that stops drafting for a growing number of steps.
+    SPEC_NGRAM_COST_BASE = EnvFloat(1.35)
+    SPEC_NGRAM_COST_PER_DRAFT = EnvFloat(0.41)
     # Opt-in: capture the MTP verify (forward, greedy sample, draft head) into CUDA graphs per draft depth and request count,
     # up to the decode graphs' batch (--cuda-graph-max-bs); a verify of more requests runs eagerly.
     SPEC_VERIFY_GRAPH = EnvBool(False)

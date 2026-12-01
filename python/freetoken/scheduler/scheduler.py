@@ -489,6 +489,8 @@ class Scheduler(SchedulerIOMixin):
                     if dflash_drafts is not None:
                         req.pending_drafts = [t for t in dflash_drafts[i].tolist() if t >= 0]
                         req.pending_draft = req.pending_drafts[0]
+                    elif not finished and getattr(getattr(self, "_dflash", None), "needs_taps", True) is False:
+                        self._propose_from_history(req)
 
                     # NOTE: overlap scheduling may make the request freed twice, skip second free
                     if finished and req not in self.finished_reqs:
@@ -626,7 +628,11 @@ class Scheduler(SchedulerIOMixin):
                 break
         m = len(judged)
         self._rollback_verified(req, i, spec, m)
-        if self._dflash is not None:
+        if self._dflash is not None and not getattr(self._dflash, "needs_taps", True):
+            if hasattr(self._dflash, "observe"):
+                self._dflash.observe(req, k, min(len(tokens) - 1, m))
+            self._propose_from_history(req)
+        elif self._dflash is not None:
             hidden_taps = output.dflash_hidden_taps
             if hidden_taps is None:
                 raise RuntimeError("DFlash2 verify did not return Flint target hidden taps")
@@ -670,7 +676,7 @@ class Scheduler(SchedulerIOMixin):
         if stats["rounds"] % report_interval == 0:
             # draft j's acceptance given drafts 1..j-1 were accepted
             cond = [a / (at["accepted"][j - 1] if j else d) for j, (d, a) in enumerate(zip(at["drafted"], at["accepted"])) if (at["accepted"][j - 1] if j else d)]
-            algorithm = "DSpark" if self.config.speculative_algorithm == "dspark" else "DFlash2" if self._dflash is not None else "MTP"
+            algorithm = {"dspark": "DSpark", "ngram": "ngram"}.get(self.config.speculative_algorithm, "DFlash2" if self._dflash is not None else "MTP")
             logger.info_rank0(
                 f"{algorithm}: {stats['rounds']} verify steps, {stats['accepted'] / stats['drafted']:.3f} of drafts accepted, "
                 f"{1 + stats['accepted'] / stats['rounds']:.2f} tokens per step"
@@ -679,6 +685,13 @@ class Scheduler(SchedulerIOMixin):
             )
         for token, j in judged:
             self._settle_token(batch, req, token, j, reply, new_finished_reqs)
+
+    def _propose_from_history(self, req: Req) -> None:
+        """Draft ``req``'s next tokens from repeats in its own committed history (drafters that need no hidden states)."""
+        block = self._dflash.propose(req)
+        req.pending_drafts = block or None
+        req.pending_draft = block[0] if block else None
+        req.pending_slot = 0
 
     def _rollback_verified(self, req: Req, i: int, spec: SpecVerify, m: int) -> None:
         """Keep ``m`` of a verify's ``k + 1`` rows: lengths, KV pages and GDN state."""
@@ -1401,8 +1414,9 @@ class Scheduler(SchedulerIOMixin):
         dflash = getattr(self, "_dflash", None)
         if getattr(self, "_mtp", None) is not None or dflash is not None:
             batch = self._stage_speculation(batch)
-            batch.capture_hidden = True
-            if dflash is not None:
+            if dflash is None or getattr(dflash, "needs_taps", True):
+                batch.capture_hidden = True
+            if dflash is not None and getattr(dflash, "needs_taps", True):
                 batch.capture_hidden_taps = True
                 batch.dflash_layer_ids = dflash.target_layers
         if _LOOP_TIMING:

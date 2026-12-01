@@ -43,6 +43,9 @@ def _rope(x: torch.Tensor, positions: torch.Tensor, theta: float) -> torch.Tenso
 class DFlash2Drafter:
     """One-request DFlash2 drafter with bounded target-context storage."""
 
+    # the target hands this drafter its hidden-state taps (the scheduler captures them); drafters that read only host history say False
+    needs_taps = True
+
     def __init__(self, config, target_model, *, device: torch.device):
         if config.tp_info.size != 1:
             raise NotImplementedError("DFlash2 currently requires tensor parallelism 1")

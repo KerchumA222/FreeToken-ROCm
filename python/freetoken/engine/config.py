@@ -25,7 +25,7 @@ MAMBA_SSM_CACHE_DTYPES = ("float32", "bfloat16", "float16")
 
 
 # speculative algorithms served by the in-tree drafters (speculative/), outside freetoken.spec's SpecRunner
-DRAFTER_ALGORITHMS = ("mtp", "dflash2", "dspark")
+DRAFTER_ALGORITHMS = ("mtp", "dflash2", "dspark", "ngram")
 
 
 def in_tree_mtp(config) -> bool:
@@ -204,6 +204,9 @@ class EngineConfig:
                     raise ValueError("--speculative-algorithm dflash2 requires --speculative-draft-model-path")
                 if self.speculative_num_draft_tokens > 7:
                     raise ValueError("Flint-DFlash2 supports at most 7 draft tokens per step")
+            if self.speculative_algorithm == "ngram" and self.speculative_num_draft_tokens > 7:
+                # a verify of more than 8 rows leaves the small-GEMV decode kernels (9 rows measured 3x slower than 7)
+                raise ValueError("--speculative-algorithm ngram supports at most 7 draft tokens per step")
             if self.speculative_algorithm == "dspark" and not self.speculative_draft_model_path:
                 raise ValueError("--speculative-algorithm dspark requires --speculative-draft-model-path")
         if self.online_quant_modules and not self.online_quant:
@@ -304,8 +307,8 @@ class EngineConfig:
 
     @property
     def uses_spec_runner(self) -> bool:
-        """Speculation through freetoken.spec's SpecRunner; the in-tree MTP / DFlash2 / DSpark drafters verify on their own."""
-        if self.speculative_algorithm in ("dflash2", "dspark"):
+        """Speculation through freetoken.spec's SpecRunner; the in-tree drafters (DRAFTER_ALGORITHMS) verify on their own."""
+        if self.speculative_algorithm in DRAFTER_ALGORITHMS and self.speculative_algorithm != "mtp":
             return False
         return self.speculative_algorithm is not None and not self.in_tree_mtp
 

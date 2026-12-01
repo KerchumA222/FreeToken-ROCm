@@ -732,6 +732,10 @@ class Engine:
 
             with _weight_load_context():
                 self.dflash = DFlash2Drafter(config, self.model, device=self.device)
+        elif config.speculative_algorithm == "ngram":
+            from freetoken.speculative.ngram import NgramDrafter
+
+            self.dflash = NgramDrafter(config, device=self.device)
         elif config.speculative_algorithm == "dspark":
             from freetoken.speculative.dspark import DSparkDrafter
 
@@ -2677,13 +2681,15 @@ def _adjust_speculative_config(config: EngineConfig, override) -> None:
     if in_tree_mtp(config) and config.speculative_draft_device != "cpu" and ENV.SPEC_VERIFY_GRAPH.value and config.cuda_graph_max_bs != 0:
         logger.info_rank0("--speculative-algorithm mtp: the verify step runs under CUDA graphs, other decode steps without")
         override("cuda_graph_bs", [])
+    elif config.speculative_algorithm == "ngram":
+        logger.info_rank0("--speculative-algorithm ngram: plain decode steps keep their CUDA graphs, verify steps run eagerly")
     elif config.cuda_graph_max_bs != 0 or config.cuda_graph_bs:
         logger.info_rank0(f"--speculative-algorithm {config.speculative_algorithm}: decode runs without CUDA graphs")
         override("cuda_graph_bs", [])
         override("cuda_graph_max_bs", 0)
     if in_tree_mtp(config):
         logger.info_rank0(f"--speculative-algorithm mtp: draft head at {config.mtp_source.path} block {config.mtp_source.block}")
-    else:
+    elif config.speculative_algorithm != "ngram":
         logger.info_rank0(f"--speculative-algorithm {config.speculative_algorithm}: draft model at {config.speculative_draft_model_path}")
 
 
