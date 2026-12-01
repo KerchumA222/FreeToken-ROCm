@@ -55,15 +55,13 @@ class MHAKVCache(BaseKVCachePool):
                     raise ValueError(f"KV layer id {global_id} outside [0, {num_layers})")
                 layer_map[global_id] = dense
             self._layer_map = layer_map
-        if kv_cache_dtype not in ("model", "auto", "q8_0", "turboquant_4bit_nc"):
+        if kv_cache_dtype not in ("model", "auto", "turboquant_4bit_nc"):
             raise ValueError(f"unsupported KV cache dtype {kv_cache_dtype!r}")
-        if kv_cache_dtype in ("q8_0", "turboquant_4bit_nc"):
+        if kv_cache_dtype == "turboquant_4bit_nc":
             if kv_format.quantized:
                 raise ValueError(f"--kv-cache-dtype {kv_cache_dtype} is an in-tree format and does not combine with {kv_format.name}")
             if dtype not in (torch.float16, torch.bfloat16):
                 raise ValueError(f"{kv_cache_dtype} KV cache requires float16 or bfloat16 model compute")
-        if kv_cache_dtype == "q8_0" and head_dim % 32:
-            raise ValueError(f"Q8_0 KV cache requires head_dim divisible by 32, got {head_dim}")
         if kv_cache_dtype == "turboquant_4bit_nc":
             if head_dim < 2 or head_dim & (head_dim - 1):
                 raise ValueError(f"TurboQuant requires an even power-of-two head_dim, got {head_dim}")
@@ -90,37 +88,24 @@ class MHAKVCache(BaseKVCachePool):
 
     @property
     def in_tree_quant(self) -> bool:
-        """--kv-cache-dtype q8_0 / turboquant_4bit_nc: FreeToken-ROCm's own K/V codes, outside kv_format."""
-        return self.kv_cache_dtype in ("q8_0", "turboquant_4bit_nc")
+        """--kv-cache-dtype turboquant_4bit_nc: FreeToken-ROCm's own K/V codes, outside kv_format."""
+        return self.kv_cache_dtype == "turboquant_4bit_nc"
 
     def _allocate(self, num_pages: int) -> None:
-        """The in-tree q8_0 / turboquant_4bit_nc storage: separate K and V codes plus their scales."""
+        """The in-tree turboquant_4bit_nc storage: separate K and V codes plus their norm, scale and zero point."""
         self._num_pages = num_pages
         self._storage_shape = (num_pages * self._page_size, self._local_kv_heads, self._head_dim)
-        self._v_zero = None
-        if self.kv_cache_dtype == "q8_0":
-            shape = (
-                self._num_storage_layers, num_pages, self._page_size,
-                self._local_kv_heads, self._head_dim,
-            )
-            scale_shape = (*shape[:-1], self._head_dim // 32)
-            self._kv_buffer = None
-            self._k_buffer = torch.empty(shape, device=self._device, dtype=torch.int8)
-            self._v_buffer = torch.empty_like(self._k_buffer)
-            self._k_scale = torch.empty(scale_shape, device=self._device, dtype=torch.float16)
-            self._v_scale = torch.empty_like(self._k_scale)
-        else:
-            shape = (
-                self._num_storage_layers, num_pages, self._page_size,
-                self._local_kv_heads, self._head_dim // 2,
-            )
-            meta_shape = (*shape[:-1],)
-            self._kv_buffer = None
-            self._k_buffer = torch.empty(shape, device=self._device, dtype=torch.uint8)
-            self._v_buffer = torch.empty_like(self._k_buffer)
-            self._k_scale = torch.empty(meta_shape, device=self._device, dtype=torch.float16)
-            self._v_scale = torch.empty_like(self._k_scale)
-            self._v_zero = torch.empty_like(self._k_scale)
+        shape = (
+            self._num_storage_layers, num_pages, self._page_size,
+            self._local_kv_heads, self._head_dim // 2,
+        )
+        meta_shape = (*shape[:-1],)
+        self._kv_buffer = None
+        self._k_buffer = torch.empty(shape, device=self._device, dtype=torch.uint8)
+        self._v_buffer = torch.empty_like(self._k_buffer)
+        self._k_scale = torch.empty(meta_shape, device=self._device, dtype=torch.float16)
+        self._v_scale = torch.empty_like(self._k_scale)
+        self._v_zero = torch.empty_like(self._k_scale)
 
     def _alloc(self, num_storage_layers: int, num_pages: int, page_size: int, local_kv_heads: int) -> None:
         self._num_pages = num_pages
@@ -222,26 +207,15 @@ class MHAKVCache(BaseKVCachePool):
     def v_cache(self, index: int) -> torch.Tensor:
         return self._v_buffer[self._dense(index)]
 
-    def k_scale_cache(self, index: int) -> torch.Tensor | None:
-        if self._k_scale is None or self.kv_cache_dtype == "turboquant_4bit_nc":
-            return None
-        return self._k_scale[self._dense(index)].view(
-            -1, self._local_kv_heads, self._head_dim // 32
-        )
-
     def k_norm_cache(self, index: int) -> torch.Tensor | None:
         if self.kv_cache_dtype != "turboquant_4bit_nc" or self._k_scale is None:
             return None
         return self._k_scale[self._dense(index)].view(-1, self._local_kv_heads)
 
     def v_scale_cache(self, index: int) -> torch.Tensor | None:
-        if self._v_scale is None:
+        if self.kv_cache_dtype != "turboquant_4bit_nc" or self._v_scale is None:
             return None
-        if self.kv_cache_dtype == "turboquant_4bit_nc":
-            return self._v_scale[self._dense(index)].view(-1, self._local_kv_heads)
-        return self._v_scale[self._dense(index)].view(
-            -1, self._local_kv_heads, self._head_dim // 32
-        )
+        return self._v_scale[self._dense(index)].view(-1, self._local_kv_heads)
 
     def v_zero_cache(self, index: int) -> torch.Tensor | None:
         if self._v_zero is None:
@@ -306,23 +280,6 @@ class MHAKVCache(BaseKVCachePool):
                 rotation=self._rotation,
                 centroids=self._centroids,
                 midpoints=self._midpoints,
-            )
-            return
-        if self.kv_cache_dtype == "q8_0":
-            from freetoken.kernel.triton.kv_cache import store_q8_0_cache
-
-            store_q8_0_cache(
-                k_cache=self._k_buffer[dense].view(self._storage_shape),
-                v_cache=self._v_buffer[dense].view(self._storage_shape),
-                k_scale=self._k_scale[dense].view(
-                    -1, self._local_kv_heads, self._head_dim // 32
-                ),
-                v_scale=self._v_scale[dense].view(
-                    -1, self._local_kv_heads, self._head_dim // 32
-                ),
-                indices=out_loc,
-                k=k,
-                v=v,
             )
             return
         k_cache = self._k_buffer[dense].view(self._storage_shape)

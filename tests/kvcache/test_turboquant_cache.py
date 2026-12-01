@@ -201,5 +201,3 @@ def test_turboquant_pool_covers_the_full_layers_of_a_hybrid_linear_model():
     assert pool.k_cache(7).dtype == torch.uint8 and pool.k_norm_cache(3) is not None
     with pytest.raises(KeyError):
         pool.k_cache(0)
-    with pytest.raises(ValueError, match="q8_0 KV cache is unsupported"):
-        make("q8_0")

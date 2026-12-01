@@ -215,7 +215,7 @@ def test_turboquant_hybrid_pool_quantizes_only_the_full_group(monkeypatch):
     assert pool.k_cache(1).shape == (3, 4, 2, 32) and pool.k_cache(1).dtype == torch.uint8
     assert pool.k_norm_cache(1).shape == (12, 2) and pool.v_zero_cache(3).dtype == torch.float16
     assert pool.k_cache(0).shape == (9, 1, 2, 64) and pool.k_cache(0).dtype == torch.bfloat16
-    assert pool.k_norm_cache(0) is None and pool.v_scale_cache(2) is None and pool.k_scale_cache(1) is None
+    assert pool.k_norm_cache(0) is None and pool.v_scale_cache(2) is None
     # full: 2 layers x 2 heads x (64 code bytes + 3 fp16 metadata); swa: 2 layers x 2 heads x 64 x 2 slabs x bf16
     assert pool.unit_bytes() == (2 * 2 * (64 + 6), 2 * 2 * 64 * 2 * 2)
 

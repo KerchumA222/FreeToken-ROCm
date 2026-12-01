@@ -35,7 +35,7 @@ def in_tree_mtp(config) -> bool:
     flag = getattr(config, "in_tree_mtp", None)
     return flag if isinstance(flag, bool) else getattr(config, "speculative_algorithm", None) == "mtp"
 # --kv-cache-dtype values served by the in-tree pools (outside kvcache.format.KVFormat); "model" is the old name of "auto"
-IN_TREE_KV_DTYPES = ("model", "q8_0", "turboquant_4bit_nc")
+IN_TREE_KV_DTYPES = ("model", "turboquant_4bit_nc")
 
 @dataclass(frozen=True)
 class EngineConfig:
@@ -162,7 +162,7 @@ class EngineConfig:
 
     @property
     def kv_format(self) -> KVFormat:
-        # the in-tree q8_0 / turboquant_4bit_nc pools encode their own rows; KVFormat sees an unquantized cache
+        # the in-tree turboquant_4bit_nc pools encode their own rows; KVFormat sees an unquantized cache
         return resolve_kv_format("auto" if self.kv_cache_dtype in IN_TREE_KV_DTYPES else self.kv_cache_dtype)
 
     @property

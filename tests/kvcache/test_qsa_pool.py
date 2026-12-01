@@ -353,11 +353,6 @@ def test_turboquant_rebuild_resizes_codes_metadata_and_index_tiers():
     assert pool.unit_bytes()[0] == (64 + 6) * 2 * 4 + 32 * 4 * 2 // 4
 
 
-def test_qsa_pool_rejects_q8_0():
-    with pytest.raises(ValueError, match="turboquant_4bit_nc"):
-        _pool(kv_cache_dtype="q8_0")
-
-
 def test_factory_builds_a_turboquant_qsa_pool(monkeypatch):
     from freetoken.kvcache import create_kvcache_pool
 

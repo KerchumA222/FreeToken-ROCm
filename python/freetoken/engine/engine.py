@@ -332,8 +332,9 @@ def _validate_kv_format(config, model_config) -> None:
         return
     if kv_format.name not in pool_cls.kv_formats:
         raise ValueError(f"--kv-cache-dtype {kv_format.name}: {pool_cls.__name__} only stores {sorted(pool_cls.kv_formats)}")
-    if config.dtype != torch.bfloat16:
-        raise ValueError(f"--kv-cache-dtype {kv_format.name} needs --dtype bfloat16, got {config.dtype}")
+    # FreeToken-ROCm: fp16 too (the RDNA2 compute dtype); the kernels read the tiles in bf16 and cast the query to match
+    if config.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"--kv-cache-dtype {kv_format.name} needs --dtype bfloat16 or float16, got {config.dtype}")
     if config.tp_info.size != 1:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} does not support tensor parallelism yet")
 
@@ -373,8 +374,8 @@ def _validate_attention_backend_choice(config, override, required: frozenset[Att
                 f"{', '.join(valid)} (or auto), got {config.attention_backend!r}."
             )
         kv_format = getattr(config, "kv_format", NONE)
-        # FreeToken-ROCm: the in-tree q8_0 / TurboQuant caches are served by their own pools and kernel arms, outside KVFormat
-        in_tree_quant = getattr(config, "kv_cache_dtype", "auto") in ("q8_0", "turboquant_4bit_nc")
+        # FreeToken-ROCm: the in-tree TurboQuant cache is served by its own pools and kernel arms, outside KVFormat
+        in_tree_quant = getattr(config, "kv_cache_dtype", "auto") == "turboquant_4bit_nc"
         if kv_format.name not in info.kv_formats and not in_tree_quant:
             raise ValueError(
                 f"--kv-cache-dtype {kv_format.name}: backend {part!r} cannot read that format, "
@@ -2819,31 +2820,9 @@ def _adjust_config(config: EngineConfig):
     if _dtype == torch.float16 and getattr(getattr(model_config, "quant", None), "weight_scales", False):
         # GGUF NVFP4 results are stored in the activation dtype before weight_scale_2 (~1e-4) multiplies them, which overflows fp16.
         raise ValueError("--dtype float16 with NVFP4 GGUF weight scales is unsupported (the unscaled results overflow float16); use bfloat16.")
-    # the in-tree formats (q8_0, turboquant_4bit_nc) are checked here; upstream's KVFormat ones in _validate_kv_format
+    # the in-tree turboquant_4bit_nc is checked here; upstream's KVFormat ones in _validate_kv_format
     kv_cache_dtype = getattr(config, "kv_cache_dtype", "auto")
-    if kv_cache_dtype == "q8_0":
-        if config.dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError("Q8_0 KV cache requires float16 or bfloat16 model compute")
-        if (
-            required_attn_types != frozenset({AttnType.FULL})
-            or getattr(model_config, "has_linear_attention", False)
-        ):
-            raise ValueError("Q8_0 KV cache currently supports ordinary FULL attention only")
-        from freetoken.kvcache.mha_pool import MHAKVCache
-
-        if resolve_pool_class(model_config) is not MHAKVCache:
-            raise ValueError("Q8_0 KV cache currently supports the MHA cache pool only")
-        bad_dims = sorted({
-            spec.head_dim for spec in model_config.kv_cache_group_specs()
-            if spec.num_layers and spec.head_dim % 32
-        })
-        if bad_dims:
-            raise ValueError(f"Q8_0 KV cache requires head_dim divisible by 32, got {bad_dims}")
-        if config.attention_backend == "auto":
-            override("attention_backend", "triton")
-        elif config.attention_backend != "triton":
-            raise ValueError("Q8_0 KV cache requires --attention-backend triton")
-    elif kv_cache_dtype == "turboquant_4bit_nc":
+    if kv_cache_dtype == "turboquant_4bit_nc":
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("TurboQuant KV cache requires float16 or bfloat16 model compute")
         if is_dsv41:

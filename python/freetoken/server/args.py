@@ -582,10 +582,10 @@ def parse_args(
         help="How K and V are stored. 'auto' keeps the compute dtype. The per_token_head formats store 8 bits per "
         "element plus one scale per token and head (two per MLA latent row); the triton, qsa_sparse, m3_sparse and dsa "
         "attention backends read "
-        "them. They need --dtype bfloat16 and no tensor parallelism. An mtp draft stores its KV in the same format. "
+        "them. They need --dtype bfloat16 or float16 and no tensor parallelism. An mtp draft stores its KV in the same format. "
         "DeepSeek-V4 stores only fp8_ds_mla and DeepSeek-V4.1 only nvfp4_ds_mla (their own packed fp8 / fp4 layouts, "
-        "named as in vLLM); 'auto' picks them there. nvfp4 stores e2m1 values plus one e4m3 scale per 16 channels. FreeToken-ROCm adds 'model' (= auto), 'q8_0' (int8 values, fp16 scale "
-        "per 32) and 'turboquant_4bit_nc' (rotated 4-bit codes; FULL, mixed FULL/SWA, QSA and DSV41 sparse caches), served "
+        "named as in vLLM); 'auto' picks them there. nvfp4 stores e2m1 values plus one e4m3 scale per 16 channels. FreeToken-ROCm adds 'model' (= auto) and 'turboquant_4bit_nc' "
+        "(rotated 4-bit codes; FULL, mixed FULL/SWA, QSA and DSV41 sparse caches), served "
         "by the in-tree Triton kernels.",
     )
 

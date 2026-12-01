@@ -321,9 +321,6 @@ class HybridSWAKVCache(BaseKVCachePool):
         meta = getattr(storage, name)
         return None if meta is None else meta[ref.index].view(storage.storage_shape[0], storage.storage_shape[1])
 
-    def k_scale_cache(self, index: int) -> torch.Tensor | None:
-        return None
-
     def k_norm_cache(self, index: int) -> torch.Tensor | None:
         return self._meta(index, "k_norm")
 

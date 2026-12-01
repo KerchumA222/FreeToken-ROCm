@@ -9,7 +9,7 @@ def test_kv_cache_dtype_defaults_to_upstream_storage():
     assert args.kv_cache_dtype == "auto"
 
 
-@pytest.mark.parametrize("cache_dtype", ["q8_0", "turboquant_4bit_nc"])
+@pytest.mark.parametrize("cache_dtype", ["turboquant_4bit_nc", "int8_per_token_head"])
 def test_kv_cache_dtype_can_be_opted_into(cache_dtype):
     args, _ = parse_args([
         "--model", "/models/anon", "--dtype", "bfloat16",

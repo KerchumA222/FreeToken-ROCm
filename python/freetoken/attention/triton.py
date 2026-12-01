@@ -156,9 +156,6 @@ class TritonAttentionBackend(BaseAttnBackend):
         # hybrid pools store each group in its own format (TurboQuant full layers, model-dtype SWA layers)
         layer_kv_dtype = getattr(self.kvcache, "layer_kv_cache_dtype", None)
         kv_dtype = layer_kv_dtype(layer_id) if layer_kv_dtype is not None else getattr(self.kvcache, "kv_cache_dtype", "model")
-        q8_0 = kv_dtype == "q8_0"
-        k_scale_cache = self.kvcache.k_scale_cache(layer_id) if q8_0 else None
-        v_scale_cache = self.kvcache.v_scale_cache(layer_id) if q8_0 else None
         kv_heads = k_raw.shape[-2]
         head_dim = q.shape[-1] if kv_dtype == "turboquant_4bit_nc" else k_raw.shape[-1]
         if kv_dtype == "turboquant_4bit_nc":
@@ -169,7 +166,7 @@ class TritonAttentionBackend(BaseAttnBackend):
         v_cache = v_raw.view(-1, kv_heads, v_raw.shape[-1])
 
         kv_format = self.kvcache.kv_format
-        kv_args = {  # upstream's KVFormat row scales; the in-tree q8_0 / TurboQuant caches pass their own
+        kv_args = {  # upstream's KVFormat row scales; the in-tree TurboQuant cache passes its own
             "kv_format": kv_format,
             "k_scale": self.kvcache.k_scale(layer_id) if kv_format.quantized else None,
             "v_scale": self.kvcache.v_scale(layer_id) if kv_format.quantized else None,
@@ -237,13 +234,7 @@ class TritonAttentionBackend(BaseAttnBackend):
                 sinks=spec.sinks,
                 block_ends=block_ends,
             )
-        # upstream's grouped decode also takes up to MAX_DECODE_ROWS query rows per request (verify, short extends);
-        # the in-tree q8_0 cache keeps its one-row decode
-        if (
-            (metadata.is_decode or (not q8_0 and metadata.max_q_len <= MAX_DECODE_ROWS))
-            and block_ends is None
-            and q.dtype in (torch.float16, torch.bfloat16)
-        ):
+        if metadata.max_q_len <= MAX_DECODE_ROWS and block_ends is None and q.dtype in (torch.float16, torch.bfloat16):
             bs = metadata.indptr.numel() - 1
             rows = q.shape[0]
             self._ensure_decode_scratch(metadata, bs, rows, q.shape[1], q.shape[-1])
@@ -261,8 +252,6 @@ class TritonAttentionBackend(BaseAttnBackend):
                 sm_scale=scale,
                 sliding_window=spec.sliding_window,
                 sinks=spec.sinks,
-                k_scale_cache=k_scale_cache,
-                v_scale_cache=v_scale_cache,
                 qo_indptr=metadata.cu_seqlens_q_gpu,
                 max_q_len=metadata.max_q_len,
                 **kv_args,
@@ -284,11 +273,9 @@ class TritonAttentionBackend(BaseAttnBackend):
                 sm_scale=scale,
                 sliding_window=spec.sliding_window,
                 sinks=spec.sinks,
-                k_extend=None if q8_0 else k.view(q.shape[0], kv_heads, head_dim),
-                v_extend=None if q8_0 else v.view(q.shape[0], kv_heads, head_dim),
+                k_extend=k.view(q.shape[0], kv_heads, head_dim),
+                v_extend=v.view(q.shape[0], kv_heads, head_dim),
                 block_ends=block_ends,
-                k_scale_cache=k_scale_cache,
-                v_scale_cache=v_scale_cache,
                 **kv_args,
             )
         if block_ends is not None:
@@ -304,8 +291,6 @@ class TritonAttentionBackend(BaseAttnBackend):
             sm_scale=scale,
             sliding_window=spec.sliding_window,
             sinks=spec.sinks,
-            k_scale_cache=k_scale_cache,
-            v_scale_cache=v_scale_cache,
             **kv_args,
         )
 

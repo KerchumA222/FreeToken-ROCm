@@ -15,7 +15,7 @@ from .base import (
     MatchResult,
     SizeInfo,
 )
-from .format import NONE, KVFormat
+from .format import KV_FORMATS, NONE, KVFormat
 
 
 class CacheManagerCreator(Protocol):
@@ -91,24 +91,22 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
 
     model_config = config.model_config
     kv_cache_dtype = getattr(config, "kv_cache_dtype", "model")
-    if kv_cache_dtype not in ("model", "auto", "q8_0", "turboquant_4bit_nc"):
+    if kv_cache_dtype in KV_FORMATS:  # upstream's formats reach the pools as kv_format; the in-tree switch sees the model dtype
+        kv_cache_dtype = "auto"
+    if kv_cache_dtype not in ("model", "auto", "turboquant_4bit_nc"):
         raise ValueError(f"unsupported KV cache dtype {kv_cache_dtype!r}")
-    if kv_cache_dtype in ("q8_0", "turboquant_4bit_nc"):
+    if kv_cache_dtype == "turboquant_4bit_nc":
         from .hybrid_swa_pool import HybridSWAKVCache
         from .mha_pool import MHAKVCache
         from .qsa_pool import QSAKVCache
 
-        allowed = (MHAKVCache, HybridSWAKVCache, QSAKVCache) if kv_cache_dtype == "turboquant_4bit_nc" else (MHAKVCache,)
-        if kv_cache_dtype == "turboquant_4bit_nc" and getattr(model_config, "dsv41_args", None) is not None:
+        allowed = (MHAKVCache, HybridSWAKVCache, QSAKVCache)
+        if getattr(model_config, "dsv41_args", None) is not None:
             from .dsv4.v41_pool import DSV41PagedKVCache
 
             allowed += (DSV41PagedKVCache,)
-        if (
-            (model_config.has_swa_attention and kv_cache_dtype != "turboquant_4bit_nc")
-            # hybrid-linear models page only their FULL layers (one group, mapped by layer_ids); TurboQuant covers that group
-            or (model_config.has_linear_attention and kv_cache_dtype != "turboquant_4bit_nc")
-            or resolve_pool_class(model_config) not in allowed
-        ):
+        # hybrid-linear models page only their FULL layers (one group, mapped by layer_ids); TurboQuant covers that group
+        if resolve_pool_class(model_config) not in allowed:
             raise ValueError(
                 f"{kv_cache_dtype} KV cache is unsupported for {type(model_config).__name__}"
             )
@@ -192,15 +190,10 @@ def create_kvcache_pool(
     num_state_rows: Sequence[int] = (),
     qsa_index_fp8: bool = False,
 ) -> BaseKVCachePool:
-    if kv_cache_dtype not in ("model", "auto", "q8_0", "turboquant_4bit_nc"):
+    if kv_cache_dtype in KV_FORMATS:  # carried by kv_format
+        kv_cache_dtype = "auto"
+    if kv_cache_dtype not in ("model", "auto", "turboquant_4bit_nc"):
         raise ValueError(f"unsupported KV cache dtype {kv_cache_dtype!r}")
-    if kv_cache_dtype in ("q8_0", "turboquant_4bit_nc") and (
-        (model_config.has_swa_attention and kv_cache_dtype != "turboquant_4bit_nc")
-        or (model_config.has_linear_attention and kv_cache_dtype != "turboquant_4bit_nc")
-    ):
-        raise ValueError(
-            f"{kv_cache_dtype} KV cache currently supports ordinary FULL attention only"
-        )
     if model_config.has_swa_attention:
         from .hybrid_swa_pool import HybridSWAKVCache, ordered_window_states
 
@@ -246,7 +239,7 @@ def create_kvcache_pool(
     turbo_qsa = kv_cache_dtype == "turboquant_4bit_nc" and all(
         spec.attn_type == _AttnType.QSA for spec in kv_specs
     )
-    if kv_cache_dtype in ("q8_0", "turboquant_4bit_nc") and not turbo_qsa and any(
+    if kv_cache_dtype == "turboquant_4bit_nc" and not turbo_qsa and any(
         spec.attn_type != _AttnType.FULL or spec.mla for spec in kv_specs
     ):
         raise ValueError(
