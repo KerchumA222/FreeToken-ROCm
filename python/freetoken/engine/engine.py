@@ -956,7 +956,7 @@ class Engine:
             logger.info_rank0(f"--online-quant {config.online_quant}: converting {len(staged_keys)} weights at load")
         with _weight_load_context():
             self.model.load_state_dict(self._load_weight_state_dict(config, host_keys, staged_keys))
-        if config.speculative_algorithm is not None:
+        if config.uses_spec_runner:  # the in-tree drafters (mtp on its own families, dflash2, dspark) prepare nothing here
             _spec_runner().prepare_target(config, self.model)
         finalize_quant(self.model)
         if resident:
