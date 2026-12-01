@@ -77,3 +77,10 @@ What the measurements showed:
 - **Controller.** Each request scores its verifies against the cost model above and stops drafting for 4, 8, ... 64 steps after a net loss (it probes again after each pause). Non-overlap scheduling, which speculation forces, costs nothing measurable on its own (drafting disabled: 14.7 / 15.0-15.3).
 - **Result.** About +15% on the copy-heavy prompt and -13% on the control: a win for coding agents that re-emit context, a loss elsewhere, so it stays opt-in. Part of the control's loss is unexplained by the measured verify times (7 verifies per request cost about 3.6 s against about 1.2 s predicted); expert-cache pollution from rejected rows is the likeliest cause.
 - **Not tried.** Verify under CUDA graphs (needs a `dsv41_sparse` verify capture and the compressor state handled per row), and pruning rejected rows mid-forward.
+
+## Where a DSpark step goes (2026-12-01, `FT_DSPARK_TIMING`)
+
+Steady state on the RX 6800: the 5-row verify ~240 ms; the draft ~55 ms (blocks ~44: expert loop 19, attention 14, hc mixing 10;
+context 6, Markov + confidence 3.4, head 1.6). The draft's fp32 linears now run as half GEMMs with per-row scaling (QA 24/24,
+acceptance 76-77%, Markov 5.8 -> 3.5 ms), worth ~1-2% of a step. The draft is eager and launch-bound; even a free draft leaves
+DSpark at about plain speed, so the lever is the verify.

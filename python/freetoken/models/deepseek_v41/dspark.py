@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 import torch
 import torch.nn.functional as F
@@ -21,8 +22,19 @@ _FP32_LINEAR = bool(os.environ.get("FT_DSPARK_FP32_LINEAR"))
 _FP32_SLICE_ELEMS = 1 << 24  # FreeToken-ROCm: at most 64 MB of a weight in fp32 at once
 
 
+_FP32_CACHE_ELEMS = 1 << 22  # small half weights keep an fp32 copy (16 MB at most each; the hc mixers are ~2 MB)
+_fp32_copies: dict[int, torch.Tensor] = {}
+
+
 def _linear_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    if weight.dtype == torch.float32 or weight.numel() <= _FP32_SLICE_ELEMS:
+    if weight.dtype == torch.float32:
+        return F.linear(x.float(), weight)
+    if weight.numel() <= _FP32_CACHE_ELEMS:
+        w32 = _fp32_copies.get(weight.data_ptr())
+        if w32 is None or w32.shape != weight.shape:
+            w32 = _fp32_copies[weight.data_ptr()] = weight.float()
+        return F.linear(x.float(), w32)
+    if weight.numel() <= _FP32_SLICE_ELEMS:
         return F.linear(x.float(), weight.float())
     # a half weight in fp32 whole is hundreds of MB (fc: 300 MB a call), more than a full GPU has spare; by output rows, same result
     x = x.float()
@@ -32,8 +44,11 @@ def _linear_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if weight.is_cuda and not _FP32_LINEAR and weight.dtype in (torch.float16, torch.bfloat16):
-        # the weight is already half on a GPU draft: converting it to fp32 per call copies hundreds of MB; accumulation stays fp32 in the GEMM
-        return F.linear(x.to(weight.dtype), weight).float()
+        # the weight is already half on a GPU draft: converting it to fp32 per call copies hundreds of MB; accumulation stays fp32 in the GEMM.
+        # FreeToken-ROCm: each row goes in scaled to max |x| = 1 and the result is scaled back, so neither side overflows fp16 (the
+        # target's hidden-state taps and the fp32 streams do; a linear map commutes with the per-row scale)
+        scale = x.detach().abs().amax(-1, keepdim=True).float().clamp_min(1e-20)
+        return F.linear((x / scale).to(weight.dtype), weight).float() * scale
     return _linear_fp32(x, weight)
 
 
@@ -68,6 +83,7 @@ class DSpark:
         self.args = args
         self.num_blocks = num_blocks
         self.expert_topk = expert_topk
+        self.times: dict[str, float] | None = None  # FT_DSPARK_TIMING: per-part wall time inside the blocks
 
     def _w(self, name: str) -> torch.Tensor:
         return self.weights.get(name)
@@ -79,7 +95,7 @@ class DSpark:
         return _fp8_round(torch.cat((kv[..., :-rd], _rope(kv[..., -rd:], positions, self.args.rope_theta)), dim=-1))
 
     def context(self, taps: torch.Tensor, positions: torch.Tensor) -> list[torch.Tensor]:
-        x = _rms(_linear_fp32(taps.flatten(1), self._w("fc.weight")), self._w("enc.output_norm.weight"), self.args.norm_eps)
+        x = _rms(_linear(taps.flatten(1), self._w("fc.weight")), self._w("enc.output_norm.weight"), self.args.norm_eps)
         return [self._kv(i, x, positions) for i in range(self.num_blocks)]
 
     def _mix(self, x: torch.Tensor, block: int, kind: str):
@@ -115,9 +131,13 @@ class DSpark:
         out = torch.cat((out[..., :-rd], _rope(out[..., -rd:], positions, a.rope_theta, inverse=True)), -1)
         out = _fp8_round(out.reshape(x.shape[0], a.o_groups, -1))
         w = self._w(p + "attn_output_a.weight").reshape(a.o_groups, -1, out.shape[-1])
-        # FreeToken-ROCm: a group at a time, so only one group's weight is in fp32 at once (the whole one is 128 MB a call)
-        out = out.float()
-        out = torch.cat([out[:, g] @ w[g].float().T for g in range(a.o_groups)], dim=-1)
+        if w.is_cuda and not _FP32_LINEAR and w.dtype in (torch.float16, torch.bfloat16):
+            # FreeToken-ROCm: one batched half GEMM over the groups, fp32 accumulation (the fp32 weight was a 128 MB copy a call)
+            scale = out.abs().amax(-1, keepdim=True).float().clamp_min(1e-20)  # per (token, group) row, as in _linear
+            out = (torch.bmm((out / scale).to(w.dtype).transpose(0, 1), w.transpose(1, 2)).transpose(0, 1).float() * scale).flatten(1)
+        else:
+            out = out.float()
+            out = torch.cat([out[:, g] @ w[g].float().T for g in range(a.o_groups)], dim=-1)
         return _linear(out, self._w(p + "attn_output_b.weight"))
 
     def _moe(self, block: int, x: torch.Tensor) -> torch.Tensor:
@@ -145,18 +165,34 @@ class DSpark:
         up = _linear(x, self._w(p + "ffn_up_shexp.weight")).clamp(-a.swiglu_limit, a.swiglu_limit)
         return result + _linear(F.silu(gate) * up, self._w(p + "ffn_down_shexp.weight"))
 
+    def _tick(self, name: str) -> None:
+        """FT_DSPARK_TIMING probe inside the blocks (synchronizes; off unless the drafter turned it on)."""
+        if self.times is None:
+            return
+        torch.cuda.synchronize()
+        now = time.perf_counter()
+        self.times[name] = self.times.get(name, 0.0) + now - self._t
+        self._t = now
+
     def forward(self, embeddings: torch.Tensor, positions: torch.Tensor, context: list[torch.Tensor]) -> torch.Tensor:
         a = self.args
+        if self.times is not None:
+            torch.cuda.synchronize()
+            self._t = time.perf_counter()
         streams = embeddings.float().unsqueeze(1).expand(-1, a.hc_mult, -1).contiguous()
         pre = torch.zeros(embeddings.shape[0], a.hc_mult, device=embeddings.device)
         pre[:, 0] = 1
         for block in range(self.num_blocks):
             attn_pre, post, comb = self._mix(streams, block, "attn")
             x = _rms((pre[..., None] * streams).sum(1), self._w(f"blk.{block}.attn_norm.weight"), a.norm_eps)
+            self._tick("mix")
             y = self._attention(block, x, positions, context[block])
+            self._tick("attention")
             streams = post[..., None] * y[:, None, :] + (comb[..., None] * streams[:, :, None, :]).sum(1)
             pre, post, comb = self._mix(streams, block, "ffn")
             x = _rms((attn_pre[..., None] * streams).sum(1), self._w(f"blk.{block}.ffn_norm.weight"), a.norm_eps)
+            self._tick("mix")
             y = self._moe(block, x)
+            self._tick("moe")
             streams = post[..., None] * y[:, None, :] + (comb[..., None] * streams[:, :, None, :]).sum(1)
         return (pre[..., None] * streams).sum(1)
