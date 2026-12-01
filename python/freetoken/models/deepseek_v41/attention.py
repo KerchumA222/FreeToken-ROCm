@@ -32,11 +32,10 @@ from freetoken.attention.dsv41_sparse import PrefillSegment
 from freetoken.core import get_global_ctx
 from freetoken.kernel.triton.dsv4.fp8_linear import GEMV_MAX_M, dequant_block_fp8, grouped_w8a16_gemv
 from freetoken.kernel.triton.dsv41.grouped_gemv import GROUPED_GEMV_MAX_M, grouped_gemv
-from freetoken.kernel.triton.dsv41.q5k_gemv import Q5K_GEMV_MAX_M, q5k_gemv
-from freetoken.layers import BaseOP, LinearReplicated, OPList, RMSNorm
-from freetoken.layers.quantization.configs.gguf import GGUFConfig
+from freetoken.layers import BaseOP, LinearReplicated, RMSNorm
 from freetoken.layers.quantization import QuantKind
-from freetoken.layers.quantization.scheme import fp8_block_size
+from freetoken.layers.quantization.ggml_types import pad_rows, row_bytes
+from freetoken.layers.quantization.scheme import fp8_block_size, gguf_types
 
 from freetoken.layers.quantization.linear.gguf import apply_shared
 
@@ -45,14 +44,12 @@ from .compressor import Compressor
 from .indexer import Indexer
 from .rope import apply_rotary_emb, apply_rotary_emb_decode, get_freqs_cis
 
+# A decode / verify step of up to this many tokens runs a GGUF wo_a as one batched ggml mul_mat, above it dequantize + bf16
+# einsum: on an RTX PRO 6000 MMQ is ahead for every attn_output_a type of the published GGUFs at 192 tokens, Q2_K behind from 256
+WO_A_GGML_MAX_TOKENS = 192
+
 # FT_FUSE_SHARED_Q8=1: wq_a and wkv (and the shared expert's gate and up) share one q8_1 quantization of their input
 _SHARED_Q8 = os.environ.get("FT_FUSE_SHARED_Q8", "0") == "1"
-# FT_FUSE_WO_A=1: the eight packed wo_a groups run as one expert-style GEMV at decode sizes
-_FUSE_WO_A = os.environ.get("FT_FUSE_WO_A", "0") == "1"
-_WO_A_MAX_ROWS = 16
-
-
-Q5_K = 13
 
 
 class DSV41Attention(BaseOP):
@@ -79,19 +76,15 @@ class DSV41Attention(BaseOP):
         # bf16 copy in VRAM. An unquantized checkpoint ships it bf16.
         wo_a_scheme = quant_config.scheme_for(f"{prefix}.wo_a") if quant_config is not None else None
         self._wo_a_block = fp8_block_size(wo_a_scheme) if wo_a_scheme is not None and wo_a_scheme.kind is QuantKind.FP8_BLOCK else None
+        # A quantized GGUF wo_a keeps its packed ggml rows the same way: a decode / verify step runs the groups as one batched ggml
+        # mul_mat on q8_1 activations, as in llama.cpp; prefill dequantizes them for the einsum, the same values as main's bf16 copy
+        self._wo_a_ggml = gguf_types(wo_a_scheme)[0] if wo_a_scheme is not None and wo_a_scheme.kind is QuantKind.GGUF else None
         rows, cols = args.o_groups * args.o_lora_rank, args.n_heads * args.head_dim // args.o_groups
-        # a quantized GGUF keeps wo_a packed: one Linear per output group over its slice of the rows (the fp16 copy is 3x the bytes
-        # to read at every decode step and 3x the VRAM the expert cache could use)
-        self.wo_a_groups = None
-        self._wo_a_stack = None  # the groups as one [groups, rows, row_bytes] tensor once loaded (FT_FUSE_WO_A=1)
-        if isinstance(quant_config, GGUFConfig) and quant_config.scheme_for(f"{prefix}.wo_a_groups.0") is not None:
-            self.wo_a_groups = OPList([
-                LinearReplicated(cols, args.o_lora_rank, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wo_a_groups.{g}")
-                for g in range(args.o_groups)
-            ])
-        elif self._wo_a_block is not None:
+        if self._wo_a_block is not None:
             self.wo_a = torch.empty(rows, cols, dtype=torch.float8_e4m3fn)
             self.wo_a_scale = torch.empty(rows // self._wo_a_block, cols // self._wo_a_block, dtype=torch.float8_e8m0fnu)
+        elif self._wo_a_ggml is not None:
+            self.wo_a = torch.empty(rows, row_bytes(self._wo_a_ggml, cols), dtype=torch.uint8)
         else:
             # Respect the model's configured compute dtype. This projection uses a PyTorch einsum,
             # which requires the activation and unquantized weight dtypes to match.
@@ -140,67 +133,33 @@ class DSV41Attention(BaseOP):
     def _kv(self, x: torch.Tensor, raw: torch.Tensor | None = None) -> torch.Tensor:
         return self.kv_norm.forward(self.wkv.forward(x) if raw is None else raw)
 
-    def _wo(self, o: torch.Tensor) -> torch.Tensor:
-        """``wo_b(wo_a(o))``: up to ``GEMV_MAX_M`` rows the grouped W8A16 GEMV over the fp8 payload, else the
-        reference's grouped einsum over the bf16 (or dequantized) ``wo_a``."""
+    def _wo(self, o: torch.Tensor, decode: bool = False) -> torch.Tensor:
+        """``wo_b(wo_a(o))``: a quantized ``wo_a`` is read in place for small ``T`` (the grouped W8A16 GEMV over the fp8 payload
+        up to ``GEMV_MAX_M``, or, on a decode / verify step (``decode``), one ggml ``mul_mat`` over a GGUF's blocks batched over
+        the groups up to ``WO_A_GGML_MAX_TOKENS``, q8_1 activations); otherwise the reference's grouped einsum over the bf16 (or
+        dequantized) ``wo_a``, so a GGUF prefill gives main's values bit for bit. FreeToken-ROCm: a float ``wo_a`` in the activation
+        dtype runs the grouped GEMV up to ``GROUPED_GEMV_MAX_M`` rows."""
         t = o.shape[0]
         o = o.reshape(t, self.n_groups, -1)
-        if self._wo_a_stack is not None and t <= self._wo_a_rows:
-            return self.wo_b.forward(self._wo_a_fused(o))
-        if self.wo_a_groups is not None:
-            return self.wo_b.forward(torch.cat([self._wo_a_group(g, group, o[:, g]) for g, group in enumerate(self.wo_a_groups.op_list)], dim=-1))
         if self._wo_a_block is not None and t <= GEMV_MAX_M:
             return self.wo_b.forward(grouped_w8a16_gemv(o, self.wo_a, self.wo_a_scale, block=self._wo_a_block))
-        if self._wo_a_block is None and t <= GROUPED_GEMV_MAX_M and o.is_cuda and o.dtype == self.wo_a.dtype:
-            return self.wo_b.forward(grouped_gemv(o, self.wo_a))
-        wo_a = self.wo_a if self._wo_a_block is None else dequant_block_fp8(self.wo_a, self.wo_a_scale, block=self._wo_a_block)
+        wo_a = self.wo_a
+        if self._wo_a_ggml is not None:
+            from freetoken.kernel import ggml
+
+            # where ggml has no kernel for T rows on this GPU (MMQ declines larger T on Volta, CDNA2 and RDNA3), the einsum runs
+            if decode and t <= WO_A_GGML_MAX_TOKENS and (ggml.uses_mmvq(self._wo_a_ggml, t) or ggml.uses_mmq(self._wo_a_ggml, t)):
+                # [T, G, D] read and [T, G, R] written as [G, T, *] views: MMVQ / MMQ go over each group's blocks once for all T rows
+                out = o.new_empty((t, self.n_groups, self.o_lora_rank))
+                w = self.wo_a.view(self.n_groups, self.o_lora_rank, -1)
+                ggml.mul_mat(w, self._wo_a_ggml, o.transpose(0, 1), out=out.transpose(0, 1))
+                return self.wo_b.forward(out.flatten(1))
+            wo_a = ggml.dequantize(self.wo_a, self._wo_a_ggml, o.shape[-1]).to(o.dtype)
+        elif self._wo_a_block is not None:
+            wo_a = dequant_block_fp8(self.wo_a, self.wo_a_scale, block=self._wo_a_block)
+        elif t <= GROUPED_GEMV_MAX_M and o.is_cuda and o.dtype == wo_a.dtype:
+            return self.wo_b.forward(grouped_gemv(o, wo_a))
         return self.wo_b.forward(torch.einsum("tgd,grd->tgr", o, wo_a.view(self.n_groups, self.o_lora_rank, -1)).flatten(1))
-
-    def _wo_a_fused(self, o: torch.Tensor) -> torch.Tensor:
-        """All output groups of ``wo_a`` in one launch: the stacked groups are an expert tensor and group ``g`` is the route to expert ``g``
-        over its own slice of ``o``, so the eight quantize + GEMV launch pairs (and the concat) become one expert GEMV."""
-        from freetoken.kernel import ggml
-
-        t = o.shape[0]
-        y = ggml.mul_mat_id(self._wo_a_stack, self._wo_a_type, o, self._wo_a_ids[:t])
-        return y.reshape(t, -1)
-
-    def _stack_wo_a_groups(self) -> None:
-        """Move the loaded group weights into one tensor (each group's parameter becomes a view of it), for ``_wo_a_fused``."""
-        from freetoken.kernel import ggml
-        from freetoken.layers.quantization.ggml_types import segment_param
-
-        groups = self.wo_a_groups.op_list
-        segs = [g._ggml_segments for g in groups]
-        if len(groups) < 2 or any(len(s) != 1 or s[0].ggml_type != segs[0][0].ggml_type or s[0].rows != segs[0][0].rows for s in segs):
-            return
-        name, rows = segment_param(0), segs[0][0].rows
-        first = getattr(groups[0], name)
-        pad = first.shape[0] - rows
-        stack = torch.empty(len(groups) * rows + pad, first.shape[1], dtype=first.dtype, device=first.device)
-        stack[len(groups) * rows :].zero_()
-        for g, group in enumerate(groups):
-            stack[g * rows : (g + 1) * rows].copy_(getattr(group, name)[:rows])
-            setattr(group, name, stack[g * rows : g * rows + rows + pad])
-        self._wo_a_stack = stack[: len(groups) * rows].view(len(groups), rows, -1)
-        self._wo_a_type = segs[0][0].ggml_type
-        self._wo_a_rows = min(_WO_A_MAX_ROWS, ggml.mmvq_max_tokens(self._wo_a_type))
-        self._wo_a_ids = torch.arange(len(groups), dtype=torch.int32, device=first.device).repeat(_WO_A_MAX_ROWS, 1)
-
-    def _wo_a_group(self, g: int, group, x: torch.Tensor) -> torch.Tensor:
-        """One output group of the packed ``wo_a``. By default the stock GGUF Linear (MMVQ / MMQ), which rounds the activation to int8 blocks
-        like llama.cpp does for this tensor; ``FT_WO_A_EXACT=1`` keeps the activation exact instead (Q5_K dequantized inside a Triton GEMV
-        for decode, dequantize + fp16 matmul otherwise) at about 6% lower decode speed."""
-        from freetoken.kernel import ggml
-        from freetoken.layers.quantization.ggml_types import segment_param
-
-        seg = group._ggml_segments[0]
-        w = getattr(group, segment_param(0))[: seg.rows]
-        if os.getenv("FT_WO_A_EXACT") != "1":
-            return group.forward(x if x.shape[0] == 1 else x.contiguous())
-        if seg.ggml_type == Q5_K and x.shape[0] <= Q5K_GEMV_MAX_M and x.is_cuda:
-            return q5k_gemv(x, w, seg.rows)
-        return x.contiguous() @ ggml.dequantize(w, seg.ggml_type, x.shape[-1], torch.float32).to(x.dtype).T
 
     def load_state_dict(self, state_dict, *, prefix: str = "", _internal: bool = False) -> None:
         key = f"{prefix}.wo_a" if prefix else "wo_a"
@@ -218,8 +177,14 @@ class DSV41Attention(BaseOP):
                 "converted by an earlier build stores wo_a dequantized -- reconvert it with `ft checkpoint`"
             )
         super().load_state_dict(state_dict, prefix=prefix, _internal=_internal)
-        if _FUSE_WO_A and self.wo_a_groups is not None and os.getenv("FT_WO_A_EXACT") != "1":
-            self._stack_wo_a_groups()
+        pad = pad_rows(self._wo_a_ggml, self.n_heads * self.head_dim // self.n_groups) if self._wo_a_ggml is not None else 0
+        if pad:
+            # MMQ reads up to 512 values past the last packed row, which must read as zeros: keep zero rows after them in the
+            # storage, behind a view of the rows, so the state dict shape and _wo stay as they are
+            rows = self.wo_a.shape[0]
+            padded = self.wo_a.new_zeros(rows + pad, self.wo_a.shape[1])
+            padded[:rows].copy_(self.wo_a)
+            self.wo_a = padded[:rows]
 
     # ----- prefill -----------------------------------------------------------------------------
     def publish_prefill(self, x: torch.Tensor, segments: List[PrefillSegment]) -> None:
@@ -351,7 +316,7 @@ class DSV41Attention(BaseOP):
             parts.append(attn.attend(q[rows_s], self.layer_id, topk[rows_s] if steps > 1 else topk, self.window, self.attn_sink, self.softmax_scale, cmp_counts=counts_s))
         o = torch.cat(parts) if steps > 1 else parts[0]
         apply_rotary_emb_decode(o[..., -self.rope_dim :], freqs_t, inverse=True)
-        return self._wo(o.view(B, self.n_heads, self.head_dim))
+        return self._wo(o.view(B, self.n_heads, self.head_dim), decode=True)
 
 
 @dataclass

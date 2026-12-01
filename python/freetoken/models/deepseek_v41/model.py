@@ -197,7 +197,7 @@ class Transformer(BaseOP):
     def __init__(self, config: ModelConfig, *, prefix: str = "model"):
         args: DeepseekV41Args = config.dsv41_args
         self.args = args
-        self.embed = VocabParallelEmbedding(num_embeddings=args.vocab_size, embedding_dim=args.dim)
+        self.embed = VocabParallelEmbedding(num_embeddings=args.vocab_size, embedding_dim=args.dim, quant_config=config.quant, prefix=f"{prefix}.embed")
         self.layers = OPList([Block(config, i, prefix=f"{prefix}.layers.{i}") for i in range(args.n_layers)])
         self.norm = RMSNorm(args.dim, args.norm_eps)
         # BF16 checkpoints can exceed FP16's dynamic range in the mHC residual stream.
@@ -341,53 +341,40 @@ class DeepseekV41ForCausalLM(BaseLLMModel):
             for layer in layers:
                 layer.attach_table(ZeroEngramTable(layer.width, device))
             return 0
-        from .engram import EngramHash, build_compressed_token_map
-        from .engram_table import EngramDiskTable, EngramHost, engram_row_source
         from freetoken.models.gguf.reader import gguf_config_source
 
-        gguf_source = gguf_config_source(engine_config.model_path)
-        if gguf_source is not None:
-            from freetoken.models.gguf.reader import gguf_tensor_index
+        from .engram_table import EngramDiskTable, EngramHost, engram_row_source
 
-            folder = gguf_source
-            tensors = gguf_tensor_index(gguf_source)
+        if (gguf_src := gguf_config_source(engine_config.model_path)) is not None:
+            from freetoken.models.gguf.reader import load_gguf_metadata
 
-            def int_tensor(name: str) -> torch.Tensor:
-                import numpy as np
+            from .gguf import gguf_engram_tables, legacy_engram
 
-                info = tensors[name]
-                dtype = {26: np.int32, 27: np.int64}[info.ggml_type]
-                values = np.frombuffer(info.data(), dtype=dtype).copy()
-                return torch.from_numpy(values.reshape(tuple(reversed(info.ne))))
-
-            if "engram_token_map.weight" in tensors:
-                token_map = int_tensor("engram_token_map.weight")
-                multipliers, primes, offsets = (int_tensor(f"engram_{n}.weight") for n in ("multipliers", "primes", "offsets"))
-            else:  # newer GGUFs (the Coder builds) keep the hash tables as metadata
-                token_map, multipliers, primes, offsets = _engram_hash_metadata(gguf_source, len(self._args.engram_layer_ids))
-            compressed_vocab = self._args.engram_compressed_vocab_size or int(torch.unique(token_map).numel())
-            hash = EngramHash(
-                self._args, token_map, compressed_vocab,
-                layer_multipliers=multipliers,
-                head_vocab_sizes=primes,
-                head_offsets=offsets,
-            )
+            md = load_gguf_metadata(gguf_src)
+            if legacy_engram(md, md["general.architecture"]):
+                hash = _legacy_engram_hash(gguf_src, self._args)
+                sources = [engram_row_source(gguf_src, layer.layer_id) for layer in layers]
+            else:
+                hash, sources = gguf_engram_tables(gguf_src, self._args)
         else:
             from freetoken.utils import download_hf_weight
             from transformers import AutoTokenizer
 
+            from .engram import EngramHash, build_compressed_token_map
+
             folder = download_hf_weight(engine_config.model_path)
             token_map, compressed_vocab = build_compressed_token_map(AutoTokenizer.from_pretrained(folder, trust_remote_code=True))
             hash = EngramHash(self._args, token_map, compressed_vocab)
+            sources = [engram_row_source(folder, layer.layer_id) for layer in layers]
         graph_rows = max(engine_config.max_running_req, engine_config.cuda_graph_max_bs or 0, 1)
         tables = [
             EngramDiskTable(
-                engram_row_source(folder, layer.layer_id), hash.n_cols, device,
+                source, hash.n_cols, device,
                 max_graph_rows=graph_rows,
                 max_extend_tokens=engine_config.max_extend_tokens,
                 use_io_uring=os.getenv("FREETOKEN_ENGRAM_IO_URING", "1") != "0",
             )
-            for layer in layers
+            for source in sources
         ]
         for layer, table in zip(layers, tables):
             layer.attach_table(table)
@@ -413,6 +400,32 @@ class DeepseekV41ForCausalLM(BaseLLMModel):
             hidden = self.model.decode(input_ids.view(B), pos, md, cmp_stage_cap)
         return self.head.forward(hidden)
 
+
+
+def _legacy_engram_hash(gguf_path: str, args):
+    """FreeToken-ROCm: the Engram hash of the earlier converter's GGUFs, whose constants are tensors (``engram_token_map`` ...) or
+    ``ple.*`` metadata rather than llama.cpp's ``engram.token_map`` alone."""
+    from freetoken.models.gguf.reader import gguf_tensor_index
+
+    from .engram import EngramHash
+
+    tensors = gguf_tensor_index(gguf_path)
+
+    def int_tensor(name: str) -> torch.Tensor:
+        import numpy as np
+
+        info = tensors[name]
+        dtype = {26: np.int32, 27: np.int64}[info.ggml_type]
+        values = np.frombuffer(info.data(), dtype=dtype).copy()
+        return torch.from_numpy(values.reshape(tuple(reversed(info.ne))))
+
+    if "engram_token_map.weight" in tensors:
+        token_map = int_tensor("engram_token_map.weight")
+        multipliers, primes, offsets = (int_tensor(f"engram_{n}.weight") for n in ("multipliers", "primes", "offsets"))
+    else:
+        token_map, multipliers, primes, offsets = _engram_hash_metadata(gguf_path, len(args.engram_layer_ids))
+    compressed_vocab = args.engram_compressed_vocab_size or int(torch.unique(token_map).numel())
+    return EngramHash(args, token_map, compressed_vocab, layer_multipliers=multipliers, head_vocab_sizes=primes, head_offsets=offsets)
 
 
 def _engram_hash_metadata(gguf_path: str, n_layers: int):

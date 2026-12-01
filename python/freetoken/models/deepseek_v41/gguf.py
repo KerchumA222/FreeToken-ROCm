@@ -1,266 +1,361 @@
-"""GGUF adapter for DeepSeek-V4.1 text checkpoints.
+"""DeepSeek-V4.1-Flash from a llama.cpp ``deepseek41`` GGUF (unsloth ``DeepSeek-V4.1-Flash-1017-GGUF``): config from the GGUF metadata, tensor names, the dense state dict and the Engram table.
 
-The architecture keeps the native V4.1 execution path; GGUF matrices are exposed in that
-path's state-dict names and routed experts remain in the existing GGUF offload banks.
+The converter (conversion/deepseek41.py) keeps the geometry of the HF checkpoint and changes three things the loader undoes:
+the Engram gate is stored as the product ``q_weight * k_weight`` (the model only ever uses the product), all Engram tables sit back to back in one
+``per_layer_token_embd`` tensor, and the hash constants and the compressed token map are written as KVs (the runtime has no HF tokenizer to derive the map from).
+The DSpark stage and the vision tower are separate files that this reader does not serve; ``exp_probs_b_vl`` in the text file stays unread with them.
+
+FreeToken-ROCm: it also reads the earlier converter's layout (the ISTA-DASLab GSQ-RCO builds): ``kv_source_layer_ids`` style metadata,
+``engram.*`` keys instead of ``ple.*``, ``engram_wkv`` / ``engram_q`` / ``engram_k`` instead of ``engram_kv`` / ``engram_gate``, and the
+Engram tables and hash constants in a separate ``engram.file`` (``engram_table.engram_row_source`` and ``model._engram_hash_metadata``).
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import replace
 from typing import TYPE_CHECKING, Iterator
 
 import torch
 
-from freetoken.layers.quantization.ggml_types import forced_dense, is_quantized
-from freetoken.models.deepseek_v4.gguf import _float
+from freetoken.layers.quantization.ggml_types import is_quantized, row_bytes
+from freetoken.models.gguf.config import routed_expert_count, uniform_swiglu_clamp
 from freetoken.models.gguf.reader import GgufTensorInfo, gguf_tensor_index
-from freetoken.models.gguf.tensors import check_scales, fused, matrix
+from freetoken.models.gguf.tensors import check_scales, dequantized_tensor, fused, matrix, packed_rows
 
-from .args import DeepseekV41Args
-from .config import parse_config
+from .args import DeepseekV41Args, Mode
+from .config import model_config_from_args
+from .engram import EngramHash
+from .engram_table import EngramRowSource
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
     from freetoken.models.gguf.config import GgufConfigShim
 
-_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
-_LEAVES = {
-    "attn.wq_a": "attn_q_a", "attn.wq_b": "attn_q_b", "attn.wkv": "attn_kv",
-    "attn.wo_b": "attn_output_b", "attn.wo_a_groups": "attn_output_a", "attn.compressor.wkv": "attn_compressor_kv",
-    "attn.compressor.wgate": "attn_compressor_gate", "attn.indexer.wk": "indexer.attn_k",
-    "attn.indexer.wq_b": "indexer.attn_q_b", "attn.indexer.weights_proj": "indexer.proj",
-    "ffn.shared_experts.w1": "ffn_gate_shexp", "ffn.shared_experts.w3": "ffn_up_shexp",
-    "ffn.shared_experts.w2": "ffn_down_shexp",
-    "ffn.experts.0.w1": "ffn_gate_exps", "ffn.experts.0.w3": "ffn_up_exps",
-    "ffn.experts.0.w2": "ffn_down_exps",
-    "engram.wkv": "engram_wkv",
+_TABLE = "per_layer_token_embd.weight"
+
+# engine module leaf (after "model.layers.N.") -> GGUF tensor names (without ".weight")
+_LAYER_LEAVES: dict[str, tuple[str, ...]] = {
+    "attn.wq_a": ("attn_q_a",),
+    "attn.wq_b": ("attn_q_b",),
+    "attn.wkv": ("attn_kv",),
+    "attn.wo_a": ("attn_output_a",),
+    "attn.wo_b": ("attn_output_b",),
+    "attn.compressor.wkv": ("attn_compressor_kv",),
+    "attn.indexer.wk": ("indexer.attn_k",),
+    "attn.indexer.wq_b": ("indexer.attn_q_b",),
+    "attn.indexer.weights_proj": ("indexer.proj",),
+    "engram.wkv": ("engram_kv",),
+    "ffn.shared_experts.w1": ("ffn_gate_shexp",),
+    "ffn.shared_experts.w3": ("ffn_up_shexp",),
+    "ffn.shared_experts.w2": ("ffn_down_shexp",),
+    # routed experts (GGUF expert banks), gate / up / down order
+    "ffn.experts.0.w1": ("ffn_gate_exps",),
+    "ffn.experts.0.w3": ("ffn_up_exps",),
+    "ffn.experts.0.w2": ("ffn_down_exps",),
 }
+_TOP_LEAVES: dict[str, tuple[str, ...]] = {
+    "model.embed": ("token_embd",),
+    "head": ("output",),
+}
+_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
 
 
 def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
-    if name == "model.embed":
-        return ("token_embd",)
-    if name in ("model.head", "head"):
-        return ("output",)
-    match = _LAYER_RE.match(name)
-    if match is None:
+    """Engine module name -> the GGUF tensors (without ``.weight``) that store it; empty for modules the GGUF has no matrix for."""
+    if name in _TOP_LEAVES:
+        return _TOP_LEAVES[name]
+    m = _LAYER_RE.match(name)
+    if m is None:
         return ()
-    leaf = _LEAVES.get(re.sub(r"^(attn\.wo_a_groups)\.\d+$", r"\1", match.group(2)))
-    if leaf == "engram_wkv" and f"blk.{match.group(1)}.engram_wkv.weight" not in tensors:
-        leaf = "engram_kv"  # its name in newer GGUFs (the Coder builds)
-    return () if leaf is None else (f"blk.{match.group(1)}.{leaf}",)
+    leaves = _LAYER_LEAVES.get(m.group(2), ())
+    if leaves == ("engram_kv",) and f"blk.{m.group(1)}.engram_kv.weight" not in tensors:
+        leaves = ("engram_wkv",)  # FreeToken-ROCm: the earlier converter's name
+    return tuple(f"blk.{m.group(1)}.{leaf}" for leaf in leaves)
 
 
-def _key(md: dict, prefix: str, key: str, default=None):
-    return md.get(f"{prefix}.{key}", default)
+# FreeToken-ROCm: the earlier converter's names for the same keys
+_LEGACY_KEYS = {
+    "attention.kv_source_layers": "kv_source_layer_ids",
+    "attention.indexer.source_layers": "index_source_layer_ids",
+    "attention.indexer.candidate_source_layer": "attention.candidate_source_layer_id",
+    "attention.indexer.candidate_top_k_blocks": "attention.candidate_topk_blocks",
+    "attention.indexer.candidate_block_size": "attention.candidate_block_size",
+}
 
 
-def _ratios(index: dict[str, GgufTensorInfo], layers: int, md: dict, prefix: str) -> tuple[int, ...]:
-    declared = _key(md, prefix, "attention.compress_ratios")
-    if isinstance(declared, (list, tuple)) and len(declared) >= layers:
-        return tuple(int(x) for x in declared[:layers])
-    out = []
-    for layer in range(layers):
-        blk = f"blk.{layer}"
-        if f"{blk}.attn_compressor_kv.weight" not in index:
-            out.append(0)
-        elif f"{blk}.indexer.proj.weight" in index:
-            out.append(2 if _key(md, prefix, "attention.compress_ratios") is None else 4)
-        else:
-            out.append(8)
-    if any(out):
-        raise ValueError("DeepSeek-V4.1 GGUF must include attention.compress_ratios metadata")
-    return tuple(out)
+def legacy_engram(metadata: dict, prefix: str) -> bool:
+    """FreeToken-ROCm: the earlier converter's Engram (``engram.layer_ids``, tables in a separate ``engram.file``)."""
+    return f"{prefix}.ple.layers" not in metadata and f"{prefix}.engram.layer_ids" in metadata
 
 
-def _args(shim: "GgufConfigShim") -> DeepseekV41Args:
-    md, p = shim.metadata, shim.model_type
-    need = lambda key: _key(md, p, key)
-    n = int(need("block_count"))
-    index = gguf_tensor_index(shim.model_path)
-    ratios = _ratios(index, n, md, p)
-    def value(*keys, default=None):
-        for key in keys:
-            result = need(key)
-            if result is not None:
-                return result
-        return default
-    def required(key, *aliases):
-        result = value(key, *aliases)
-        if result is None:
-            raise KeyError(f"missing GGUF metadata key {p}.{key}")
-        return result
-    # Convert the GGUF metadata into the field names consumed by the native V4.1 config.
-    clamp = required("swiglu_clamp_exp")
-    if isinstance(clamp, (list, tuple)):
-        if not clamp or len({float(x) for x in clamp}) != 1:
-            raise NotImplementedError("DeepSeek-V4.1 GGUF needs one uniform swiglu_clamp_exp")
-        clamp = clamp[0]
-    clamp_shared = _key(md, p, "swiglu_clamp_shexp", clamp)
-    shared_values = list(clamp_shared) if isinstance(clamp_shared, (list, tuple)) else [clamp_shared]
-    if not shared_values or any(float(value) != float(clamp) for value in shared_values):
-        raise NotImplementedError("DeepSeek-V4.1 GGUF needs matching routed and shared SwiGLU clamps")
+def _args_from_metadata(shim: GgufConfigShim, index: dict[str, GgufTensorInfo]) -> DeepseekV41Args:
+    md, prefix, path = shim.metadata, shim.model_type, shim.model_path
+
+    def kv(key: str, default=None):
+        value = md.get(f"{prefix}.{key}")
+        if value is None and key in _LEGACY_KEYS:
+            value = md.get(f"{prefix}.{_LEGACY_KEYS[key]}")
+        return default if value is None else value
+
+    def need(key: str):
+        val = kv(key)
+        if val is None:
+            raise KeyError(f"{path}: missing GGUF metadata key {prefix}.{key}")
+        return val
+
     from freetoken.third_party.gguf.constants import ExpertGatingFuncType
 
-    if int(required("expert_gating_func")) != int(ExpertGatingFuncType.SQRTSOFTPLUS):
-        raise NotImplementedError("DeepSeek-V4.1 GGUF requires sqrtsoftplus expert gating")
-    if not bool(required("expert_weights_norm")):
-        raise NotImplementedError("DeepSeek-V4.1 GGUF without normalized expert weights is not supported")
-    raw = {
-        "vocab_size": shim.vocab_size,
-        "dim": int(required("embedding_length")),
-        "moe_inter_dim": int(required("expert_feed_forward_length")),
-        "n_layers": n,
-        "n_mtp_layers": 0,
-        "n_heads": int(required("attention.head_count")),
-        "n_routed_experts": int(required("expert_count")),
-        "n_shared_experts": int(_key(md, p, "expert_shared_count", 1)),
-        "n_activated_experts": int(required("expert_used_count")),
-        "score_func": "sqrtsoftplus",
-        "route_scale": float(required("expert_weights_scale")),
-        "swiglu_limit": float(clamp),
-        "q_lora_rank": int(required("attention.q_lora_rank")),
-        "head_dim": int(required("attention.key_length")),
-        "rope_head_dim": int(required("rope.dimension_count")),
-        "norm_eps": float(required("attention.layer_norm_rms_epsilon")),
-        "o_groups": int(required("attention.output_group_count")),
-        "o_lora_rank": int(required("attention.output_lora_rank")),
-        "window_size": int(required("attention.sliding_window")),
-        "compress_ratios": ratios,
-        "kv_source_layers": tuple(int(x) for x in required("attention.kv_source_layers", "kv_source_layer_ids")),
-        "index_source_layers": tuple(int(x) for x in required("attention.indexer.source_layers", "index_source_layer_ids")),
-        "compress_rope_theta": float(_key(md, p, "attention.compress_rope_freq_base", 160000.0)),
-        "rope_theta": float(required("rope.freq_base")),
-        "rope_factor": float(_key(md, p, "rope.scaling.factor", 1.0)),
-        "original_seq_len": int(_key(md, p, "rope.scaling.original_context_length", required("context_length"))),
-        "beta_fast": int(_key(md, p, "rope.scaling.yarn_beta_fast", 32)),
-        "beta_slow": int(_key(md, p, "rope.scaling.yarn_beta_slow", 1)),
-        "index_n_heads": int(required("attention.indexer.head_count")),
-        "index_head_dim": int(required("attention.indexer.key_length")),
-        "index_topk": int(required("attention.indexer.top_k")),
-        "candidate_source_layer": int(value("attention.indexer.candidate_source_layer", "attention.candidate_source_layer_id", default=-1)),
-        "candidate_topk_blocks": int(value("attention.indexer.candidate_top_k_blocks", "attention.candidate_topk_blocks", default=0)),
-        "candidate_block_size": int(value("attention.indexer.candidate_block_size", "attention.candidate_block_size", default=0)),
-        "hc_mult": int(required("hyper_connection.count")),
-        "hc_sinkhorn_iters": int(required("hyper_connection.sinkhorn_iterations")),
-        "hc_eps": float(required("hyper_connection.epsilon")),
-        "engram_layer_ids": tuple(int(x) for x in value("ple.layers", "engram.layer_ids", default=())),
-        "engram_num_embeddings": tuple(int(x) for x in value("ple.head_vocab_sizes", "engram.num_embeddings", default=())),
-        "engram_max_ngram_size": int(value("ple.ngram_size", "engram.max_ngram_size", "engram_max_ngram_size", default=4)),
-        "engram_vocab_size": int(value("engram.vocab_size", "engram_vocab_size", default=0)),
-        "engram_n_heads": int(value("ple.heads_per_ngram", "engram.n_heads", "engram_n_heads", default=0)),
-        "engram_head_dim": int(value("embedding_length_per_layer_input", "engram_head_dim", default=0)),
-        "engram_pad_id": int(value("engram.pad_token_id", "engram_pad_token_id", default=2)),
-        "engram_compressed_vocab_size": int(value("engram.compressed_vocab_size", "engram_compressed_vocab_size", default=0)),
-    }
-    sizes = _key(md, p, "ple.head_vocab_sizes")
-    if sizes and raw["engram_layer_ids"] and not _key(md, p, "engram.num_embeddings"):
-        per_layer = len(sizes) // len(raw["engram_layer_ids"])
-        raw["engram_num_embeddings"] = tuple(
-            sum(int(s) for s in sizes[i * per_layer : (i + 1) * per_layer])
-            for i in range(len(raw["engram_layer_ids"]))
+    if int(need("expert_gating_func")) != int(ExpertGatingFuncType.SQRTSOFTPLUS):
+        raise NotImplementedError(f"{path}: expert_gating_func other than sqrtsoftplus is not served")
+    if int(kv("hash_layer_count", 0) or 0):
+        raise NotImplementedError(f"{path}: hash-routed layers are not served on DeepSeek-V4.1")
+    if need("rope.scaling.type") != "yarn":
+        raise NotImplementedError(f"{path}: rope scaling other than yarn is not served")
+    head_dim = int(need("attention.key_length"))
+    if int(need("attention.value_length")) != head_dim:
+        raise NotImplementedError(f"{path}: attention key and value lengths differ")
+    if int(kv("attention.head_count_kv", 1) or 1) != 1:
+        raise NotImplementedError(f"{path}: more than one latent KV head is not served")
+
+    engram: dict = {}
+    if (layers := kv("ple.layers")) is not None:
+        ngram, heads = int(need("ple.ngram_size")), int(need("ple.heads_per_ngram"))
+        cols = (ngram - 1) * heads
+        sizes = [int(s) for s in need("ple.head_vocab_sizes")]
+        engram = dict(
+            engram_layer_ids=[int(i) for i in layers],
+            engram_num_embeddings=[sum(sizes[i * cols : (i + 1) * cols]) for i in range(len(layers))],
+            engram_max_ngram_size=ngram,
+            # llama.cpp reads neither engram.vocab_size nor engram.compressed_vocab_size and some files leave them out;
+            # the primes draw upward from one below this value, and the token map's ids are dense
+            engram_vocab_size=sizes[0],
+            engram_n_heads=heads,
+            engram_head_dim=int(need("embedding_length_per_layer_input")),
+            engram_pad_id=int(need("engram.pad_token_id")),
+            engram_compressed_vocab_size=max(need("engram.token_map")) + 1,
         )
-        raw["engram_vocab_size"] = max(int(x) for x in sizes)
-    token_map = _key(md, p, "engram.token_map", ())
-    raw["engram_compressed_vocab_size"] = len(set(token_map)) if token_map else 0
-    return DeepseekV41Args(**raw)
+    elif legacy_engram(md, prefix):
+        engram = dict(
+            engram_layer_ids=[int(i) for i in need("engram.layer_ids")],
+            engram_num_embeddings=[int(n) for n in need("engram.num_embeddings")],
+            engram_max_ngram_size=int(need("engram_max_ngram_size")),
+            engram_vocab_size=int(need("engram_vocab_size")),
+            engram_n_heads=int(need("engram_n_heads")),
+            engram_head_dim=int(need("engram_head_dim")),
+            engram_pad_id=int(need("engram_pad_token_id")),
+            engram_compressed_vocab_size=int(need("engram_compressed_vocab_size")),
+        )
+    return DeepseekV41Args(
+        vocab_size=int(shim.vocab_size),
+        dim=int(need("embedding_length")),
+        moe_inter_dim=int(need("expert_feed_forward_length")),
+        n_layers=int(need("block_count")),
+        n_mtp_layers=0,  # the converter leaves the DSpark stage out
+        n_heads=int(need("attention.head_count")),
+        n_routed_experts=routed_expert_count(path, need("expert_count"), index),
+        n_shared_experts=int(kv("expert_shared_count", 1) or 1),
+        n_activated_experts=int(need("expert_used_count")),
+        score_func="sqrtsoftplus",
+        norm_topk_prob=bool(need("expert_weights_norm")),
+        route_scale=float(need("expert_weights_scale")),
+        swiglu_limit=uniform_swiglu_clamp(path, need("swiglu_clamp_exp"), need("swiglu_clamp_shexp")),
+        q_lora_rank=int(need("attention.q_lora_rank")),
+        head_dim=head_dim,
+        rope_head_dim=int(need("rope.dimension_count")),
+        norm_eps=float(need("attention.layer_norm_rms_epsilon")),
+        o_groups=int(need("attention.output_group_count")),
+        o_lora_rank=int(need("attention.output_lora_rank")),
+        window_size=int(need("attention.sliding_window")),
+        compress_ratios=need("attention.compress_ratios"),
+        kv_source_layers=need("attention.kv_source_layers"),
+        index_source_layers=need("attention.indexer.source_layers"),
+        compress_rope_theta=float(need("attention.compress_rope_freq_base")),
+        original_seq_len=int(need("rope.scaling.original_context_length")),
+        rope_theta=float(need("rope.freq_base")),
+        rope_factor=float(need("rope.scaling.factor")),
+        beta_fast=int(need("rope.scaling.yarn_beta_fast")),
+        beta_slow=int(need("rope.scaling.yarn_beta_slow")),
+        index_n_heads=int(need("attention.indexer.head_count")),
+        index_head_dim=int(need("attention.indexer.key_length")),
+        index_topk=int(need("attention.indexer.top_k")),
+        candidate_source_layer=int(kv("attention.indexer.candidate_source_layer", -1)),
+        candidate_topk_blocks=int(kv("attention.indexer.candidate_top_k_blocks", 0)),
+        candidate_block_size=int(kv("attention.indexer.candidate_block_size", 0)),
+        hc_mult=int(need("hyper_connection.count")),
+        hc_sinkhorn_iters=int(need("hyper_connection.sinkhorn_iterations")),
+        hc_eps=float(need("hyper_connection.epsilon")),
+        **engram,
+    )
 
 
-def parse_gguf_config(shim: "GgufConfigShim") -> ModelConfig:
+def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
+    from dataclasses import replace
+
     check_scales(shim.model_path)
-    a = _args(shim)
-    # Feed the family config builder a small HF-shaped object to keep its attention/KV setup canonical.
-    from types import SimpleNamespace
-    cfg = SimpleNamespace(**vars(a), max_position_embeddings=int(
-        _key(shim.metadata, shim.model_type, "context_length", 4096)
-    ))
-    # parse_config uses HF field aliases; build its result then replace family args with the GGUF values.
-    config = parse_config(cfg)
-    return replace(config, dsv41_args=a, architectures=list(shim.architectures), expert_quant="gguf")
+    index = gguf_tensor_index(shim.model_path)
+    args = _args_from_metadata(shim, index)
+    if not args.engram_layer_ids and (f"{shim.model_type}.engram.token_map" in shim.metadata or any(".engram_" in name for name in index)):
+        raise NotImplementedError(f"{shim.model_path}: Engram tensors without {shim.model_type}.ple.layers, so not llama.cpp's deepseek41 layout (converted for an earlier branch?)")
+    if args.engram_layer_ids and not legacy_engram(shim.metadata, shim.model_type):
+        _check_engram(shim, args, index)
+    # check_scales lets an NVFP4 tensor's .scale through, and wo_a multiplies without one (as llama.cpp's deepseek41 graph does)
+    if any(name.endswith(".attn_output_a.scale") for name in index):
+        raise NotImplementedError(f"{shim.model_path}: an attn_output_a with a per-tensor .scale is not served")
+    config = model_config_from_args(args, max_position=int(shim.metadata[f"{shim.model_type}.context_length"]))
+    return replace(config, expert_quant="gguf")
 
 
-def wo_a_weights(attn: str, info: GgufTensorInfo, args: DeepseekV41Args) -> Iterator[tuple[str, torch.Tensor]]:
-    """``wo_a`` as the attention module wants it: a quantized tensor stays packed, one slice of rows per output group (the module's
-    ``wo_a_groups``); anything else is dequantized to one fp16 matrix."""
-    if not is_quantized(info.ggml_type) or forced_dense(f"{attn}.wo_a_groups.0"):
-        yield f"{attn}.wo_a", _float(info).flatten(0, 1).to(torch.float16)
+def _check_engram(shim: GgufConfigShim, args: DeepseekV41Args, index: dict[str, GgufTensorInfo]) -> None:
+    """Refuse a file whose Engram hash or table this build would read differently, before any weight loads.
+
+    The bucket primes and the multipliers derive from the config as on the HF path, so they are checked against the KVs llama.cpp hashes with."""
+    path, arch = shim.model_path, shim.model_type
+    hash = _engram_hash(shim.metadata, arch, args)
+    for key, derived in (
+        ("ple.head_offsets", _table_offsets(hash).flatten().tolist()),
+        ("ple.head_vocab_sizes", hash.primes.flatten().tolist()),
+        ("ple.layer_multipliers", hash.multipliers.flatten().tolist()),
+    ):
+        if [int(v) for v in shim.metadata[f"{arch}.{key}"]] != derived:
+            raise ValueError(f"{path}: {arch}.{key} differs from the Engram hash this build derives from the config")
+    # a metadata-only GGUF (an FTW dir's source_metadata.gguf) has no tensor table to check
+    if not index:
         return
-    rows = matrix(info)
-    rows = rows.flatten(0, 1) if rows.ndim == 3 else rows
-    per_group = rows.shape[0] // args.o_groups
-    cols = args.n_heads * args.head_dim // args.o_groups
-    for g in range(args.o_groups):
-        yield from fused(f"{attn}.wo_a_groups.{g}", [info], [rows[g * per_group : (g + 1) * per_group]], cols)
+    if _TABLE not in index:
+        raise NotImplementedError(f"{path}: no {_TABLE} tensor, the Engram tables llama.cpp's converter writes")
+    # check_scales lets an NVFP4 tensor's .scale through, and the table reader would decode without it
+    if _TABLE.replace(".weight", ".scale") in index:
+        raise NotImplementedError(f"{path}: an Engram table with a per-tensor .scale is not served")
+    head_dim, rows = index[_TABLE].ne
+    if head_dim != args.engram_head_dim or rows < sum(hash.rows_per_layer):
+        raise ValueError(f"{path}: {_TABLE} is {index[_TABLE].ne}, expected {args.engram_head_dim} values wide and at least {sum(hash.rows_per_layer)} rows")
 
 
-def iter_gguf_weights(model_path: str, device: torch.device, *, include_moe_experts: bool,
-                      include_non_moe: bool, include_vision: bool = True) -> Iterator[tuple[str, torch.Tensor]]:
+def _engram_hash(metadata: dict, arch: str, args: DeepseekV41Args) -> EngramHash:
+    return EngramHash(args, metadata[f"{arch}.engram.token_map"], args.engram_compressed_vocab_size)
+
+
+def _layer_starts(hash: EngramHash) -> list[int]:
+    """Each Engram layer's first row in the one table: the layers sit back to back."""
+    return [sum(hash.rows_per_layer[:i]) for i in range(len(hash.rows_per_layer))]
+
+
+def _table_offsets(hash: EngramHash) -> torch.Tensor:
+    return hash.offsets + torch.tensor(_layer_starts(hash)).unsqueeze(1)
+
+
+# ----------------------------------------------------------------------------------------------
+# Weights
+# ----------------------------------------------------------------------------------------------
+
+
+def iter_gguf_weights(
+    model_path: str,
+    device: torch.device,
+    *,
+    include_moe_experts: bool,
+    include_non_moe: bool,
+    include_vision: bool = True,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """The dense state dict from the GGUF, in the names the HF loader yields; the routed experts load as offload banks (``freetoken.models.gguf.experts``) and the Engram table streams from disk."""
     if include_moe_experts:
-        raise ValueError("DeepSeek-V4.1 GGUF routed experts use the GGUF offload banks")
+        raise ValueError("DeepSeek-V4.1 routed experts are served from the offload cache; run with --moe-strategy offload (include_moe_experts must be False).")
     if not include_non_moe:
         return
     from freetoken.utils import cached_load_hf_config
-    cfg = parse_gguf_config(cached_load_hf_config(model_path))
-    args, idx = cfg.dsv41_args, gguf_tensor_index(model_path)
+
+    config = parse_gguf_config(cached_load_hf_config(model_path))
+    args: DeepseekV41Args = config.dsv41_args
+    index = gguf_tensor_index(model_path)
+
     def t(name: str) -> GgufTensorInfo:
-        key = name if name in idx else next((candidate for candidate in (f"{name}.weight", f"{name}.bias") if candidate in idx), name)
-        if key not in idx:
-            raise KeyError(f"{model_path}: missing tensor {key}")
-        return idx[key]
-    def bf(name): return _float(t(name)).to(torch.bfloat16)
-    yield "model.embed.weight", _float(t("token_embd")).to(torch.float16)
-    yield from fused("head", [t("output")], [matrix(t("output"))], args.dim)
-    yield "model.norm.weight", bf("output_norm")
+        # FreeToken-ROCm: the earlier converter stores exp_probs_b without a .bias suffix
+        return index[next((n for n in (name, f"{name}.weight", name.removesuffix(".bias")) if n in index), f"{name}.weight")]
+
+    def bf16(name: str) -> torch.Tensor:
+        return dequantized_tensor(t(name)).to(torch.bfloat16)
+
+    def linear(dst: str, src: str, k: int) -> Iterator[tuple[str, torch.Tensor]]:
+        info = t(src)
+        yield from fused(dst, [info], [matrix(info)], k)
+
+    yield from linear("model.embed", "token_embd", args.dim)
+    yield from linear("head", "output", args.dim)
+    yield "model.norm.weight", bf16("output_norm")
     for layer in range(args.n_layers):
-        b, dst = f"blk.{layer}", f"model.layers.{layer}"
-        yield f"{dst}.attn_norm.weight", bf(f"{b}.attn_norm")
-        yield f"{dst}.ffn_norm.weight", bf(f"{b}.ffn_norm")
+        blk, pre = f"blk.{layer}", f"model.layers.{layer}"
+        m = f"{pre}.attn"
+        role = args.roles[layer]
+        yield f"{pre}.attn_norm.weight", bf16(f"{blk}.attn_norm")
+        yield f"{pre}.ffn_norm.weight", bf16(f"{blk}.ffn_norm")
         for sub in ("attn", "ffn"):
             for part in ("fn", "base", "scale"):
-                yield f"{dst}.hc_{sub}_{part}", _float(t(f"{b}.hc_{sub}_{part}"))
-        attn = f"{dst}.attn"
-        for proj, leaf, rows in (("wq_a", "attn_q_a", args.dim), ("wq_b", "attn_q_b", args.q_lora_rank),
-                                 ("wkv", "attn_kv", args.dim), ("wo_b", "attn_output_b", args.o_groups * args.o_lora_rank)):
-            info = t(f"{b}.{leaf}")
-            yield from fused(f"{attn}.{proj}", [info], [matrix(info)], rows)
-        yield f"{attn}.q_norm.weight", bf(f"{b}.attn_q_a_norm")
-        yield f"{attn}.kv_norm.weight", bf(f"{b}.attn_kv_a_norm")
-        yield from wo_a_weights(attn, t(f"{b}.attn_output_a"), args)
-        yield f"{attn}.attn_sink", _float(t(f"{b}.attn_sinks"))
-        role = args.roles[layer]
-        if role.mode.value == "full":
+                yield f"{pre}.hc_{sub}_{part}", dequantized_tensor(t(f"{blk}.hc_{sub}_{part}"))
+
+        yield from linear(f"{m}.wq_a", f"{blk}.attn_q_a", args.dim)
+        yield f"{m}.q_norm.weight", bf16(f"{blk}.attn_q_a_norm")
+        yield from linear(f"{m}.wq_b", f"{blk}.attn_q_b", args.q_lora_rank)
+        yield from linear(f"{m}.wkv", f"{blk}.attn_kv", args.dim)
+        yield f"{m}.kv_norm.weight", bf16(f"{blk}.attn_kv_a_norm")
+        # wo_a is not a Linear: a quantized one stays packed for the layer's ggml mul_mat, a float one feeds the bf16 einsum
+        wo_a = t(f"{blk}.attn_output_a")
+        yield f"{m}.wo_a", packed_rows(wo_a) if is_quantized(wo_a.ggml_type) else bf16(f"{blk}.attn_output_a")
+        yield from linear(f"{m}.wo_b", f"{blk}.attn_output_b", args.o_groups * args.o_lora_rank)
+        yield f"{m}.attn_sink", dequantized_tensor(t(f"{blk}.attn_sinks"))
+        if role.mode is Mode.FULL:
+            c = f"{blk}.attn_compressor"
+            yield f"{m}.compressor.norm.weight", bf16(f"{c}_norm")
             if role.ratio > 1:
-                for leaf, dest in (("attn_compressor_kv", "wkv"), ("attn_compressor_gate", "wgate")):
-                    yield f"{attn}.compressor.{dest}", bf(f"{b}.{leaf}")
+                # plain fp32 parameters behind a softmax pooling, not the quant method
+                yield f"{m}.compressor.wkv", dequantized_tensor(t(f"{c}_kv"))
+                yield f"{m}.compressor.wgate", dequantized_tensor(t(f"{c}_gate"))
             else:
-                yield f"{attn}.compressor.wkv.weight", bf(f"{b}.attn_compressor_kv")
-            yield f"{attn}.compressor.norm.weight", bf(f"{b}.attn_compressor_norm")
-            info = t(f"{b}.indexer.attn_k")
-            yield from fused(f"{attn}.indexer.wk", [info], [matrix(info)], args.head_dim)
-            yield f"{attn}.indexer.k_norm.weight", bf(f"{b}.indexer.k_norm")
+                yield from linear(f"{m}.compressor.wkv", f"{c}_kv", args.dim)
+            yield from linear(f"{m}.indexer.wk", f"{blk}.indexer.attn_k", args.head_dim)
+            yield f"{m}.indexer.k_norm.weight", bf16(f"{blk}.indexer.k_norm")
         if role.has_indexer:
-            for proj, leaf, rows in (("wq_b", "indexer.attn_q_b", args.q_lora_rank), ("weights_proj", "indexer.proj", args.dim)):
-                info = t(f"{b}.{leaf}")
-                yield from fused(f"{attn}.indexer.{proj}", [info], [matrix(info)], rows)
-        gate = f"{dst}.ffn.gate"
-        yield f"{gate}.weight", bf(f"{b}.ffn_gate_inp")
-        yield f"{gate}.bias", _float(t(f"{b}.exp_probs_b"))
-        for proj, leaf, rows in (("w1", "ffn_gate_shexp", args.dim), ("w3", "ffn_up_shexp", args.dim), ("w2", "ffn_down_shexp", args.moe_inter_dim)):
-            info = t(f"{b}.{leaf}")
-            yield from fused(f"{dst}.ffn.shared_experts.{proj}", [info], [matrix(info)], rows)
+            yield from linear(f"{m}.indexer.wq_b", f"{blk}.indexer.attn_q_b", args.q_lora_rank)
+            yield from linear(f"{m}.indexer.weights_proj", f"{blk}.indexer.proj", args.dim)
+
+        g = f"{pre}.ffn.gate"
+        yield f"{g}.weight", bf16(f"{blk}.ffn_gate_inp")
+        yield f"{g}.bias", dequantized_tensor(t(f"{blk}.exp_probs_b.bias"))
+        yield from linear(f"{pre}.ffn.shared_experts.w1", f"{blk}.ffn_gate_shexp", args.dim)
+        yield from linear(f"{pre}.ffn.shared_experts.w3", f"{blk}.ffn_up_shexp", args.dim)
+        yield from linear(f"{pre}.ffn.shared_experts.w2", f"{blk}.ffn_down_shexp", args.moe_inter_dim)
         if layer in args.engram_layer_ids:
-            e = f"{dst}.engram"
-            newer = f"{b}.engram_kv.weight" in idx  # newer GGUFs: engram_kv, and engram_gate = q_weight * k_weight
-            info = t(f"{b}.engram_kv" if newer else f"{b}.engram_wkv")
-            yield from fused(f"{e}.wkv", [info], [matrix(info)], args.dim * (args.hc_mult + 1))
-            if newer:
-                gate = _float(t(f"{b}.engram_gate"))
-                yield f"{e}.q_weight", gate
-                yield f"{e}.k_weight", torch.ones_like(gate)  # the two are only ever used as a product
-            else:
-                yield f"{e}.q_weight", _float(t(f"{b}.engram_q"))
-                yield f"{e}.k_weight", _float(t(f"{b}.engram_k"))
+            e = f"{pre}.engram"
+            if f"{blk}.engram_kv.weight" not in index:  # FreeToken-ROCm: the earlier converter's separate wkv, q and k
+                yield from linear(f"{e}.wkv", f"{blk}.engram_wkv", args.engram_hash_cols * args.engram_head_dim)
+                yield f"{e}.q_weight", dequantized_tensor(t(f"{blk}.engram_q")).float()
+                yield f"{e}.k_weight", dequantized_tensor(t(f"{blk}.engram_k")).float()
+                continue
+            yield from linear(f"{e}.wkv", f"{blk}.engram_kv", args.engram_hash_cols * args.engram_head_dim)
+            # the file holds the product q_weight * k_weight; the layer multiplies them back
+            gate = dequantized_tensor(t(f"{blk}.engram_gate")).float()
+            yield f"{e}.q_weight", gate
+            yield f"{e}.k_weight", torch.ones_like(gate)
 
 
-__all__ = ["iter_gguf_weights", "parse_gguf_config", "to_gguf"]
+# ----------------------------------------------------------------------------------------------
+# Engram
+# ----------------------------------------------------------------------------------------------
+
+
+def gguf_engram_tables(model_path: str, args: DeepseekV41Args) -> tuple[EngramHash, list[EngramRowSource]]:
+    """The hash from the file's token map and one row source per Engram layer: each is a slice of the single ``per_layer_token_embd`` tensor.
+
+    ``args`` comes from ``parse_gguf_config``, which has checked the hash constants and the table against the file."""
+    from freetoken.models.gguf.reader import load_gguf_metadata
+
+    md = load_gguf_metadata(model_path)
+    hash = _engram_hash(md, md["general.architecture"], args)
+    info = gguf_tensor_index(model_path)[_TABLE]
+    nbytes = row_bytes(info.ggml_type, args.engram_head_dim)
+    return hash, [
+        EngramRowSource(info.path, info.offset + start * nbytes, layer_rows, args.engram_head_dim, None, info.ggml_type, nbytes)
+        for start, layer_rows in zip(_layer_starts(hash), hash.rows_per_layer)
+    ]
+
+
+__all__ = ["gguf_engram_tables", "iter_gguf_weights", "legacy_engram", "parse_gguf_config", "to_gguf"]

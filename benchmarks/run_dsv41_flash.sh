@@ -9,7 +9,8 @@ export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
 export FT_ROUTE_BIAS=${BIAS:-0.3} FT_ROUTE_BIAS_HOST=${BIAS_HOST:-0.3}
 export FREETOKEN_DISK_TIER_GRAPH=${GRAPH:-1}
 # fewer kernels per graph step: each costs about 4 us of dispatch gap (+17% tok/s over no fusion measured, QA 24/24)
-export FT_FUSE_ROUTER_BIAS=${FUSE:-1} FT_FUSE_SHARED_Q8=${FUSE:-1} FT_FUSE_WO_A=${FUSE:-1}
+# (wo_a always runs its eight output groups as one batched ggml mul_mat at decode sizes)
+export FT_FUSE_ROUTER_BIAS=${FUSE:-1} FT_FUSE_SHARED_Q8=${FUSE:-1}
 export FT_FUSE_NORM_CAST=${FUSE:-1} FT_FUSE_TQ_PACK=${FUSE:-1} FT_FUSE_TQ_ROTATE=${FUSE:-1} FT_FUSE_INDEXER_ROWS=${FUSE:-1}
 # the unquantized linears (indexer, compressor) as the small-row Triton GEMV instead of hipBLASLt: 2.3 -> 1.5 ms of GPU work a step
 export FREETOKEN_SMALL_GEMV=${SMALL_GEMV:-1}

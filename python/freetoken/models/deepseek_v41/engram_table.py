@@ -34,7 +34,7 @@ from typing import Sequence
 import torch
 from freetoken.core import Batch, VerifyRow
 from freetoken.kernel.pinned import alloc_pinned_tensor
-from freetoken.kvcache.dsv4.v41_row_format import FP8_E8M0_B32
+from freetoken.kvcache.dsv4.row_format import FP8_E8M0_B32
 from freetoken.utils import init_logger
 
 from .engram import EngramHash
@@ -69,14 +69,15 @@ def _tensor_extent(folder: str, name: str) -> _TensorExtent:
 
 @dataclass(frozen=True)
 class EngramRowSource:
-    """The fp8 table tensor in its shard (one extent) and its host-resident scales."""
+    """One layer's table in one file extent: fp8 rows with host-resident scales, or a GGUF's rows of ``ggml_type``."""
 
     path: str
     base: int
     num_rows: int
     head_dim: int
-    scales: torch.Tensor | None  # [num_rows, head_dim // 32] uint8 (e8m0 codes), CPU
+    scales: torch.Tensor | None  # [num_rows, head_dim // 32] uint8 (e8m0 codes), CPU; None for a GGUF table
     ggml_type: int | None = None
+    row_bytes: int = 0  # a GGUF row's bytes on disk
 
 
 def engram_row_source(folder: str, layer_id: int) -> EngramRowSource:
@@ -128,7 +129,8 @@ def engram_row_source(folder: str, layer_id: int) -> EngramRowSource:
             k = order.index(layer_id)
             base += int(primes[:k].sum()) * row_bytes(int(table.tensor_type), int(width))
             num_rows = int(primes[k].sum())
-        return EngramRowSource(path, base, num_rows, int(width), None, int(table.tensor_type))
+        ggml_type = int(table.tensor_type)
+        return EngramRowSource(path, base, num_rows, int(width), None, ggml_type, row_bytes(ggml_type, int(width)))
 
     from safetensors import safe_open
 
@@ -157,19 +159,15 @@ class EngramDiskTable:
         self.head_dim = source.head_dim
         self.n_cols = n_cols
         self.num_rows = source.num_rows
-        if source.ggml_type is None:
-            self.row_bytes = FP8_E8M0_B32.row_bytes(source.head_dim)  # values | scales
-        else:
-            from freetoken.layers.quantization.ggml_types import row_bytes
-
-            self.row_bytes = row_bytes(source.ggml_type, source.head_dim)
-        self.scales = source.scales
         self.ggml_type = source.ggml_type
+        # staged rows: values | scales for fp8, the file's bytes for a GGUF
+        self.row_bytes = FP8_E8M0_B32.row_bytes(source.head_dim) if source.ggml_type is None else source.row_bytes
+        self.scales = source.scales
         self.device = device
+        stored = source.head_dim if source.ggml_type is None else source.row_bytes
         self.store = RowStore(
             paths=[source.path], extent_file=[0], extent_base=[source.base], rows_per_extent=source.num_rows,
-            row_bytes=self.row_bytes if source.ggml_type is not None else source.head_dim,
-            row_stride=self.row_bytes if source.ggml_type is not None else source.head_dim, use_io_uring=use_io_uring,
+            row_bytes=stored, row_stride=stored, use_io_uring=use_io_uring,
         )
         # the graph staging is allocated up front (pinned alloc inside capture is illegal) and
         # outlives any one capture so a re-capture keeps the same pointers; the eager staging
@@ -227,8 +225,10 @@ class EngramDiskTable:
 
     # ----- device (EngramTable protocol) -----
     def lookup(self, num_tokens: int) -> torch.Tensor:
+        from freetoken.kernel import ggml
         from freetoken.kernel.row_store import wait_reset
         from freetoken.kernel.triton.dsv4.pack import unpack_rows
+        from freetoken.layers.quantization.ggml_types import float_dtype
 
         stream = torch.cuda.current_stream(self.device)
         capturing = torch.cuda.is_current_stream_capturing()
@@ -240,14 +240,14 @@ class EngramDiskTable:
         dev[:nbytes].copy_(pinned[:nbytes], non_blocking=True)
         if not capturing:
             self._eager_read[self._eager_slot].record(stream)
-        if self.ggml_type is not None:
-            from freetoken.kernel import ggml
-
-            packed = dev[:nbytes].view(n, self.row_bytes)
-            values = ggml.get_rows(packed, self.ggml_type, self.head_dim,
-                                   torch.arange(n, dtype=torch.int32, device=self.device), torch.bfloat16)
+        rows = dev[:nbytes].view(n, self.row_bytes)
+        if self.ggml_type is None:
+            values = unpack_rows(rows, FP8_E8M0_B32, self.head_dim)
+        elif (dtype := float_dtype(self.ggml_type)) is not None:
+            # copy=True: bf16 rows must not alias the staging buffer the next copy overwrites
+            values = rows.view(dtype).to(torch.bfloat16, copy=True)
         else:
-            values = unpack_rows(dev[:nbytes].view(n, self.row_bytes), FP8_E8M0_B32, self.head_dim)
+            values = ggml.dequantize(rows, self.ggml_type, self.head_dim)
         return values.view(num_tokens, self.n_cols * self.head_dim)
 
 
