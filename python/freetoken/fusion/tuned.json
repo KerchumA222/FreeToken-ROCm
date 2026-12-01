@@ -3133,6 +3133,17 @@
   "library_us": 57.44,
   "us": 126.71
  },
+ "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x1024x128x1x2xfloat16|1": {
+  "default_us": 769.87,
+  "params": {
+   "block_h": 16,
+   "block_t": 16,
+   "splits": 32,
+   "stages": 1,
+   "warps": 8
+  },
+  "us": 260.49
+ },
  "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x1024x128x5x5xfloat16|1": {
   "default_us": 209.31,
   "params": {
@@ -3143,6 +3154,17 @@
    "warps": 8
   },
   "us": 159.58
+ },
+ "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x128x128x1x2xfloat16|1": {
+  "default_us": 275.79,
+  "params": {
+   "block_h": 16,
+   "block_t": 16,
+   "splits": 8,
+   "stages": 1,
+   "warps": 8
+  },
+  "us": 63.33
  },
  "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x128x128x5x5xfloat16|1": {
   "default_us": 63.23,
@@ -3155,6 +3177,17 @@
   },
   "us": 47.01
  },
+ "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x256x128x1x2xfloat16|1": {
+  "default_us": 322.3,
+  "params": {
+   "block_h": 16,
+   "block_t": 16,
+   "splits": 8,
+   "stages": 1,
+   "warps": 8
+  },
+  "us": 99.99
+ },
  "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x256x128x5x5xfloat16|1": {
   "default_us": 83.74,
   "params": {
@@ -3165,6 +3198,17 @@
    "warps": 8
   },
   "us": 65.12
+ },
+ "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x512x128x1x2xfloat16|1": {
+  "default_us": 502.26,
+  "params": {
+   "block_h": 16,
+   "block_t": 16,
+   "splits": 16,
+   "stages": 1,
+   "warps": 8
+  },
+  "us": 159.44
  },
  "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x512x128x5x5xfloat16|1": {
   "default_us": 123.95,

@@ -376,28 +376,33 @@ def library_qsa_attend(rows, hq=24, kvh=2, d=256, page=64, topk=2051, context=32
     return attend.attend_tunable(), attend.attend_shape(q, k, indices, True), run, space, attend.attend_default(rows, hq, kvh)
 
 
-def library_dsv41_attend(rows, h=64, d=512, window=128, cmp=512, layers=8):
+def library_dsv41_attend(rows, h=64, d=512, window=128, cmp=512, layers=8, model_format=False):
     """DeepSeek V4.1's decode sparse attention at the model's shape: 64 heads over a 512-wide TurboQuant latent, 128 window rows
     and 512 compressed rows a query. One launch per layer on its own pools, so the rows are cold as in a decode step. The
-    rotations around it are held at their built-in settings (``dsv41_rotate`` tunes those)."""
+    rotations around it are held at their built-in settings (``dsv41_rotate`` tunes those). ``model_format``: the model's own
+    rows instead (fp8 window, fp4 compressed; ``--kv-cache-dtype model``)."""
     from freetoken.kernel.triton.dsv41 import sparse_attn as sa
-    from freetoken.kernel.triton.dsv4.pack import pack_turboquant_rows
+    from freetoken.kernel.triton.dsv4.pack import pack_rows, pack_turboquant_rows
     from freetoken.kernel.triton.turboquant import gaussian_centroids, hadamard_rotation
-    from freetoken.kvcache.dsv4.row_format import TURBOQUANT_4BIT_NC as FMT
+    from freetoken.kvcache.dsv4.row_format import FP4_E4M3_B16, FP8_E8M0_B32, TURBOQUANT_4BIT_NC
 
     assert rows == 1, "the split decode kernel serves one query row"
+    fmts = (FP8_E8M0_B32, FP4_E4M3_B16) if model_format else (TURBOQUANT_4BIT_NC, TURBOQUANT_4BIT_NC)
     rotation = hadamard_rotation(d, torch.device("cuda"))
     centers, mids = gaussian_centroids(d)
     centers, mids = centers.cuda().contiguous(), mids.cuda().contiguous()
     pools, idx = [], []
     for _ in range(layers):
         pair = []
-        for n in (2048, 20000):
-            pool = torch.zeros(n, d // 2 + 2, dtype=torch.uint8, device="cuda")
+        for n, fmt in zip((2048, 20000), fmts):
+            pool = torch.zeros(n, fmt.row_bytes(d), dtype=torch.uint8, device="cuda")
             for lo in range(0, n, 4096):
                 hi = min(n, lo + 4096)
-                pack_turboquant_rows(rand(hi - lo, d, dtype=torch.float16), pool, torch.arange(lo, hi, device="cuda", dtype=torch.int32),
-                                     rotation, mids)
+                ids = torch.arange(lo, hi, device="cuda", dtype=torch.int32)
+                if model_format:
+                    pack_rows(rand(hi - lo, d, dtype=torch.float16), fmt, pool, ids)
+                else:
+                    pack_turboquant_rows(rand(hi - lo, d, dtype=torch.float16), pool, ids, rotation, mids)
             pair.append(pool)
         pools.append(pair)
         idx.append(torch.cat([torch.randint(0, 2048, (1, 1, window), device="cuda", dtype=torch.int32),
@@ -408,13 +413,14 @@ def library_dsv41_attend(rows, h=64, d=512, window=128, cmp=512, layers=8):
 
     def run(params):
         with _rotations_at_default(sa):
-            return torch.stack([sa.sparse_attn_packed(q[i], pools[i][0], FMT, pools[i][1], FMT, sink, idx[i], window, d ** -0.5,
-                                                      cmp_counts=counts, turboquant_rotation=rotation,
-                                                      turboquant_centroids=centers, tuning=params) for i in range(layers)])
+            return torch.stack([sa.sparse_attn_packed(q[i], pools[i][0], fmts[0], pools[i][1], fmts[1], sink, idx[i], window, d ** -0.5,
+                                                      cmp_counts=counts, turboquant_rotation=None if model_format else rotation,
+                                                      turboquant_centroids=None if model_format else centers, tuning=params)
+                                for i in range(layers)])
 
     start = sa.attend_default(sa.split_count(1, 1, h, window + cmp, q.device))
     space = {"stages": [1, 2, 3], "splits": [2, 4, 8, 16, 32], "warps": [2, 4, 8], "block_t": [16, 32], "block_h": [16, 32]}
-    return sa.attend_tunable(), sa.attend_shape(q[0], window + cmp, window, FMT, FMT), run, space, start, layers
+    return sa.attend_tunable(), sa.attend_shape(q[0], window + cmp, window, *fmts), run, space, start, layers
 
 
 class _rotations_at_default:
@@ -476,6 +482,8 @@ LIBRARY = {"qsa_attend": library_qsa_attend, "small_gemv": library_small_gemv, "
 # DeepSeek's attention is keyed by its candidate width in powers of two (it grows with the context): one case per bucket, 128 window
 # rows plus compressed ones
 LIBRARY.update({f"dsv41_attend_{w}": (lambda rows, w=w: library_dsv41_attend(rows, cmp=w - 128)) for w in (128, 256, 512, 1024)})
+LIBRARY.update({f"dsv41_attend_model_{w}": (lambda rows, w=w: library_dsv41_attend(rows, cmp=w - 128, model_format=True))
+               for w in (128, 256, 512, 1024)})
 
 
 def tune_library(name, rows, save, board, build=None) -> None:
