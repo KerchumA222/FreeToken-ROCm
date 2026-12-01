@@ -45,3 +45,11 @@ the cost, as on 2026-11-03; the KV format does not move it.
 - Count the DSpark packed-expert cache (`FT_DRAFT_PACKED_CACHE_GIB`, 1 GiB) when sizing the target's expert cache; today a
   DSpark server needs a lower `--memory-ratio` by hand.
 - The n-gram drafter (+17% on copy-heavy code prompts, opt-in) and DSpark's confidence gate are on `glm53-flash-coder` only.
+
+## DSpark's confidence head (ported from `glm53-flash-coder`, measured there 2026-11-04)
+
+The sidecar's `conf_proj` scores each draft position from the pre-norm block output and the Markov embedding of the token
+before it; with `FREETOKEN_SPEC_DRAFT_MIN_P` set the drafter cuts the block at the first draft below the threshold (still
+verifying that one). It is informative (draft 1 accepted 76% of the time above 0.9 confidence, 17-24% below), but cutting
+lowers tokens per step about as fast as it saves verify rows: no threshold beat eager plain decode then. Off unless the
+variable is set.

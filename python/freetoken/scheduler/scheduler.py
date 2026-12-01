@@ -487,7 +487,7 @@ class Scheduler(SchedulerIOMixin):
                             req.pending_conf = float(output.draft_conf_cpu[i])
                     dflash_drafts = getattr(output, "dflash_drafts_cpu", None)
                     if dflash_drafts is not None:
-                        req.pending_drafts = [int(t) for t in dflash_drafts[i].tolist()]
+                        req.pending_drafts = [t for t in dflash_drafts[i].tolist() if t >= 0]
                         req.pending_draft = req.pending_drafts[0]
 
                     # NOTE: overlap scheduling may make the request freed twice, skip second free
@@ -644,7 +644,7 @@ class Scheduler(SchedulerIOMixin):
                     targets[m - 1],
                     int(batch.positions[(m - 1) * B + i]) + 1,
                 )
-            req.pending_drafts = [int(token) for token in block.tolist()]
+            req.pending_drafts = [int(token) for token in block.tolist() if token >= 0]  # a DSpark block can end early (NO_DRAFT)
             req.pending_draft = req.pending_drafts[0]
             req.pending_slot = 0
         else:
