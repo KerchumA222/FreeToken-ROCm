@@ -126,7 +126,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         return pool
     if getattr(model_config, "dsv41_args", None) is not None:
         from .dsv4.v41_cost_model import _dsv41_pool_sizes
-        from .dsv4.v41_pool import DSV41PagedKVCache
+        from .dsv4.v41_pool import DSV41PagedKVCache, scratch_rows
 
         # Same route as DSV4: the generic CacheManager over the shared page table; the pool is the
         # swa_pool plug-in (window tier + per-source packed main / index pools + state rings).
@@ -135,7 +135,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
             args=model_config.dsv41_args,
             device=device,
             dtype=dtype,
-            n_scratch=config.max_running_req + 1,
+            n_scratch=scratch_rows(config),
             kv_cache_dtype=kv_cache_dtype,
         )
         pool._init_paged_state(config.max_running_req, config.cache_type != "naive")

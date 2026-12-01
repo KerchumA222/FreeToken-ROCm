@@ -44,6 +44,11 @@ from .window_tier import CompressStateRing, WindowTierPagedPool
 logger = init_logger(__name__)
 
 
+def scratch_rows(config) -> int:
+    """Scratch sink rows per compressed pool: a decode batch writes one per row, and a verify puts ``k + 1`` rows of each request in its batch; one more serves the dummy request."""
+    return config.max_running_req * getattr(config, "verify_rows_per_req", 1) + 1
+
+
 class DSV41PagedKVCache(WindowTierPagedPool):
     kv_format = NVFP4_DS_MLA
     kv_formats = frozenset({kv_format.name})
@@ -170,7 +175,7 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         P = args.window_size
         per_page, fixed, min_reserve = dsv41_auto_cost_model(
             args, _dsv41_swa_ratio(config), _dsv41_window_floor_pages(config, args), P,
-            n_scratch=config.max_running_req + 1, kv_cache_dtype=getattr(config, "kv_cache_dtype", "model"),
+            n_scratch=scratch_rows(config), kv_cache_dtype=getattr(config, "kv_cache_dtype", "model"),
         )
         return per_page, fixed, config.page_size, min_reserve
 
@@ -192,7 +197,7 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         if num_pages is None:
             sizes = dsv41_solve_num_pages(
                 available_memory, args, _dsv41_swa_ratio(config), _dsv41_window_floor_pages(config, args), P,
-                n_scratch=config.max_running_req + 1, kv_cache_dtype=getattr(config, "kv_cache_dtype", "model"),
+                n_scratch=scratch_rows(config), kv_cache_dtype=getattr(config, "kv_cache_dtype", "model"),
             )
             num_pages = sizes.full_token // P - 1  # one physical page is the dummy
         else:
@@ -204,7 +209,7 @@ class DSV41PagedKVCache(WindowTierPagedPool):
                 )
             sizes = _dsv41_pool_sizes(config, num_pages + 1)
         assert num_pages > 1, "Not enough memory for KV cache, try reducing --num-pages"
-        real = dsv41_pool_bytes(sizes, args, config.max_running_req + 1, getattr(config, "kv_cache_dtype", "model"))
+        real = dsv41_pool_bytes(sizes, args, scratch_rows(config), getattr(config, "kv_cache_dtype", "model"))
         logger.info(
             f"Allocating {num_pages * P} tokens for DSV41 KV cache ({sizes.n_win_pages} window pages), total = {mem_GB(real)}"
         )
@@ -251,7 +256,7 @@ class DSV41PagedKVCache(WindowTierPagedPool):
             kv_sizes = self.sizes
         budget = net_cache_budget_bytes(config.memory_ratio, baseline_free, weights_bytes, 0)
         need = target_moe * per_expert_bytes + dsv41_pool_bytes(
-            kv_sizes, self.args, config.max_running_req + 1, self.kv_cache_dtype
+            kv_sizes, self.args, scratch_rows(config), self.kv_cache_dtype
         )
         if need > budget:
             kv_part = f"kv={num_pages} P-pages" if num_pages is not None else "kv=current pool"

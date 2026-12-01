@@ -294,6 +294,15 @@ class EngineConfig:
         return self.speculative_num_steps + 1 if self.uses_spec_runner else 1
 
     @property
+    def verify_rows_per_req(self) -> int:
+        """Rows one request takes in a decode forward: the in-tree drafters verify an anchor plus their drafts in one batch, which ``decode_rows_per_req`` does not count."""
+        if self.speculative_algorithm is None:
+            return 1
+        if self.uses_spec_runner:
+            return self.decode_rows_per_req
+        return int(self.speculative_num_draft_tokens) + 1
+
+    @property
     def uses_spec_runner(self) -> bool:
         """Speculation through freetoken.spec's SpecRunner; the in-tree MTP / DFlash2 / DSpark drafters verify on their own."""
         if self.speculative_algorithm in ("dflash2", "dspark"):
