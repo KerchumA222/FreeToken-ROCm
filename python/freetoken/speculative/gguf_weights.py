@@ -47,6 +47,38 @@ class GGUFDraftWeights:
         self.expert_cache: OrderedDict[tuple[str, int], torch.Tensor] = OrderedDict()
         self.expert_cache_bytes = 0
         self.expert_cache_limit = int(float(os.environ.get("FT_DRAFT_EXPERT_CACHE_GIB", "8")) * 2**30)
+        # packed MXFP4 expert matrices resident on a GPU draft, least recently used first (FT_DRAFT_PACKED_CACHE_GIB bounds it, VRAM)
+        self.packed_cache: OrderedDict[tuple[str, int], torch.Tensor] = OrderedDict()
+        self.packed_cache_bytes = 0
+        self.packed_cache_limit = int(float(os.environ.get("FT_DRAFT_PACKED_CACHE_GIB", "1")) * 2**30)
+        self.packed_hits = self.packed_misses = 0
+
+    def packed_expert(self, name: str, expert: int) -> torch.Tensor | None:
+        """Expert ``expert`` of an MXFP4 stack as packed bytes ``[rows, row_bytes]`` on the GPU, for the in-kernel dequantizing GEMV; ``None`` when the
+        stack is another type or the draft runs on the CPU."""
+        info = self.index[name]
+        if self.device.type != "cuda" or int(info.ggml_type) != _MXFP4 or os.environ.get("FT_DRAFT_PACKED_OFF"):
+            return None
+        key = (name, expert)
+        hit = self.packed_cache.get(key)
+        if hit is not None:
+            self.packed_cache.move_to_end(key)
+            self.packed_hits += 1
+            return hit
+        self.packed_misses += 1
+        shape = tuple(reversed(info.ne))
+        if len(shape) != 3 or not 0 <= expert < shape[0]:
+            raise ValueError(f"{name}: expert {expert} is outside shape {shape}")
+        size = info.nbytes // shape[0]
+        raw = np.ascontiguousarray(info.data()[expert * size : (expert + 1) * size])
+        packed = torch.from_numpy(raw).to(self.device).reshape(shape[1], -1)
+        if packed.nbytes <= self.packed_cache_limit:
+            self.packed_cache[key] = packed
+            self.packed_cache_bytes += packed.nbytes
+            while self.packed_cache_bytes > self.packed_cache_limit:
+                _, old = self.packed_cache.popitem(last=False)
+                self.packed_cache_bytes -= old.nbytes
+        return packed
 
     def get(self, name: str, expert: int | None = None) -> torch.Tensor:
         if expert is None and name in self.dense:

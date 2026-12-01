@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
+
+from freetoken.kernel.triton.mxfp4_gemv import MXFP4_GEMV_MAX_M, mxfp4_gemv
 
 
 def _rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -11,8 +15,18 @@ def _rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight.float()
 
 
-def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+_FP32_LINEAR = bool(os.environ.get("FT_DSPARK_FP32_LINEAR"))
+
+
+def _linear_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return F.linear(x.float(), weight.float())
+
+
+def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if weight.is_cuda and not _FP32_LINEAR and weight.dtype in (torch.float16, torch.bfloat16):
+        # the weight is already half on a GPU draft: converting it to fp32 per call copies hundreds of MB; accumulation stays fp32 in the GEMM
+        return F.linear(x.to(weight.dtype), weight).float()
+    return _linear_fp32(x, weight)
 
 
 def _rope(x: torch.Tensor, positions: torch.Tensor, theta: float, inverse: bool = False) -> torch.Tensor:
@@ -57,14 +71,14 @@ class DSpark:
         return _fp8_round(torch.cat((kv[..., :-rd], _rope(kv[..., -rd:], positions, self.args.rope_theta)), dim=-1))
 
     def context(self, taps: torch.Tensor, positions: torch.Tensor) -> list[torch.Tensor]:
-        x = _rms(_linear(taps.flatten(1), self._w("fc.weight")), self._w("enc.output_norm.weight"), self.args.norm_eps)
+        x = _rms(_linear_fp32(taps.flatten(1), self._w("fc.weight")), self._w("enc.output_norm.weight"), self.args.norm_eps)
         return [self._kv(i, x, positions) for i in range(self.num_blocks)]
 
     def _mix(self, x: torch.Tensor, block: int, kind: str):
         p = f"blk.{block}.hc_{kind}_"
         hc = self.args.hc_mult
         flat = x.flatten(1).float()
-        mixed = _linear(flat, self._w(p + "fn.weight")) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.args.norm_eps)
+        mixed = _linear_fp32(flat, self._w(p + "fn.weight")) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.args.norm_eps)
         scale, base = self._w(p + "scale.weight"), self._w(p + "base.weight")
         pre = torch.sigmoid(mixed[:, :hc] * scale[0] + base[:hc]) + self.args.hc_eps
         post = 2 * torch.sigmoid(mixed[:, hc:2 * hc] * scale[1] + base[hc:2 * hc])
@@ -107,9 +121,14 @@ class DSpark:
         for expert in torch.unique(ids).tolist():
             rows, slots = torch.where(ids == expert)
             v = x[rows]
-            gate = self.weights.get(p + "ffn_gate_exps.weight", expert)
-            up = self.weights.get(p + "ffn_up_exps.weight", expert)
-            down = self.weights.get(p + "ffn_down_exps.weight", expert)
+            names = [p + f"ffn_{kind}_exps.weight" for kind in ("gate", "up", "down")]
+            packed = [self.weights.packed_expert(n, expert) for n in names] if hasattr(self.weights, "packed_expert") else [None] * 3
+            if packed[0] is not None and len(rows) <= MXFP4_GEMV_MAX_M:
+                v = v.float().contiguous()
+                h = F.silu(mxfp4_gemv(v, packed[0]).clamp(max=a.swiglu_limit)) * mxfp4_gemv(v, packed[1]).clamp(-a.swiglu_limit, a.swiglu_limit)
+                result.index_add_(0, rows, mxfp4_gemv((h * weights[rows, slots, None]).contiguous(), packed[2]))
+                continue
+            gate, up, down = (self.weights.get(n, expert) for n in names)
             h = F.silu(_linear(v, gate).clamp(max=a.swiglu_limit)) * _linear(v, up).clamp(-a.swiglu_limit, a.swiglu_limit)
             result.index_add_(0, rows, _linear(h * weights[rows, slots, None], down))
         gate = _linear(x, self._w(p + "ffn_gate_shexp.weight")).clamp(max=a.swiglu_limit)
