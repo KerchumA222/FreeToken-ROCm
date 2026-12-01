@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 
-from freetoken.models.deepseek_v41.dspark import DSpark, _rms
+from freetoken.models.deepseek_v41.dspark import DSpark, _linear_fp32, _rms
 from freetoken.models.gguf.reader import load_gguf_metadata
 from freetoken.speculative.dflash2 import DFlash2Drafter
 from freetoken.speculative.gguf_weights import GGUFDraftWeights, limit_draft_threads
@@ -75,7 +74,7 @@ class DSparkDrafter(DFlash2Drafter):
         chosen = []
         previous = anchor
         for row in logits:
-            bias = F.linear(markov_embed[previous].float(), markov_head.float())
+            bias = _linear_fp32(markov_embed[previous], markov_head)  # in slices: the whole head in fp32 is 128 MB a draft
             previous = int((row + bias).argmax())
             chosen.append(previous)
         return torch.tensor(chosen, dtype=torch.int32, device=self.device)

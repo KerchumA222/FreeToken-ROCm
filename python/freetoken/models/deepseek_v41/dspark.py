@@ -18,8 +18,16 @@ def _rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
 _FP32_LINEAR = bool(os.environ.get("FT_DSPARK_FP32_LINEAR"))
 
 
+_FP32_SLICE_ELEMS = 1 << 24  # FreeToken-ROCm: at most 64 MB of a weight in fp32 at once
+
+
 def _linear_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return F.linear(x.float(), weight.float())
+    if weight.dtype == torch.float32 or weight.numel() <= _FP32_SLICE_ELEMS:
+        return F.linear(x.float(), weight.float())
+    # a half weight in fp32 whole is hundreds of MB (fc: 300 MB a call), more than a full GPU has spare; by output rows, same result
+    x = x.float()
+    step = max(1, _FP32_SLICE_ELEMS // weight.shape[1])
+    return torch.cat([F.linear(x, weight[lo:lo + step].float()) for lo in range(0, weight.shape[0], step)], dim=-1)
 
 
 def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -107,7 +115,9 @@ class DSpark:
         out = torch.cat((out[..., :-rd], _rope(out[..., -rd:], positions, a.rope_theta, inverse=True)), -1)
         out = _fp8_round(out.reshape(x.shape[0], a.o_groups, -1))
         w = self._w(p + "attn_output_a.weight").reshape(a.o_groups, -1, out.shape[-1])
-        out = torch.einsum("tgd,grd->tgr", out.float(), w.float()).flatten(1)
+        # FreeToken-ROCm: a group at a time, so only one group's weight is in fp32 at once (the whole one is 128 MB a call)
+        out = out.float()
+        out = torch.cat([out[:, g] @ w[g].float().T for g in range(a.o_groups)], dim=-1)
         return _linear(out, self._w(p + "attn_output_b.weight"))
 
     def _moe(self, block: int, x: torch.Tensor) -> torch.Tensor:
