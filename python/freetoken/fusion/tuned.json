@@ -3133,8 +3133,8 @@
   "library_us": 57.44,
   "us": 126.71
  },
- "gfx1030|lib:dsv41_attend:79b2c5ad254d:64x512x1024x128x4x4xfloat16|1": {
-  "default_us": 212.77,
+ "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x1024x128x5x5xfloat16|1": {
+  "default_us": 209.31,
   "params": {
    "block_h": 16,
    "block_t": 16,
@@ -3142,10 +3142,10 @@
    "stages": 1,
    "warps": 8
   },
-  "us": 163.62
+  "us": 159.58
  },
- "gfx1030|lib:dsv41_attend:79b2c5ad254d:64x512x128x128x4x4xfloat16|1": {
-  "default_us": 66.57,
+ "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x128x128x5x5xfloat16|1": {
+  "default_us": 63.23,
   "params": {
    "block_h": 16,
    "block_t": 16,
@@ -3153,10 +3153,10 @@
    "stages": 1,
    "warps": 8
   },
-  "us": 49.95
+  "us": 47.01
  },
- "gfx1030|lib:dsv41_attend:79b2c5ad254d:64x512x256x128x4x4xfloat16|1": {
-  "default_us": 87.01,
+ "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x256x128x5x5xfloat16|1": {
+  "default_us": 83.74,
   "params": {
    "block_h": 16,
    "block_t": 16,
@@ -3164,10 +3164,10 @@
    "stages": 1,
    "warps": 8
   },
-  "us": 68.36
+  "us": 65.12
  },
- "gfx1030|lib:dsv41_attend:79b2c5ad254d:64x512x512x128x4x4xfloat16|1": {
-  "default_us": 127.38,
+ "gfx1030|lib:dsv41_attend:e5b6dd0dd321:64x512x512x128x5x5xfloat16|1": {
+  "default_us": 123.95,
   "params": {
    "block_h": 16,
    "block_t": 16,
@@ -3175,18 +3175,7 @@
    "stages": 1,
    "warps": 8
   },
-  "us": 104.91
- },
- "gfx1030|lib:dsv41_attend:79b2c5ad254d:64x512x640x128x4x4xfloat16|1": {
-  "default_us": 146.23,
-  "params": {
-   "block_h": 16,
-   "block_t": 16,
-   "splits": 16,
-   "stages": 1,
-   "warps": 8
-  },
-  "us": 92.04
+  "us": 101.76
  },
  "gfx1030|lib:qsa_attend:baf3159a5971:24x2x256x2051xtq4xfloat16|1": {
   "default_us": 127.06,
