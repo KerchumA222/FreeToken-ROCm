@@ -183,6 +183,9 @@ class Qwen4ExpMTP(Qwen3_5MTP):
             num_experts_per_tok=kv("expert_used_count"),
             moe_intermediate_size=kv("expert_feed_forward_length"),
             shared_expert_intermediate_size=kv("expert_shared_feed_forward_length"),
+            # one bank of its own whatever the target's (a two-bank target's expert_banks name the decoder's layers)
+            expert_banks=None,
+            router_experts=0,
         )
 
     def build_head(self, config: "ModelConfig", layer_id: int):

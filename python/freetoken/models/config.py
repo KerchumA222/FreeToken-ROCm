@@ -344,6 +344,12 @@ class ModelConfig:
     # sparse MoE block (GLM-4: 3). Experts (and the offload cache) therefore only exist
     # for layers ``[first_k_dense_replace, num_layers)``.
     first_k_dense_replace: int = 0
+    # Two expert banks per MoE layer (FreeToken-ROCm, a GGUF with freetoken.expert_bank0/1): the router scores
+    # ``router_experts`` experts and each bank holds ``num_experts`` of them, in its own ggml type. ``expert_banks`` is
+    # (bank0 ids per MoE layer, bank1 ids per MoE layer); each bank is an MoE layer of its own for the expert cache, so
+    # ``num_moe_layers`` counts both (cache layer 2L is layer L's bank 0, 2L + 1 its bank 1).
+    expert_banks: tuple | None = None
+    router_experts: int = 0
     # Always-on shared expert(s) added to every MoE layer's output (GLM-4: 1).
     n_shared_experts: int = 0
     # Selected-expert weights are multiplied by this after renormalization (GLM-4: 2.5).
@@ -445,7 +451,8 @@ class ModelConfig:
         Models with leading dense layers (``first_k_dense_replace`` > 0, e.g. GLM-4)
         only store experts for the trailing layers; everything else has all layers MoE.
         """
-        return self.num_layers - self.first_k_dense_replace
+        n = self.num_layers - self.first_k_dense_replace
+        return 2 * n if self.expert_banks else n
 
     @property
     def is_multimodal(self) -> bool:

@@ -142,7 +142,7 @@ class GgmlMoEKernel(MoEKernel):
         # decode can hand over -1 routes: hybrid decode's CPU routes, and the routes route skip drops (supports_inactive_slots).
         # The matrix kernel, which a verify step above mmvq_max_tokens rows reaches, must be told, or it scatters through
         # an inverse map it never filled for those routes and writes out of bounds.
-        inactive = not is_prefill
+        inactive = not is_prefill or getattr(layer, "prefill_inactive", False)  # a two-bank prefill hands over the other bank's routes as -1
         gate_up = view.tensors["gate_up"]
         # a float half runs on the fused MoE's grouped GEMM, with its config for this layer's shape
         config = None

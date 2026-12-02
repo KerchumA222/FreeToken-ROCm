@@ -31,6 +31,15 @@ def _expert_rows(info: GgufTensorInfo) -> torch.Tensor:
     return raw if dtype is None else raw.view(dtype)
 
 
+def expert_block(index, first_layer: int, layer: int) -> tuple[str, str]:
+    """``(blk, suffix)`` naming expert layer ``layer``'s tensors ``{blk}.ffn_{gate,up,down}_exps{suffix}.weight``. A two-bank file
+    (``ModelConfig.expert_banks``) holds two expert layers per block: ``2L`` is block L's ``ffn_*_exps``, ``2L + 1`` its
+    ``ffn_*_exps.b1``."""
+    if f"blk.{first_layer}.ffn_gate_exps.b1.weight" in index:
+        return f"blk.{first_layer + layer // 2}", ".b1" if layer % 2 else ""
+    return f"blk.{first_layer + layer}", ""
+
+
 def _drop_page_cache(info: GgufTensorInfo) -> None:
     try:
         fd = os.open(info.path, os.O_RDONLY)
@@ -93,13 +102,13 @@ def load_gguf_expert_banks(
     tags = []
     with PinPipeline() if device is None and not on_disk else contextlib.nullcontext() as pins:
         for layer in range(num_layers):
-            blk = f"blk.{first_layer + layer}"
-            down = index[f"{blk}.ffn_down_exps.weight"]
+            blk, sfx = expert_block(index, first_layer, layer)
+            down = index[f"{blk}.ffn_down_exps{sfx}.weight"]
             if f"{blk}.ffn_gate_up_exps.weight" in index:
                 gate = index[f"{blk}.ffn_gate_up_exps.weight"]
                 parts = [gate]
             else:
-                gate, up = index[f"{blk}.ffn_gate_exps.weight"], index[f"{blk}.ffn_up_exps.weight"]
+                gate, up = index[f"{blk}.ffn_gate_exps{sfx}.weight"], index[f"{blk}.ffn_up_exps{sfx}.weight"]
                 if gate.ggml_type != up.ggml_type:
                     raise NotImplementedError(f"{blk}: gate and up experts have different ggml types")
                 parts = [gate, up]

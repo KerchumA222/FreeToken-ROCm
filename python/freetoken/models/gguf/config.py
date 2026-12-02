@@ -188,6 +188,10 @@ def routed_expert_count(model_path: str, expert_count: Any, index: dict) -> int:
         raise NotImplementedError(f"{model_path}: a per-layer expert_count array (REAP-style prune) is not served")
     n_experts = int(expert_count)
     for name, info in index.items():
+        # a two-bank file (models/config.py expert_banks) splits each layer's experts over ffn_gate_exps and ffn_gate_exps.b1
+        bank1 = index.get(name.removesuffix(".weight") + ".b1.weight") if name.endswith(".ffn_gate_exps.weight") else None
+        if bank1 is not None and info.ne[-1] + bank1.ne[-1] == n_experts:
+            continue
         if name.endswith(".ffn_gate_exps.weight") and info.ne[-1] != n_experts:
             raise NotImplementedError(
                 f"{model_path}: {name} carries {info.ne[-1]} experts but expert_count says "

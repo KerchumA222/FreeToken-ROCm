@@ -43,16 +43,17 @@ class _Part:
 
 def gguf_expert_parts(model_path: str, num_layers: int, *, first_layer: int = 0) -> dict[str, list[list[_Part]]]:
     """Per bank, per layer: the file ranges that make up one expert's row block, in bank row order."""
+    from freetoken.models.gguf.experts import expert_block
     from freetoken.models.gguf.reader import gguf_tensor_index
 
     index = gguf_tensor_index(model_path)
     parts: dict[str, list[list[_Part]]] = {"gate_up": [], "down": []}
     for layer in range(num_layers):
-        blk = f"blk.{first_layer + layer}"
+        blk, sfx = expert_block(index, first_layer, layer)
         fused = f"{blk}.ffn_gate_up_exps.weight"
         names = {
-            "gate_up": [fused] if fused in index else [f"{blk}.ffn_gate_exps.weight", f"{blk}.ffn_up_exps.weight"],
-            "down": [f"{blk}.ffn_down_exps.weight"],
+            "gate_up": [fused] if fused in index else [f"{blk}.ffn_gate_exps{sfx}.weight", f"{blk}.ffn_up_exps{sfx}.weight"],
+            "down": [f"{blk}.ffn_down_exps{sfx}.weight"],
         }
         for bank, tensors in names.items():
             row = []

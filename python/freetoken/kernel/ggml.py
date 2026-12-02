@@ -224,6 +224,9 @@ def _mul_mat_id_dequant(w: torch.Tensor, ggml_type: int, x: torch.Tensor, ids: t
     k = x.shape[-1]
     for e in ids.unique().tolist():
         t_idx, j_idx = (ids == e).nonzero(as_tuple=True)
+        if e < 0:  # an inactive route (route skip, the other expert bank): zero
+            out[t_idx, j_idx] = 0
+            continue
         a = x[t_idx] if x.dim() == 2 else x[t_idx, j_idx]
         out[t_idx, j_idx] = a @ dequantize(w[e].contiguous(), ggml_type, k, x.dtype).t()
     return out

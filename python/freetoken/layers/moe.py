@@ -279,8 +279,13 @@ class OffloadMoELayer(MoELayer):
         topk_ids: torch.Tensor,
         *,
         reduce: bool = True,
+        inactive: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Expert compute for an externally computed routing decision (``TopK``).
+
+        ``inactive`` (bool, ``topk_ids``' shape) marks routes this layer must not compute (another expert bank's,
+        ``layers/moe_banks.py``); their weights must be 0. At decode their ids must still name a valid expert (one of the token's
+        other routes will do): ``ensure_experts`` fetches it, then the route turns -1 before the kernel; at prefill they become -1 here.
 
         The entry point for models whose router does not fit ``fused_topk`` (sigmoid
         scores, selection bias, group-limited top-k, ...); identical to ``forward``
@@ -295,9 +300,17 @@ class OffloadMoELayer(MoELayer):
         self._check_routes(topk_ids, topk_weights)
         ctx = get_global_ctx()
         if ctx.batch.is_prefill:
-            out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
+            if inactive is None:
+                out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
+            else:
+                # prefill names experts by id, so an inactive route is -1 there: the staging skips it, the kernels zero it
+                self.prefill_inactive = True
+                try:
+                    out = self._prefill_routed(hidden_states, topk_weights, topk_ids.masked_fill(inactive.bool(), -1))
+                finally:
+                    self.prefill_inactive = False
         else:
-            out = self._decode_routed(hidden_states, topk_weights, topk_ids)
+            out = self._decode_routed(hidden_states, topk_weights, topk_ids, inactive=inactive)
         return self._maybe_all_reduce(out) if reduce else out
 
     def decode_forward(
@@ -331,6 +344,7 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        inactive: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """On-demand load: ``ensure_experts`` rewrites ``topk_ids`` into cache slot
         ids in place (loading missing experts), then the GEMM reads the full slot
@@ -356,12 +370,16 @@ class OffloadMoELayer(MoELayer):
         from freetoken.moe import route_skip
 
         planned = route_skip.apply(cache, self.layer_id, topk_ids, topk_weights)
+        skipped = None
         if planned is not None:
             topk_ids, topk_weights, skipped = planned
+        if inactive is not None:
+            # both are 0/1 int8 on the GPU path: one OR, no casts (each cast is a kernel per bank and layer)
+            skipped = inactive if skipped is None else (skipped | inactive if skipped.dtype == inactive.dtype else skipped.bool() | inactive.bool())
         cache.ensure_experts(self.layer_id, topk_ids)
-        if planned is not None:
+        if skipped is not None:
             # slot 0 times weight 0 for a kernel that reads every slot, as in the hybrid path
-            route_skip.deactivate(topk_ids, skipped, -1 if self.skips_inactive_slots else 0)
+            route_skip.deactivate(topk_ids, skipped if skipped.dtype != torch.bool else skipped.to(torch.int8), -1 if self.skips_inactive_slots else 0)
         cache.copy_missing()
         if cache._gp is not None:
             cache._gp.issue(self.layer_id)

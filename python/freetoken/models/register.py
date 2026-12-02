@@ -82,7 +82,11 @@ _QWEN4_EXP_PACKED = _QWEN3_5_PACKED + (
     ("input_mix_weight_down_block_inject", ("input_mix_weight_down", "block_inject_weight")),
 )
 # the llama.cpp converter splits the indexer projection into q and k
-_QWEN4_EXP_GGUF_PACKED = _QWEN4_EXP_PACKED + (("index_qk_proj", ("index_q_proj", "index_k_proj")),)
+_QWEN4_EXP_GGUF_PACKED = _QWEN4_EXP_PACKED + (
+    ("index_qk_proj", ("index_q_proj", "index_k_proj")),
+    # bank 1 of a two-bank GGUF (ModelConfig.expert_banks, layers/moe_banks.py)
+    ("experts_b1", ("experts_b1.0.gate_proj", "experts_b1.0.up_proj", "experts_b1.0.down_proj")),
+)
 # GLM-5.3-Flash's KDA fuses its six input projections.
 _GLM5_NEXT_PACKED = _EXPERTS_PACKED + (
     ("in_proj", ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj")),

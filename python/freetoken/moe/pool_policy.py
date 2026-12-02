@@ -154,6 +154,10 @@ def load_profile(path: str | Path, num_layers: int, num_experts: int, model_path
         raise ValueError(
             f"profile {path} has {tuple(counts.shape)} expert counts; this model needs ({num_layers}, {num_experts})"
         )
+    if data.get("normalize") == "global":
+        # layers that see different shares of the routes (the two banks of a layer, models/config.py expert_banks) keep
+        # their relative use: scaled as a whole, to an average row sum of 1
+        return counts * (counts.shape[0] / counts.sum().clamp(min=1e-12))
     # every layer decodes the same tokens, so equal row sums keep the layers comparable
     return counts / counts.sum(dim=1, keepdim=True).clamp(min=1e-12)
 
