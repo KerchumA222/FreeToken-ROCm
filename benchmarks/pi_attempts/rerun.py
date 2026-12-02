@@ -7,12 +7,17 @@ saved to BASE/rerun-TAG.json and reused, so the run resumes. --parallel N runs N
 must allow that many running requests). Keep the runner's slot for this server at 0; touch STOP_RERUN in BASE to stop
 after the running attempts.
 
+--policy replaces the server's policy label (another model on that server); --expect-model SUBSTR holds every attempt
+until the server's /v1/models root path contains SUBSTR, so a watchdog restart onto the usual model never runs under it.
+
 Usage: rerun.py BASE --tag hungretry [--server rx6800] [--parallel 1] [--ids FILE.json | --low-turn-timeouts 15]
+       [--policy LABEL] [--expect-model SUBSTR]
 """
 import argparse
 import json
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import runner
@@ -36,6 +41,8 @@ def main():
     p.add_argument("--ids", default="")
     p.add_argument("--low-turn-timeouts", type=int, default=15)
     p.add_argument("--parallel", type=int, default=1)
+    p.add_argument("--policy", default="")
+    p.add_argument("--expect-model", default="")
     a = p.parse_args()
     base = Path(a.base)
     runner.ARGS = argparse.Namespace(attempts=1)
@@ -48,7 +55,7 @@ def main():
     else:
         ids = json.loads((base / a.ids).read_text()) if a.ids else low_turn_timeouts(db, a.low_turn_timeouts)
         chosen.write_text(json.dumps(ids))
-    label = f"{cfg['policy']} {a.tag}"
+    label = f"{a.policy or cfg['policy']} {a.tag}"
     runner.log(f"rerun {len(ids)} tasks on {a.server} as '{label}', {a.parallel} at a time")
     images = runner.Images(db)
     db.q("UPDATE attempts SET status='interrupted' WHERE status='running' AND policy=?", (label,))
@@ -60,6 +67,19 @@ def main():
     def tries(tid):
         return db.q("SELECT COUNT(*) FROM attempts WHERE instance_id=? AND policy=?", (tid, label), one=True)[0]
 
+    def right_model():
+        if not a.expect_model:
+            return True
+        try:
+            with urllib.request.urlopen(f"http://{cfg['host']}:{cfg['port']}/v1/models", timeout=15) as r:
+                roots = [m.get("root", "") for m in json.load(r).get("data", [])]
+        except Exception:
+            return False
+        ok = any(a.expect_model in root for root in roots)
+        if not ok:
+            runner.log(f"rerun waits: {a.server} serves {roots}, not {a.expect_model!r}")
+        return ok
+
     def stopped():
         return stop.exists() or (base / "STOP").exists()
 
@@ -67,7 +87,7 @@ def main():
         """One task until it has a done attempt (3 tries at most); False when told to stop."""
         task = tasks[tid]
         while not finished(tid) and tries(tid) < 3:
-            while not stopped() and ((base / f"hold-{a.server}").exists() or not runner.server_up(cfg)):
+            while not stopped() and ((base / f"hold-{a.server}").exists() or not runner.server_up(cfg) or not right_model()):
                 time.sleep(60)
             if stopped():
                 return False
