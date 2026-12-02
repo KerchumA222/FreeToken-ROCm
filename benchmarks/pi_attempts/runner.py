@@ -41,8 +41,9 @@ PYG = "/home/ajkerchum/.local/share/uv/python/cpython-3.13-linux-x86_64-gnu"
 
 BASH_TIMEOUT = 120  # default seconds for a bash call that sets none (bash_timeout.ts), in the policy label
 SERVERS = {
+    # the live 6800 serves the two-bank model since 2026-12-02 (before: "hybrid(Coder dense+Q2_0 experts) skip0.1 ...")
     "rx6800": dict(host="192.168.1.61", port=8000, slots=2,
-                   policy=f"hybrid(Coder dense+Q2_0 experts) skip0.1 t0.6 mtp3 ctx262k loopstop256 bashto{BASH_TIMEOUT} @rx6800 live server"),  # agents: 2 until 2026-11-21 ~17:00, then 1 (BASE/slots)
+                   policy=f"twobank(Coder dense+Coder experts Q2_0+other 256 IQ1_M gate/up) margin1.5 skip0.1 t0.6 mtp3 ctx262k loopstop256 bashto{BASH_TIMEOUT} @rx6800 live server"),  # agents: 2 until 2026-11-21 ~17:00, then 1 (BASE/slots)
     "rx7900": dict(host="127.0.0.1", port=8118, slots=1,
                    policy=f"hybrid(Coder dense+Q2_0 experts) skip0.1 t0.6 mtp3 ctx262k loopstop256 bashto{BASH_TIMEOUT} @rx7900 (ft-local-head)"),
 }
