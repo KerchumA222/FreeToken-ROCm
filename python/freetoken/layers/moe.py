@@ -445,6 +445,10 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        from freetoken.moe import capture
+
+        if capture.enabled():
+            capture.record(self.layer_id, hidden_states, topk_ids)
         if cache.host_tier is not None:
             # FREETOKEN_DISK_TIER_PREFILL_AHEAD: a large chunk stages the next layer (every expert) while this one computes.
             # Below ~48 routes per expert the routed-only synchronous staging reads less and wins (Ornith, top-8 of 256:
