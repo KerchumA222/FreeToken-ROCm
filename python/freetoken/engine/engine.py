@@ -87,6 +87,14 @@ def _disable_unsafe_cpu_moe_graphs(config: EngineConfig, executor, dtype, tp_cpu
         object.__setattr__(config, "cuda_graph_max_bs", 0)
 
 
+def _verify_rows(batch: int, drafts: int) -> int:
+    """Tokens an MTP verify of ``batch`` requests puts through one step at ``drafts`` drafts, after the per-batch depth cap
+    of FREETOKEN_SPEC_DEPTH_BY_BATCH (scheduler.spec_depth_cap: two requests may verify fewer drafts each than one)."""
+    from freetoken.scheduler.scheduler import spec_depth_cap
+
+    return batch * (1 + min(drafts, spec_depth_cap(batch, ENV.SPEC_DEPTH_BY_BATCH.value, drafts)))
+
+
 def _clamp_decode_batch_to_pools(config: EngineConfig, pool_sizes: list[int], rows_per_req: int | None = None) -> None:
     """Clamp the decode batch so every GPU-decoded layer's routed experts fit in its pool; ``rows_per_req`` is an MTP verify's
     rows (default: config.decode_rows_per_req, the multi-row decode graphs')."""
@@ -94,25 +102,34 @@ def _clamp_decode_batch_to_pools(config: EngineConfig, pool_sizes: list[int], ro
     small = [s for s in pool_sizes if s < num_experts]
     if not small:
         return
+    topk = config.model_config.num_experts_per_tok
+    drafts = None
     if rows_per_req is None:
         rows_per_req = config.decode_rows_per_req
     elif rows_per_req > 1:
-        # a verify whose routes take more than ~60% of the smallest pool corrupts rows (4 rows x 6 experts in a 30-slot pool; measured)
-        topk = config.model_config.num_experts_per_tok
-        rows = (min(small) * 3 // 5) // (topk * config.max_running_req)
-        if rows < rows_per_req:
-            drafts = max(rows - 1, 0)
+        # a verify whose routes take more than ~60% of the smallest pool corrupts rows (4 rows x 6 experts in a 30-slot pool; measured);
+        # the largest verify is the worst batch size under the depth cap (depth 3 alone and 1 with two requests: 4 rows either way)
+        room = (min(small) * 3 // 5) // topk
+        drafts = rows_per_req - 1
+        while drafts > 0 and max(_verify_rows(b, drafts) for b in range(1, config.max_running_req + 1)) > room:
+            drafts -= 1
+        if drafts < rows_per_req - 1:
             logger.warning_rank0(
                 f"the smallest MoE slot pool has {min(small)} slots, too few for {rows_per_req} verify rows x {topk} experts; "
                 f"lowering --speculative-num-draft-tokens {config.speculative_num_draft_tokens} -> {drafts}"
             )
             object.__setattr__(config, "speculative_num_draft_tokens", drafts)
-            rows_per_req = drafts + 1
-    limit = min(small) // (config.model_config.num_experts_per_tok * rows_per_req)
+        rows_per_req = drafts + 1
+    if drafts is None:
+        limit = min(small) // (topk * rows_per_req)
+    else:
+        limit = 0
+        while limit < config.max_running_req and _verify_rows(limit + 1, drafts) * topk <= min(small):
+            limit += 1
     if limit < 1:
         raise ValueError(
             f"the smallest MoE slot pool has {min(small)} slots, below the "
-            f"{config.model_config.num_experts_per_tok * rows_per_req} one decode step routes to; "
+            f"{topk * rows_per_req} one decode step routes to; "
             f"raise the MoE cache or lower --speculative-num-draft-tokens"
         )
     if config.max_running_req > limit:

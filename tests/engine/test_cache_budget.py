@@ -639,3 +639,26 @@ def test_moe_pool_minimum_covers_an_mtp_step():
     config = SimpleNamespace(model_config=model_config, max_running_req=1, cuda_graph_max_bs=None, cuda_graph_bs=None, speculative_num_draft_tokens=3)
     _clamp_decode_batch_to_pools(config, sizes, rows_per_req=4)
     assert config.speculative_num_draft_tokens == 3
+
+
+def test_decode_clamp_follows_the_depth_cap_per_batch(monkeypatch):
+    from freetoken.engine.engine import _clamp_decode_batch_to_pools
+    from freetoken.env import ENV
+
+    # two-bank Flash-Next: bank 1's pool has 67 slots (one 4-row verify of top_k 10). Depth 3 alone and 1 with two requests
+    # (FREETOKEN_SPEC_DEPTH_BY_BATCH=3,1) never verify more than 4 rows, so depth 3 and a batch of 2 both stay
+    def config():
+        return SimpleNamespace(
+            model_config=SimpleNamespace(num_experts=256, num_experts_per_tok=10),
+            max_running_req=2, cuda_graph_max_bs=2, cuda_graph_bs=None, speculative_num_draft_tokens=3,
+        )
+
+    monkeypatch.setattr(ENV.SPEC_DEPTH_BY_BATCH, "value", "3,1")
+    c = config()
+    _clamp_decode_batch_to_pools(c, [67, 2961], rows_per_req=4)
+    assert (c.speculative_num_draft_tokens, c.max_running_req) == (3, 2)
+    # without the cap two requests could verify 8 rows: the depth drops to what two of them fit (the old, only rule)
+    monkeypatch.setattr(ENV.SPEC_DEPTH_BY_BATCH, "value", "")
+    c = config()
+    _clamp_decode_batch_to_pools(c, [67, 2961], rows_per_req=4)
+    assert (c.speculative_num_draft_tokens, c.max_running_req) == (1, 2)
