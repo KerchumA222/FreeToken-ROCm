@@ -264,6 +264,79 @@ def cmd_build(args) -> None:
     print(f"wrote {args.out} ({os.path.getsize(args.out) / 2**30:.2f} GiB) in {time.perf_counter() - t0:.0f} s")
 
 
+def cmd_rebase(args) -> None:
+    """A two-bank GGUF with another bank 0: BASE's tensors (dense + bank-0 experts, e.g. the Coder at its own quant) under
+    TWOBANK's router, bank maps and bank-1 tensors, copied as they are (no requantization)."""
+    import struct
+
+    from freetoken.third_party.gguf.gguf_reader import GGUFReader
+
+    base, tb = GGUFReader(args.base), GGUFReader(args.twobank)
+    base_t, tb_t = {t.name: t for t in base.tensors}, {t.name: t for t in tb.tensors}
+
+    def from_tb(name: str) -> bool:
+        return name.endswith(".b1.weight") or name.endswith(".ffn_gate_inp.weight")
+
+    missing = sorted(n for n in tb_t if not from_tb(n) and n not in base_t)
+    extra = sorted(n for n in base_t if n not in tb_t)
+    assert not missing and not extra, f"tensor sets differ: missing from base {missing[:5]}, not in two-bank {extra[:5]}"
+    f = tb.fields["freetoken.expert_bank0"]
+    bank0 = np.asarray([int(f.parts[i][0]) for i in f.data], dtype=np.int64)
+    # bank 0 of BASE must be the same experts in the same order: its router rows equal the full router's at bank-0 ids
+    layer = 0
+    while f"blk.{layer}.ffn_gate_inp.weight" in base_t:
+        rb = np.asarray(base_t[f"blk.{layer}.ffn_gate_inp.weight"].data)
+        rf = np.asarray(tb_t[f"blk.{layer}.ffn_gate_inp.weight"].data)
+        n0 = rb.shape[0]
+        ids = bank0[layer * n0 : (layer + 1) * n0]
+        err = np.abs(rb.astype(np.float32) - rf[ids].astype(np.float32)).max()
+        assert err <= args.router_tol, f"layer {layer}: base router rows differ from the two-bank router at bank-0 ids (max {err})"
+        for part in ("gate", "up", "down"):
+            a, b = base_t[f"blk.{layer}.ffn_{part}_exps.weight"], tb_t[f"blk.{layer}.ffn_{part}_exps.weight"]
+            assert list(a.shape) == list(b.shape), (a.name, a.shape, b.shape)
+        layer += 1
+    print(f"{layer} layers: base bank 0 matches the two-bank bank 0 (router rows within {args.router_tol})")
+    if args.check:
+        return
+    meta, n_kv = [], 0
+    for key, field in tb.fields.items():
+        if key.startswith("GGUF."):
+            continue
+        if key == "general.name":
+            meta.append(_string(key) + struct.pack("<I", GGUF_STRING) + _string(args.name))
+        else:
+            meta.append(b"".join(np.asarray(p).tobytes() for p in field.parts))
+        n_kv += 1
+    align = tb.alignment
+    plans = []
+    for t in tb.tensors:
+        src, fileno = (t, 1) if from_tb(t.name) else (base_t[t.name], 0)
+        plans.append((t.name, int(src.tensor_type), [int(x) for x in src.shape], fileno, int(src.data_offset), int(src.n_bytes)))
+    infos, offset = [], 0
+    for name, ttype, shape, _, _, n in plans:
+        infos.append(_string(name) + struct.pack("<I", len(shape)) + b"".join(struct.pack("<Q", d) for d in shape) + struct.pack("<IQ", ttype, offset))
+        offset += n + (align - n % align) % align
+    header = b"GGUF" + struct.pack("<IQQ", 3, len(plans), n_kv) + b"".join(meta) + b"".join(infos)
+    header += b"\0" * ((align - len(header) % align) % align)
+    tmp = args.out + ".part"
+    sources = [open(args.base, "rb"), open(args.twobank, "rb")]
+    t0 = time.perf_counter()
+    with open(tmp, "wb") as out:
+        out.write(header)
+        for name, _, _, fileno, at, n in plans:
+            fin = sources[fileno]
+            fin.seek(at)
+            left = n
+            while left:
+                chunk = fin.read(min(left, 64 << 20))
+                assert chunk, f"{name}: short read"
+                out.write(chunk)
+                left -= len(chunk)
+            out.write(b"\0" * ((align - n % align) % align))
+    os.replace(tmp, args.out)
+    print(f"wrote {args.out} ({os.path.getsize(args.out) / 2**30:.2f} GiB) in {time.perf_counter() - t0:.0f} s")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--qlib", default=os.path.expanduser("~/hetero/qlib/libqtool.so"))
@@ -292,6 +365,14 @@ def main() -> None:
     p.add_argument("--name", default="Qwen3.8-Flash-Next two-bank")
     p.add_argument("--jobs", type=int, default=18)
     p.set_defaults(fn=cmd_build)
+    p = sub.add_parser("rebase", help="a two-bank GGUF with BASE's dense + bank-0 tensors and TWOBANK's router, bank maps and bank 1")
+    p.add_argument("base")
+    p.add_argument("twobank")
+    p.add_argument("out")
+    p.add_argument("--name", default="Qwen3.8-Flash-Next two-bank")
+    p.add_argument("--router-tol", type=float, default=0.0)
+    p.add_argument("--check", action="store_true", help="only check that BASE's bank 0 matches")
+    p.set_defaults(fn=cmd_rebase)
     args = ap.parse_args()
     args.fn(args)
 
