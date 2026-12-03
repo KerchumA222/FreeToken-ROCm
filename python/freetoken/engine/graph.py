@@ -329,8 +329,16 @@ class GraphRunner:
             }
             if linear_pool is not None else None
         )
+        from freetoken.scheduler.scheduler import spec_depth_cap
+
+        captured = []
         for b in range(widest, 0, -1):
             for k in sorted(self.verify_depths, reverse=True):
+                # FREETOKEN_SPEC_DEPTH_BY_BATCH: the scheduler never verifies b requests deeper than its cap, and the MoE
+                # pools are only sized for the largest verify it allows (engine._clamp_decode_batch_to_pools)
+                if k > spec_depth_cap(b, ENV.SPEC_DEPTH_BY_BATCH.value, k):
+                    continue
+                captured.append((b, k))
                 rows = (k + 1) * b
                 batch = Batch(reqs=[VerifyRow(self.dummy_req, s) for s in range(k + 1) for _ in range(b)], phase="decode")
                 batch.padded_reqs = batch.reqs
@@ -362,9 +370,7 @@ class GraphRunner:
                     _upload_graph(tail, self.stream)
                     self._reset_moe_offload_cache()
                 self.verify_graphs[(b, k)] = VerifyGraph(forward, tail, hidden, tail_out)
-        logger.info_rank0(
-            f"Captured MTP verify graphs for draft depths {sorted(self.verify_depths)} x 1..{widest} requests"
-        )
+        logger.info_rank0(f"Captured MTP verify graphs (requests, depth): {sorted(captured)}")
         return pool
 
     def _chain_depth(self) -> int:
