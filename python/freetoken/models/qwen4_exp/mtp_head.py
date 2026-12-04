@@ -120,7 +120,16 @@ def check_head_metadata(path: str, md: dict) -> None:
     if n_nextn != 1:
         raise NotImplementedError(f"{path}: qwen4exp MTP has one draft block, the GGUF declares {n_nextn}")
     if not md.get("qwen4exp.nextn_shared_target_tensors", False):
-        raise NotImplementedError(f"{path}: a draft head with its own embedding and LM head is not supported")
+        from freetoken.models.gguf.reader import gguf_tensor_index
+
+        # llama.cpp's own MTP sidecars (unsloth's Qwen4-35B-A3B) carry a copy of the target's embedding and LM head without the flag;
+        # Qwen4 MTP has no dedicated ones (HF mtp_use_dedicated_embeddings false), so the head borrows the target's as usual
+        index = gguf_tensor_index(path)
+        if "token_embd.weight" not in index or "output.weight" not in index:
+            raise NotImplementedError(f"{path}: a draft head with its own embedding and LM head is not supported")
+        from freetoken.utils import init_logger
+
+        init_logger(__name__).warning_rank0(f"{path}: ignoring the sidecar's token_embd/output copies, the draft head uses the target's")
 
 
 def iter_gguf_mtp_weights(model_path: str, config: "ModelConfig", prefix: str = "mtp") -> Iterator[tuple[str, torch.Tensor]]:

@@ -288,3 +288,31 @@ def test_qwen36_nextn_block_loads_only_when_asked():
     assert to_gguf("mtp.layer.self_attn.q_proj", tensors) == (f"blk.{n}.attn_q",)
     assert to_gguf("mtp.layer.mlp.experts.0.down_proj", tensors) == (f"blk.{n}.ffn_down_exps",)
     assert to_gguf("model.language_model.layers.0.mlp.gate", tensors) == ("blk.0.ffn_gate_inp",)
+
+
+def test_merged_llama_cpp_tensors_split_into_the_older_names(tmp_path):
+    """llama.cpp writes Qwen4's same-input matmuls as one [a | b] tensor; the index names each half as the older layout did."""
+    from freetoken.models.gguf.reader import gguf_tensor_index
+
+    path = str(tmp_path / "q4.gguf")
+    down_inject, qkv_gate, beta_alpha = _q8_0(6, 64, 1), _q8_0(5, 64, 2), _q8_0(4, 64, 3)
+    kv = {"general.architecture": "qwen4exp", "qwen4exp.hyper_connection.count": 2, "qwen4exp.ssm.inner_size": 3}
+    _write_gguf(path, kv, [
+        ("blk.0.hc_attn_down_inject.weight", 8, (64, 6), down_inject),
+        ("blk.0.attn_qkv_gate.weight", 8, (64, 5), qkv_gate),
+        ("blk.0.ssm_beta_alpha.weight", 8, (64, 4), beta_alpha),
+    ])
+    _clear_caches()
+    try:
+        index = gguf_tensor_index(path)
+        rb = 2 * 34
+        for name, raw, first, rows in (
+            ("blk.0.hc_attn_down", down_inject, 0, 4), ("blk.0.hc_attn_inject", down_inject, 4, 2),
+            ("blk.0.attn_qkv", qkv_gate, 0, 2), ("blk.0.attn_gate", qkv_gate, 2, 3),
+            ("blk.0.ssm_beta", beta_alpha, 0, 2), ("blk.0.ssm_alpha", beta_alpha, 2, 2),
+        ):
+            info = index[f"{name}.weight"]
+            assert info.ne == (64, rows)
+            assert bytes(info.data()) == raw[first * rb:(first + rows) * rb]
+    finally:
+        _clear_caches()

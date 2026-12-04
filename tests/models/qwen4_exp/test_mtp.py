@@ -72,14 +72,20 @@ def _metadata(**overrides):
     return md
 
 
-def test_sidecar_metadata_must_be_one_block_borrowing_the_target_tensors():
+def test_sidecar_metadata_must_be_one_block_borrowing_the_target_tensors(monkeypatch):
+    from freetoken.models.gguf import reader
     from freetoken.models.qwen4_exp.mtp_head import check_head_metadata
 
     check_head_metadata(SIDECAR, _metadata())
     with pytest.raises(NotImplementedError, match="one draft block"):
         check_head_metadata(SIDECAR, _metadata(**{"qwen4exp.nextn_predict_layers": 2}))
+    unflagged = _metadata(**{"qwen4exp.nextn_shared_target_tensors": False})
+    monkeypatch.setattr(reader, "gguf_tensor_index", lambda path: {})
     with pytest.raises(NotImplementedError, match="own embedding"):
-        check_head_metadata(SIDECAR, _metadata(**{"qwen4exp.nextn_shared_target_tensors": False}))
+        check_head_metadata(SIDECAR, unflagged)
+    # llama.cpp's own sidecar (unsloth Qwen4-35B-A3B): copies of the target's embedding and head, no flag -> borrowed as usual
+    monkeypatch.setattr(reader, "gguf_tensor_index", lambda path: {"token_embd.weight": None, "output.weight": None})
+    check_head_metadata(SIDECAR, unflagged)
 
 
 def test_locate_reads_the_sidecar_block_and_checks_its_metadata(monkeypatch):

@@ -181,7 +181,46 @@ def gguf_tensor_index(model_path: str) -> dict[str, GgufTensorInfo]:
             index[t.name] = GgufTensorInfo(
                 t.name, path, int(t.data_offset), int(t.n_bytes), ggml_type, tuple(int(x) for x in t.shape), model_path
             )
+    _split_merged(index, _reader(paths[0]))
     return index
+
+
+# llama.cpp writes some matmuls that read the same input as one tensor [a | b] (rows of a, then rows of b; conversion/qwen4exp.py
+# _SHARED_INPUT_MERGES): merged suffix -> (a, b, rows of b from the metadata). Both halves are whole ggml rows, so each is a byte range.
+_MERGED = (
+    ("hc_attn_down_inject", "hc_attn_down", "hc_attn_inject", lambda kv: kv("hyper_connection.count")),
+    ("hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject", lambda kv: kv("hyper_connection.count")),
+    ("attn_qkv_gate", "attn_qkv", "attn_gate", lambda kv: kv("ssm.inner_size")),
+    ("ssm_beta_alpha", "ssm_beta", "ssm_alpha", None),  # one row per value head each: halves
+)
+
+
+def _split_merged(index: dict[str, GgufTensorInfo], reader) -> None:
+    """Add the separate tensors of each merged pair to ``index``, as the older layout the loaders read names them."""
+    arch = _field_value(reader, "general.architecture")
+
+    def kv(key: str) -> int:
+        value = _field_value(reader, f"{arch}.{key}")
+        if value is None:
+            raise ValueError(f"merged GGUF tensors need {arch}.{key} to split")
+        return int(value)
+
+    for name, info in list(index.items()):
+        for merged, a, b, b_rows in _MERGED:
+            suffix = f".{merged}.weight"
+            if not name.endswith(suffix):
+                continue
+            stem = name[: -len(suffix)]
+            rows = int(np.prod(info.ne[1:]))
+            nb = rows // 2 if b_rows is None else b_rows(kv)
+            if len(info.ne) != 2 or not 0 < nb < rows or info.nbytes % rows:
+                raise ValueError(f"{name} {info.ne} does not split into {rows - nb} + {nb} rows")
+            row_bytes = info.nbytes // rows
+            for part, first, count in ((a, 0, rows - nb), (b, rows - nb, nb)):
+                index[f"{stem}.{part}.weight"] = GgufTensorInfo(
+                    f"{stem}.{part}.weight", info.path, info.offset + first * row_bytes, count * row_bytes, info.ggml_type,
+                    (info.ne[0], count), info.root,
+                )
 
 
 def gguf_architecture(model_path: str) -> str:
