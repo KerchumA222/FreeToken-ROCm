@@ -41,9 +41,11 @@ PYG = "/home/ajkerchum/.local/share/uv/python/cpython-3.13-linux-x86_64-gnu"
 
 BASH_TIMEOUT = 120  # default seconds for a bash call that sets none (bash_timeout.ts), in the policy label
 SERVERS = {
-    # the live 6800 serves the two-bank model since 2026-12-02 (before: "hybrid(Coder dense+Q2_0 experts) skip0.1 ...")
+    # the live 6800 serves Qwen4-35B-A3B since 2026-12-04 (before: "twobank(Coder dense+Coder experts Q2_0+other 256 IQ1_M gate/up)
+    # margin1.5 skip0.1 t0.6 mtp3 ...", and "hybrid(Coder dense+Q2_0 experts) skip0.1 ..." before 2026-12-02); Pi still asks for
+    # the model as qwen3.8-flash-next, which the server does not check
     "rx6800": dict(host="192.168.1.61", port=8000, slots=2,
-                   policy=f"twobank(Coder dense+Coder experts Q2_0+other 256 IQ1_M gate/up) margin1.5 skip0.1 t0.6 mtp3 ctx262k loopstop256 bashto{BASH_TIMEOUT} @rx6800 live server"),  # agents: 2 until 2026-11-21 ~17:00, then 1 (BASE/slots)
+                   policy=f"qwen4(35B-A3B unsloth UD-Q4_K_XL, all experts pinned) skip0.1 t0.6 mtp2,1 ctx262k loopstop256 bashto{BASH_TIMEOUT} @rx6800 live server"),  # agents: 2 until 2026-11-21 ~17:00, then 1 (BASE/slots)
     "rx7900": dict(host="127.0.0.1", port=8118, slots=1,
                    policy=f"hybrid(Coder dense+Q2_0 experts) skip0.1 t0.6 mtp3 ctx262k loopstop256 bashto{BASH_TIMEOUT} @rx7900 (ft-local-head)"),
 }
