@@ -662,3 +662,25 @@ def test_decode_clamp_follows_the_depth_cap_per_batch(monkeypatch):
     c = config()
     _clamp_decode_batch_to_pools(c, [67, 2961], rows_per_req=4)
     assert (c.speculative_num_draft_tokens, c.max_running_req) == (1, 2)
+
+
+def test_pool_floor_covers_the_worst_verify_batch(monkeypatch):
+    from freetoken.engine.engine import _clamp_decode_batch_to_pools, _pool_floor_rows
+    from freetoken.env import ENV
+
+    # one MTP draft with two requests verifies 2 x 2 = 4 rows: the startup pool floor must hold them, or the clamp switches MTP off
+    # (measured 2026-12-04 on the two-bank Flash-Next: a 34-slot pool, drafts 1 -> 0, 10 tok/s)
+    def config(drafts):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(num_experts=256, num_experts_per_tok=10), speculative_algorithm="mtp",
+            max_running_req=2, cuda_graph_max_bs=2, cuda_graph_bs=None, speculative_num_draft_tokens=drafts,
+        )
+
+    for cap, drafts, rows in (("1,1", 1, 4), ("2,1", 2, 4), ("3,1", 3, 4), ("", 3, 8)):
+        monkeypatch.setattr(ENV.SPEC_DEPTH_BY_BATCH, "value", cap)
+        c = config(drafts)
+        assert _pool_floor_rows(c, 1 + drafts) == rows
+        floor = -(-10 * rows * 5 // 3)  # Engine._moe_pools(verify=True)
+        _clamp_decode_batch_to_pools(c, [floor, 2961], rows_per_req=1 + drafts)
+        assert (c.speculative_num_draft_tokens, c.max_running_req) == (drafts, 2)
+    assert _pool_floor_rows(SimpleNamespace(speculative_algorithm=None, max_running_req=2), 2) == 2

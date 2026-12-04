@@ -95,6 +95,15 @@ def _verify_rows(batch: int, drafts: int) -> int:
     return batch * (1 + min(drafts, spec_depth_cap(batch, ENV.SPEC_DEPTH_BY_BATCH.value, drafts)))
 
 
+def _pool_floor_rows(config: EngineConfig, rows_per_req: int) -> int:
+    """Decode rows the smallest MoE slot pool is sized for at startup: an MTP verify's worst batch under the per-batch depth
+    cap, the same rows _clamp_decode_batch_to_pools checks (one request's 1 + drafts alone left 1 draft x 2 requests = 4 rows
+    in a 2-row pool, and the clamp then switched MTP off)."""
+    if rows_per_req <= 1 or getattr(config, "speculative_algorithm", None) is None or getattr(config, "uses_spec_runner", False):
+        return rows_per_req
+    return max(_verify_rows(b, rows_per_req - 1) for b in range(1, config.max_running_req + 1))
+
+
 def _clamp_decode_batch_to_pools(config: EngineConfig, pool_sizes: list[int], rows_per_req: int | None = None) -> None:
     """Clamp the decode batch so every GPU-decoded layer's routed experts fit in its pool; ``rows_per_req`` is an MTP verify's
     rows (default: config.decode_rows_per_req, the multi-row decode graphs')."""
@@ -1217,7 +1226,7 @@ class Engine:
         self._moe_slot_limit = _slot_limit(layer_methods) if layer_methods is not None else (method.slot_limit() if method is not None else None)
         # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's step (1 + MTP drafts)
         rows = _decode_rows_per_req(config) if decode_target == "gpu" else 1
-        pools = self._moe_pools(rows, verify=rows > 1)
+        pools = self._moe_pools(_pool_floor_rows(config, rows), verify=rows > 1)
         size_cap = sum(p.max_num_slots for p in pools)
         moe_budget = None  # bytes the resolved slot count was planned to fill
         if config.moe_cache_auto:
