@@ -578,16 +578,18 @@ class Scheduler(SchedulerIOMixin):
         """Reply with one committed token, and finish or (prefill) cache the request; the verify
         path's split of the per-token commit in _process_last_data, which it mirrors."""
         finished, finish_reason, matched_stop = judged
-        reply.append(
-            DetokenizeMsg(
-                uid=req.uid,
-                next_tokens=[next_token],
-                finished=finished,
-                finish_reason=finish_reason,
-                matched_stop=matched_stop,
-                stop_strs=req.sampling_params.stop_strs or None,
-            )
+        msg = DetokenizeMsg(
+            uid=req.uid,
+            next_tokens=[next_token],
+            finished=finished,
+            finish_reason=finish_reason,
+            matched_stop=matched_stop,
+            stop_strs=req.sampling_params.stop_strs or None,
         )
+        req.stats.stamp_token(time.perf_counter())
+        if finished or req.sampling_params.timings_per_token:
+            msg.timings = req.stats.finish(req.input_ids.numel() - req.prompt_len)
+        reply.append(msg)
 
         # NOTE: overlap scheduling may make the request freed twice, skip second free
         if finished and req not in self.finished_reqs:
@@ -662,6 +664,8 @@ class Scheduler(SchedulerIOMixin):
         stats["drafted"] += k
         accepted = min(len(tokens) - 1, m)  # finishing early can truncate the accepted run
         stats["accepted"] += accepted
+        req.stats.draft_n += k
+        req.stats.draft_n_accepted += accepted
         # per draft position: how often it was verified, and accepted (which needs every draft before it accepted)
         at = getattr(self, "spec_position_stats", None)
         if at is None:
