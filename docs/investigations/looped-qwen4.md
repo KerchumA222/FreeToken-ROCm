@@ -295,4 +295,48 @@ Measured on the 6800 (UD-Q4_K_XL + MTP, 262k context, adapter `loop/ckpt_best`, 
   chars at T = 2 / 3; T = 1 + T = 3 pairs diverge from their solo runs after 24-462 chars (T = 1 pair: 138-186).
 - C8: NLL of 35 Qwen4-written assistant texts (64.7k tokens): 1.3256 / 1.3305 / 1.3277 nats/token at T = 1 / 2 / 3;
   per text T = 2 is +0.0051 (se 0.0020) and T = 3 +0.0022 (se 0.0023). No layout or cache bug shows, and no gain either.
-- Not done: C7 and graphs at T > 1 (task b), the bench script.
+
+Task (b) is implemented: with an adapter, decode graphs are keyed (bs, T) and MTP verify graphs (requests, depth, T)
+for T in {1} | effort-map values | {T_max} (`EngineConfig.loop_graph_passes`, {1, 2, 3} by default), under the same
+depth cap; chain graphs stay per batch size. The T = 1 graphs keep their keys and capture as before (no `loop_rows`), so
+nothing changes without an adapter. A T > 1 graph reads each row's count from a static `loop_rows` buffer that
+`copy_from` fills (padding rows 1), so one graph serves uniform and mixed batches of its largest count. In-tree MTP
+verifies now report timings and draft counts per request (`timings_per_token`). `benchmarks/loop_bench.py` measures
+lone, pair and mixed tok/s and MTP acceptance per T over HTTP.
+
+Measured on the 6800 (same model and adapter; live-like: skip 0.1, auto split 2703 slots, MTP depth 2 alone / 1 paired;
+all but the C7 mixed runs before 65c291e6, which changes only KV positions nothing wrote):
+
+- Graph memory and capture time: T = 1 graphs only (the unified build): 0.33 GiB, 4 s; T = 1/2/3: 0.44 GiB, 8.2 s
+  (3 + 6 verify graphs and the chain graphs), leaving 2.15 GiB free. Plain decode (SPEC=0, pinned 4097 pages): 6 decode
+  graphs take 0.34 GiB in 6.7 s (T = 1 only, no adapter, in the (a) run: 0.30 GiB). Nothing needed trimming.
+- Decode tok/s (`loop_bench.py`, 256 tokens, 2 runs, server time from the first to the last committed token: decode
+  forwards and scheduling, no prefill or HTTP; pair and mixed are the sum of both requests):
+
+  | | T = 1 | T = 2 | T = 3 | mixed 1 + 3 |
+  |---|---|---|---|---|
+  | lone, graphs | 72.0 | 49.0 | 33.6 | |
+  | lone, eager T > 1 (before) | 71.8 | 19.7 | 15.5 | |
+  | pair, graphs | 95.6 | 64.8 | 45.6 | 45.7 |
+  | pair, eager T > 1 (before) | 95.3 | 30.8 | 24.7 | 24.7 |
+
+  MTP acceptance is unchanged by graphs: 65 / 66 / 67 % lone (depth 2) and 91 / 87 / 90 % paired (depth 1) at
+  T = 1 / 2 / 3, 92 % mixed. A mixed pair runs at the T = 3 rate for both requests (batch max).
+- C1 (new code, adapter vs none, T = 1, GEMM pick off, pinned cache and pages): 170 forwards / 500 logit rows bitwise
+  equal, 165 of them from verify graphs.
+- C7 (logits probe, GEMM pick off, 40 tokens): uniform lone and pair batches at T = 1 / 2 / 3 are bitwise equal graph vs
+  eager, in one process (graph runner toggled per segment) and across processes, through decode graphs and MTP verify
+  graphs. Mixed pairs needed a fix: a row past its own pass count runs the spare passes on virtual-layer KV its prefill
+  never wrote, and the turboquant KV buffers were `torch.empty`, so those reads saw recycled fp16 bits that differ
+  between processes. With the buffers zeroed (65c291e6), a fresh eager server and a fresh graph server given the same
+  requests agree bitwise on all 4 mixed plain-decode pairs (1+3, 3+1, 3+2, 2+3; 312 rows) and on 2 of 3 MTP pairs; the
+  MTP 3+2 pair still differs in its T = 3 verify rows (up to 0.78, same argmax and text), cause not found. Within one
+  process the higher-T row of a mixed pair still depends on history: two eager repeats differ by exactly the values an
+  eager and a graph repeat do (up to 1.2), and the eager2 vs graph2 runs are equal. The lower-T row's spare passes
+  read the stale virtual GDN/KV state its slot kept from earlier requests (a prefill zeroes only the layers it runs),
+  and some cross-row path, probably expert residency, carries that into the other row. Zeroing a slot's virtual
+  state up to T_max at prefill would remove the history term; not done.
+- C3 on graphs: greedy MTP on vs off (40 tokens) gives the same text in 15 of 28 requests across T = 1 / 2 / 3; the
+  others diverge after 12-96 chars, identically for eager and graph runs, so this is the noise floor of (a), not graphs.
+- Graph safety: the adapter and `_per_row` are pure tensor ops with Python-int indexing (no host sync, no
+  shape-dependent allocation); decode and verify batches have at most 6 rows, so `_row_chunks` never splits them.
