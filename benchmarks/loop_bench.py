@@ -2,7 +2,8 @@
 
     python benchmarks/loop_bench.py [URL] [--passes 1,2,3] [--tokens 256] [--runs 2] [--json OUT]
 
-The server must run with --enable-timings-report: every figure comes from the per-request ``timings`` block, so tok/s is
+The server must run with --enable-timings-report: every figure comes from the per-request ``timings`` block (streamed with
+``timings_per_token``), so tok/s is
 (tokens - 1) / predicted_ms, the scheduler's span from the first to the last committed token of that request (the decode
 steps and the scheduling between them; no prefill, queueing, HTTP or detokenizing). Requests are greedy, thinking off,
 ``ignore_eos``, with T set by the ``loop_passes`` request field. Scenarios per T: one request alone, two concurrent requests at
@@ -27,15 +28,19 @@ PROMPTS = [
 
 
 def complete(url: str, prompt: str, passes: int, tokens: int) -> dict:
+    # streamed with per-token timings: the last chunk carrying a timings block has the request's final counts
     body = {
         "model": "default", "messages": [{"role": "user", "content": prompt}], "max_tokens": tokens, "temperature": 0,
         "ignore_eos": True, "loop_passes": passes, "chat_template_kwargs": {"enable_thinking": False},
+        "stream": True, "timings_per_token": True,
     }
     req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
+    t = None
     with urllib.request.urlopen(req, timeout=1800) as response:
-        out = json.load(response)
-    t = out.get("timings")
+        for line in response:
+            if line.startswith(b"data:") and line.strip() != b"data: [DONE]":
+                t = json.loads(line[5:]).get("timings") or t
     if t is None:
         raise SystemExit("no timings in the response: start the server with --enable-timings-report")
     steps = t["predicted_n"] - 1
