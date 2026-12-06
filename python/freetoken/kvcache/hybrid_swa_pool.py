@@ -444,12 +444,13 @@ class HybridSWAKVCache(BaseKVCachePool):
         k_norm = v_scale = v_zero = scale_buffer = None
         if kv_cache_dtype == "turboquant_4bit_nc":
             elem_dim = head_dim // 2  # two 4-bit codes per byte
-            buffer = torch.empty(
+            # zeros: an unwritten fp16 norm or scale can hold NaN/Inf bits (see MHAKVCache._allocate)
+            buffer = torch.zeros(
                 (2, num_layers, outer_size, inner_size, local_kv_heads, elem_dim), device=device, dtype=torch.uint8
             )
-            k_norm = torch.empty((num_layers, outer_size, inner_size, local_kv_heads), device=device, dtype=torch.float16)
-            v_scale = torch.empty_like(k_norm)
-            v_zero = torch.empty_like(k_norm)
+            k_norm = torch.zeros((num_layers, outer_size, inner_size, local_kv_heads), device=device, dtype=torch.float16)
+            v_scale = torch.zeros_like(k_norm)
+            v_zero = torch.zeros_like(k_norm)
         else:
             elem_dim = kv_format.elem_dim(head_dim)
             new = torch.zeros if kv_format.quantized else torch.empty

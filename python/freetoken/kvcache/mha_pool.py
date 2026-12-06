@@ -101,11 +101,13 @@ class MHAKVCache(BaseKVCachePool):
         )
         meta_shape = (*shape[:-1],)
         self._kv_buffer = None
-        self._k_buffer = torch.empty(shape, device=self._device, dtype=torch.uint8)
-        self._v_buffer = torch.empty_like(self._k_buffer)
-        self._k_scale = torch.empty(meta_shape, device=self._device, dtype=torch.float16)
-        self._v_scale = torch.empty_like(self._k_scale)
-        self._v_zero = torch.empty_like(self._k_scale)
+        # zeros: an unwritten fp16 scale can hold NaN/Inf bits, and a looped model's spare passes (rows past their own
+        # pass count) read virtual layers their prefill never wrote
+        self._k_buffer = torch.zeros(shape, device=self._device, dtype=torch.uint8)
+        self._v_buffer = torch.zeros_like(self._k_buffer)
+        self._k_scale = torch.zeros(meta_shape, device=self._device, dtype=torch.float16)
+        self._v_scale = torch.zeros_like(self._k_scale)
+        self._v_zero = torch.zeros_like(self._k_scale)
 
     def _alloc(self, num_storage_layers: int, num_pages: int, page_size: int, local_kv_heads: int) -> None:
         self._num_pages = num_pages
