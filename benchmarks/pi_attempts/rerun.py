@@ -11,7 +11,11 @@ after the running attempts.
 until the server's /v1/models root path contains SUBSTR, so a watchdog restart onto the usual model never runs under it.
 
 Usage: rerun.py BASE --tag hungretry [--server rx6800] [--parallel 1] [--ids FILE.json | --low-turn-timeouts 15]
-       [--policy LABEL] [--expect-model SUBSTR]
+       [--policy LABEL] [--expect-model SUBSTR] [--agent-timeout SECS]
+
+--agent-timeout changes the agent's wall-clock limit, e.g. to give a slower server arm the same token budget. [--agent-timeout SECS]
+
+--agent-timeout raises or lowers the agent's wall-clock limit, e.g. to give a slower server arm the same token budget.
 """
 import argparse
 import json
@@ -43,7 +47,10 @@ def main():
     p.add_argument("--parallel", type=int, default=1)
     p.add_argument("--policy", default="")
     p.add_argument("--expect-model", default="")
+    p.add_argument("--agent-timeout", type=int, default=0, help="seconds an agent may run (default: runner.AGENT_TIMEOUT)")
     a = p.parse_args()
+    if a.agent_timeout:
+        runner.AGENT_TIMEOUT = a.agent_timeout
     base = Path(a.base)
     runner.ARGS = argparse.Namespace(attempts=1)
     db = runner.DB(base / "attempts.db")
