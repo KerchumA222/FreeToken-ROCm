@@ -265,3 +265,34 @@ since the extra passes re-run core-layer MoE.
    in places; v1 refuses the CPU lane, and disk-tier admission needs an audit before use with loops.
 8. **Host RAM**: GDN spill snapshots grow 1.8x at T_max=3.
 9. **Batch-max waste** grows with `max_running_req`; fine at 2, revisit (route deactivation or LoopDuet) above that.
+
+## Status (2026-12-06)
+
+Task (a) is implemented, plus the effort -> T map of (c) (`--loop-adapter`, `--loop-max-passes`, `--loop-effort-map` /
+`FREETOKEN_LOOP_EFFORT_MAP`, the `loop_passes` extension field on chat and completions). Batches with T > 1 run eagerly;
+T = 1 batches keep their graphs. Deviations: the disk tier is refused with an adapter as well as the CPU lane (risk 7),
+every drafter except in-tree MTP is refused, and the adapter takes ~45 MB of fp32 on the GPU, not ~25 MB. A T = 1 row in
+a looped decode batch crosses the hook layers without the deferred combine, so it is not bitwise equal to the same row in
+a T = 1 batch.
+
+Measured on the 6800 (UD-Q4_K_XL + MTP, 262k context, adapter `loop/ckpt_best`, T_max 3):
+
+- VRAM: the auto split gives 2703 expert slots instead of 3746 (-1043, ~2.1 GiB, as estimated); KV + state 1.58 -> 2.73 GiB.
+- Lone decode (live settings, skip 0.1, 600 tokens): T = 1 64 tok/s with graphs, 25 tok/s eager; T = 2 17-21 and T = 3
+  15-16 tok/s eager. Eager launch overhead, not the extra passes, is most of the gap, so (b) is the speed work.
+- Prefill (~1.8k-token prompts, GEMM pick off): 1000 / 740 / 590 tok/s at T = 1 / 2 / 3.
+- C1: with `FREETOKEN_PREFILL_GEMM_PICK=0` (the pick times kernels per process, so numerics differ between any two
+  starts), 169 forwards / 499 logit rows of three greedy T = 1 requests (prefill, eager decode, MTP verify graphs) are
+  bitwise equal with and without the adapter.
+- C4: the GDN virtual-id verify/commit test passes on the GPU.
+- C6: P at T = 2, then P + suffix at T = 2 reuses 1600 tokens; the same request at T = 1 and T = 3 reuses none.
+- C9: GGUF `blk.0.hc_attn_norm` - 1 equals HF `layers.0.attn_hyper_connection.hc_norm.weight` in all 8192 values with no
+  stream permutation (permuted streams differ by up to 8.5).
+- C2, C3, C5 are limited by a pre-existing noise floor: the same prompt sent twice to one server already gives logits
+  up to 3.6 apart at T = 1 (2.4 / 2.8 at T = 2 / 3), so greedy text diverges between repeats. Within it: chunked vs one
+  prefill of 4856 tokens differs by 3.8 / 2.0 / 2.5 at T = 1 / 2 / 3 (same argmax); prefill vs decode at the same
+  position by 2.8 (T = 1) and 2.3 (T = 3); greedy text with MTP on vs off diverges after 12-67 chars at T = 1 and 66-296
+  chars at T = 2 / 3; T = 1 + T = 3 pairs diverge from their solo runs after 24-462 chars (T = 1 pair: 138-186).
+- C8: NLL of 35 Qwen4-written assistant texts (64.7k tokens): 1.3256 / 1.3305 / 1.3277 nats/token at T = 1 / 2 / 3;
+  per text T = 2 is +0.0051 (se 0.0020) and T = 3 +0.0022 (se 0.0023). No layout or cache bug shows, and no gain either.
+- Not done: C7 and graphs at T > 1 (task b), the bench script.
