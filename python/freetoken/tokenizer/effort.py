@@ -335,3 +335,36 @@ def _renderings_differ(a: Any, b: Any) -> bool:
         return bool(a != b)
     except Exception:  # noqa: BLE001 -- exotic tensor comparison; treat as divergence
         return True
+
+
+#: Core passes per reasoning effort for a model served with --loop-adapter; "off" is a disabled thought.
+DEFAULT_LOOP_EFFORT_MAP: dict[str, int] = {
+    "none": 1, "off": 1, "minimal": 1, "low": 1, "medium": 1, "high": 2, "xhigh": 3, "max": 3,
+}
+
+
+def parse_loop_effort_map(spec: str | None) -> dict[str, int]:
+    """``"high=2,xhigh=3"`` -> the effort -> passes map: the listed entries over :data:`DEFAULT_LOOP_EFFORT_MAP`."""
+    table = dict(DEFAULT_LOOP_EFFORT_MAP)
+    for item in (spec or "").replace(" ", "").split(","):
+        if not item:
+            continue
+        name, sep, value = item.partition("=")
+        name = name.lower()
+        if not sep or name not in table or not value.isdigit() or int(value) < 1:
+            raise ValueError(
+                f"loop effort map entry {item!r}: expected <effort>=<passes >= 1> with effort one of {', '.join(table)}"
+            )
+        table[name] = int(value)
+    return table
+
+
+def loop_passes_for(chat_template_kwargs: dict[str, Any] | None, effort_map: dict[str, int]) -> int:
+    """Core passes for a request from its folded template kwargs: a disabled thought reads as "off", no effort as 1."""
+    ctk = chat_template_kwargs or {}
+    if ctk.get("enable_thinking") is False or ctk.get("thinking") is False or ctk.get("thinking_mode") == "disabled":
+        return effort_map["off"]
+    effort = ctk.get("reasoning_effort")
+    if not isinstance(effort, str):
+        return 1
+    return effort_map.get(effort.strip().lower(), 1)

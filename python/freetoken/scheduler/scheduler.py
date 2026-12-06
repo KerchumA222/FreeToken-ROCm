@@ -773,6 +773,8 @@ class Scheduler(SchedulerIOMixin):
             spec.snap_slots = spec.snap_slots[:k]
         batch.reqs = batch.reqs[:n]
         batch.padded_reqs = batch.padded_reqs[:n]
+        if batch.loop_rows is not None:
+            batch.loop_rows = batch.loop_rows[:n]
         batch.positions = batch.positions[:n]
         if batch.mrope_positions is not None:
             batch.mrope_positions = batch.mrope_positions[:, :n]
@@ -1021,6 +1023,8 @@ class Scheduler(SchedulerIOMixin):
                 logger.warning_rank0(
                     f"Adjust max_tokens to {max_output_len} for request {msg.uid}."
                 )
+            # fixed for the request's life from here: its radix branch and its prefill batches key on it
+            msg.sampling_params.loop_passes = max(1, min(int(msg.sampling_params.loop_passes), getattr(self.config, "loop_passes_max", 1)))
             self.prefill_manager.add_one_req(msg)
         elif isinstance(msg, AbortBackendMsg):
             logger.debug_rank0("Aborting request %d", msg.uid)
@@ -1326,7 +1330,14 @@ class Scheduler(SchedulerIOMixin):
                 marks[name] = marks.get(name, 0.0) + now - mark_t
                 mark_t = now
 
+        if getattr(self.config, "loop_passes_max", 1) > 1:
+            # before the padding: a looped batch does not take the T=1 graphs
+            batch.loop_passes = max(_loop_passes(r) for r in batch.reqs)
         self.engine.graph_runner.pad_batch(batch)
+        if getattr(batch, "loop_passes", 1) > 1 and not batch.is_prefill:
+            counts = [_loop_passes(r) for r in batch.padded_reqs]
+            if any(c != batch.loop_passes for c in counts):
+                batch.loop_rows = _to_device(counts, self.device).to(torch.int32)
         if not batch.is_prefill:
             # Free each decoding request's now-out-of-window SWA slots BEFORE the alloc below,
             # so they can back the new token -- this is what bounds the per-request swa
@@ -1507,6 +1518,12 @@ def spec_depth_cap(batch_size: int, caps: str, default: int) -> int:
     if not values or batch_size < 1:
         return default
     return values[min(batch_size, len(values)) - 1]
+
+
+def _loop_passes(req) -> int:
+    """A row's core passes; padding rows (no sampling params) run one."""
+    params = req.sampling_params
+    return 1 if params is None else params.loop_passes
 
 
 def _to_device(values: List[int], device: torch.device) -> torch.Tensor:

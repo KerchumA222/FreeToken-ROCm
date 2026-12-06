@@ -35,6 +35,13 @@ _SWA_RETAIN_GAP = 16
 # can be wider than a token's whole KV.
 _STATE_EVICTION_INTERVAL = 16
 
+# a looped request's first key packs its pass count above the first token id (_req_keys)
+_LOOP_TAG_ID_LIMIT = 1 << 20
+
+
+def _loop_passes(req) -> int:
+    return getattr(getattr(req, "sampling_params", None), "loop_passes", 1)
+
 
 Spans = Tuple[Tuple[int, int], ...]
 
@@ -182,14 +189,16 @@ class CacheManager:
         input_len = req.input_len
         assert input_len > 0, "Input length must be greater than 0."
         limit = input_len - 1 if max_len is None else max(0, min(input_len - 1, max_len))
-        ids = self._keys(req.input_ids, limit)
+        ids = self._req_keys(req, limit)
         if self.is_swa:
             from freetoken.kvcache.swa_radix_cache import SWACacheHandle
             m = self.prefix_cache.match_prefix(ids)
             return MatchResult(SWACacheHandle(m.cached_len, m.node, m.kv_indices))
         if self.is_hybrid:
             from freetoken.kvcache.hybrid_radix_cache import HybridCacheHandle
-            m = self.durable_prefixes.match(req, limit) if self.durable_prefixes is not None and not req.mm_items else None
+            # durable prefixes are saved from and served to one-pass requests only
+            durable = self.durable_prefixes is not None and not req.mm_items and _loop_passes(req) == 1
+            m = self.durable_prefixes.match(req, limit) if durable else None
             if m is None:
                 m = self.match_hybrid(ids)
             return MatchResult(
@@ -476,7 +485,7 @@ class CacheManager:
         #                                           We should free it if the request has finished.
         page_indices = self.page_table[req.table_idx, : req.cached_len]
         old_handle = req.cache_handle
-        insert_ids = self._keys(req.input_ids, req.cached_len)
+        insert_ids = self._req_keys(req, req.cached_len)
         cached_len, new_handle = self.prefix_cache.insert_prefix(insert_ids, page_indices[: len(insert_ids)])
         # unlock until all operations on handle is done
         self.unlock(old_handle)
@@ -531,7 +540,7 @@ class CacheManager:
                 and 0 < L <= req.cached_len
                 and align_down(L, self.page_size) == L
                 and req.mamba_ping_pong is not None
-                and len(keys := self._keys(req.input_ids, L, namespace=req.durable_namespace)) == L
+                and len(keys := self._req_keys(req, L)) == L
             ):
                 frozen_idx = 1 - req.mamba_next_track_idx
                 frozen = req.mamba_ping_pong[frozen_idx]
@@ -547,7 +556,7 @@ class CacheManager:
             # remain as reuse points).
             insert_len = align_down(req.cached_len, self.page_size)
             keep_live = False
-            keys = self._keys(req.input_ids, insert_len, namespace=req.durable_namespace)
+            keys = self._req_keys(req, insert_len)
             if insert_len == req.cached_len and insert_len > 0 and len(keys) == insert_len:
                 prefix_len, mamba_exist = self.prefix_cache.insert(keys, page_indices[:insert_len], req.linear_slot_idx)
                 self.unlock(old_handle)
@@ -563,7 +572,7 @@ class CacheManager:
         L = req.mamba_last_track_seqlen
         if L is None:
             return  # no ×64 boundary crossed this chunk; req keeps its pages (committed later)
-        keys = self._keys(req.input_ids, L, namespace=req.durable_namespace)
+        keys = self._req_keys(req, L)
         if align_down(L, self.page_size) != L or len(keys) != L:
             # page_size>1, or a lookahead key short of the token after L: insert would attach a
             # state that encodes L tokens to a SHORTER node -- a future hit would COW-restore an
@@ -844,6 +853,19 @@ class CacheManager:
     def _free(self, indices: torch.Tensor) -> None:
         if len(indices) > 0:
             self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
+
+    def _req_keys(self, req, n: int) -> torch.Tensor:
+        """Radix keys of a request's first ``n`` positions. A looped request (``loop_passes`` T > 1) gets its own branch:
+        its pages and GDN snapshots carry T passes of state, so ``keys[0]`` becomes ``-(1 << 30) - (T << 20) - ids[0]``,
+        below every durable namespace (-1 ..) and still binding the first token."""
+        keys = self._keys(req.input_ids, n, namespace=getattr(req, "durable_namespace", None))
+        passes = _loop_passes(req)
+        if passes > 1 and len(keys):
+            first = int(req.input_ids[0])
+            assert 0 <= first < _LOOP_TAG_ID_LIMIT and passes < 1 << 9, (first, passes)
+            keys = keys.clone()
+            keys[0] = -(1 << 30) - (passes << 20) - first
+        return keys
 
     def _keys(self, ids: torch.Tensor, n: int, *, namespace: int | None = None) -> torch.Tensor:
         """Radix keys of the first ``n`` positions of ``ids``; with radix_lookahead, fewer when the token after them is not known yet."""

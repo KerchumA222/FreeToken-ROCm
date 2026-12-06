@@ -129,27 +129,24 @@ class GatedDeltaNet(BaseOP):
     def _conv_weight(self) -> torch.Tensor:
         return self.conv1d.weight.squeeze(1)  # [conv_dim, kernel] for the fused kernel
 
-    def _conv_prefill(self, conv_in, pool, cu_seqlens, cache_indices, has_initial_state) -> torch.Tensor:
+    def _conv_prefill(self, conv_in, pool, li, cu_seqlens, cache_indices, has_initial_state) -> torch.Tensor:
         """Varlen causal conv (fused sgl_kernel) with silu; reads/updates each request's
         conv state in place by ``cache_indices`` slot. ``conv_in`` [total, conv_dim].
         ``cu_seqlens`` / ``cache_indices`` / ``has_initial_state`` come from FLAMetadata."""
-        li = pool.local_index(self.layer_id)
         # [conv_dim, total]; channel-last keeps it a view of the token-major input
         x = conv_in.t() if ENV.GDN_CONV_CHANNEL_LAST else conv_in.transpose(0, 1).contiguous()
         out = causal_conv1d_varlen(x, self._conv_weight(), pool.conv_states[li],
                                    cu_seqlens, cache_indices, has_initial_state)
         return out.transpose(0, 1)  # [total, conv_dim]
 
-    def _conv_decode(self, conv_in: torch.Tensor, table_idx: torch.Tensor, pool) -> torch.Tensor:
+    def _conv_decode(self, conv_in: torch.Tensor, table_idx: torch.Tensor, pool, li: int) -> torch.Tensor:
         """Single-token causal conv update (fused sgl_kernel) by ``table_idx`` slot;
         updates conv state in place, no host loop -> CUDA-graph capturable.
         ``conv_in`` [B, conv_dim] -> silu(conv) [B, conv_dim]."""
-        li = pool.local_index(self.layer_id)
         return causal_conv1d_decode(conv_in, pool.conv_states[li], self._conv_weight(), table_idx)
 
-    def _conv_verify(self, conv_in: torch.Tensor, fla, pool) -> torch.Tensor:
+    def _conv_verify(self, conv_in: torch.Tensor, fla, pool, li: int) -> torch.Tensor:
         """Causal conv over a verify batch's rows: rolls the live conv state as if every row were accepted and parks each row's window in ``fla.verify_scratch``."""
-        li = pool.local_index(self.layer_id)
         total = conv_in.shape[0]
         bs = fla.cu_seqlens.numel() - 1
         # free views both ways: the conv reads any strides and writes token-major output
@@ -187,7 +184,7 @@ class GatedDeltaNet(BaseOP):
 
     def _decode_rows(self, conv_in, a, b, idx, pool, li, cu_seqlens, dtype) -> torch.Tensor:
         """One token per request through the decode conv + recurrence, updating slots ``idx`` in place."""
-        mixed = self._conv_decode(conv_in, idx, pool)  # [B, conv_dim]
+        mixed = self._conv_decode(conv_in, idx, pool, li)  # [B, conv_dim]
         B = mixed.shape[0]
         qf, kf, vf = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
         q = qf.reshape(1, B, self.num_k_heads, self.head_k_dim).to(dtype)
@@ -236,7 +233,7 @@ class GatedDeltaNet(BaseOP):
         x = conv_in.view(rows, B, self.conv_dim).permute(1, 2, 0)  # [B, conv_dim, rows], strided
         prior = conv.index_select(0, idx)[..., :state_len]  # the window before this verify (the kernel keeps it first)
         window = torch.cat([prior, x], dim=-1)  # built before the conv, which may update its input in place
-        mixed = self._conv_decode(x, idx, pool).transpose(1, 2).reshape(B * rows, self.conv_dim)  # request-major
+        mixed = self._conv_decode(x, idx, pool, li).transpose(1, 2).reshape(B * rows, self.conv_dim)  # request-major
         dst = torch.cat(spec.snap_slots[:k])  # step-major, like the stack below
         conv[:, :, :state_len].index_copy_(
             0, dst, torch.stack([window[:, :, s + 1 : s + 1 + state_len] for s in range(k)]).flatten(0, 1).to(conv.dtype)
@@ -292,7 +289,9 @@ class GatedDeltaNet(BaseOP):
         # the vector GEMV reads only the blocks; the float input gives it the shape and dtype
         return proj.quant_method.kernel.apply(proj, core.new_empty(total, self.value_dim), xq=xq)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, cache_layer_id: int | None = None) -> torch.Tensor:
+        """``cache_layer_id``: the state-pool layer this call reads and writes, when it is not ``layer_id`` (a looped model's
+        later passes of this layer keep their own state under cache-only ids)."""
         ctx = get_global_ctx()
         batch = ctx.batch
         pool = ctx.linear_state_pool
@@ -318,7 +317,7 @@ class GatedDeltaNet(BaseOP):
             proj = self.in_proj.forward(hidden_states)
             conv_in, z, b, a = torch.split(proj, self._in_proj_split, dim=-1)
         z = z.reshape(total, self.num_v_heads, self.head_v_dim)
-        li = pool.local_index(self.layer_id)
+        li = pool.local_index(self.layer_id if cache_layer_id is None else cache_layer_id)
 
         spec = getattr(batch, "spec", None)
         if spec is not None:
@@ -334,9 +333,9 @@ class GatedDeltaNet(BaseOP):
 
             verify = batch.phase == "verify"
             if verify:
-                mixed = self._conv_verify(conv_in, fla, pool)
+                mixed = self._conv_verify(conv_in, fla, pool, li)
             else:
-                mixed = self._conv_decode(conv_in, fla.cache_indices, pool)  # [B, conv_dim]
+                mixed = self._conv_decode(conv_in, fla.cache_indices, pool, li)  # [B, conv_dim]
             qf, kf, vf = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
             q = qf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
             k = kf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
@@ -354,7 +353,7 @@ class GatedDeltaNet(BaseOP):
             from freetoken.kernel.fla import chunk_gated_delta_rule
 
             mixed = self._conv_prefill(
-                conv_in, pool, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state)
+                conv_in, pool, li, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state)
             # fla chunk handles GQA in-kernel: q/k stay at num_k_heads, v at num_v_heads.
             qf, kf, vf = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
             q = qf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)

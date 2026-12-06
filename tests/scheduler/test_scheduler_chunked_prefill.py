@@ -152,6 +152,21 @@ def test_batched_prefill_carries_each_new_prompt_admission():
     assert batch.prompt_admissions == [(1, 3, 0), (2, 5, 0)]
 
 
+def test_a_prefill_batch_holds_one_loop_pass_count():
+    """A looped forward runs one pass count over the whole prefill batch: the next request of another count waits."""
+    from freetoken.core import SamplingParams
+    from freetoken.scheduler.utils import PendingReq
+
+    _cm, _tm, _dm, pm = _build_managers(num_pages=64)
+    pm.pending_list = [
+        PendingReq(uid, torch.arange(3, dtype=torch.int32), SamplingParams(max_tokens=2, loop_passes=passes))
+        for uid, passes in ((1, 2), (2, 2), (3, 1), (4, 2))
+    ]
+    assert [r.uid for r in pm.schedule_next_batch(64).reqs] == [1, 2]
+    assert [r.uid for r in pm.schedule_next_batch(64).reqs] == [3]
+    assert [r.uid for r in pm.schedule_next_batch(64).reqs] == [4]
+
+
 def test_chunked_reqs_share_one_stats_stamped_at_the_first_chunk():
     """The queue span ends and the prompt span starts when the FIRST chunk launches, and
     every chunk Req shares one ReqStats, so the token stamps the final chunk's drain

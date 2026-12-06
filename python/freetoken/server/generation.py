@@ -206,6 +206,8 @@ class GenSpec:
     template_tools: list[dict[str, Any]] | None = None   # tools the model sees (TokenizeMsg.tools)
     parser_tools: list[dict[str, Any]] | None = None     # tools for FunctionCallParser; None disables parsing
     inline_system_policy: str | None = None
+    # core passes of a looped model asked for outright (OpenAI extension field); None = from the reasoning effort
+    loop_passes: int | None = None
 
     @property
     def parse_tools(self) -> bool:
@@ -383,6 +385,15 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
     refs = collect_image_refs(spec.messages)
     images = await _resolve_images(refs, state) if refs else None
     uid = state.new_user()
+    config = getattr(state, "config", None)
+    if getattr(config, "loop_adapter", None):
+        from freetoken.tokenizer.effort import loop_passes_for
+
+        # every route has folded its effort into the template kwargs by now; the scheduler clamps to --loop-max-passes
+        spec.sampling_params.loop_passes = (
+            spec.loop_passes if spec.loop_passes is not None
+            else loop_passes_for(spec.chat_template_kwargs, config.loop_effort_table)
+        )
     await state.send_one(
         TokenizeMsg(
             uid=uid,

@@ -159,6 +159,13 @@ class EngineConfig:
     speculative_num_draft_tokens: int = 1
     speculative_draft_model_path: str | None = None
     speculative_draft_device: str = "gpu"
+    # --loop-adapter: a qwen4_exp loop adapter (directory or ckpt .safetensors); requests then run its core up to
+    # loop_passes_max times, the count picked per request from its reasoning effort (loop_effort_map)
+    loop_adapter: str | None = None
+    # --loop-max-passes: the most core passes a request gets (sizes the per-pass caches); 0 = the adapter's max_trained_passes
+    loop_max_passes: int = 0
+    # --loop-effort-map: "effort=passes,..." over the built-in map; None reads FREETOKEN_LOOP_EFFORT_MAP
+    loop_effort_map: str | None = None
 
     @property
     def kv_format(self) -> KVFormat:
@@ -209,6 +216,11 @@ class EngineConfig:
                 raise ValueError("--speculative-algorithm ngram supports at most 7 draft tokens per step")
             if self.speculative_algorithm in ("dspark", "dfly2") and not self.speculative_draft_model_path:
                 raise ValueError(f"--speculative-algorithm {self.speculative_algorithm} requires --speculative-draft-model-path")
+        if self.loop_max_passes < 0:
+            raise ValueError(f"--loop-max-passes must be at least 1 (0 = the adapter's), got {self.loop_max_passes}")
+        if self.loop_max_passes and not self.loop_adapter:
+            raise ValueError("--loop-max-passes needs --loop-adapter")
+        self.loop_effort_table  # a malformed map fails at startup, not on the first request
         if self.online_quant_modules and not self.online_quant:
             raise ValueError("--online-quant-modules names the modules --online-quant converts; pass --online-quant too")
         if self.online_quant is not None and self.online_quant not in (known := sorted(str(k) for k in online_kinds())):
@@ -270,7 +282,38 @@ class EngineConfig:
             from freetoken.speculative.mtp import with_draft_layer
 
             model_config = with_draft_layer(model_config)
+        if self.loop_adapter:
+            from freetoken.models.qwen4_exp.config import with_loop_layers
+
+            # after the draft block: the loop's cache ids start past it
+            model_config = with_loop_layers(model_config, self.loop_adapter_config, self.loop_passes_max)
         return model_config
+
+    @cached_property
+    def loop_adapter_config(self):
+        """The --loop-adapter's LoopAdapterConfig (None without one)."""
+        if not self.loop_adapter:
+            return None
+        from freetoken.models.qwen4_exp.loop_adapter import read_loop_adapter_config
+
+        return read_loop_adapter_config(self.loop_adapter)
+
+    @property
+    def loop_passes_max(self) -> int:
+        """The most core passes a request runs: 1 without a loop adapter."""
+        if not self.loop_adapter:
+            return 1
+        return self.loop_max_passes or self.loop_adapter_config.max_trained_passes
+
+    @cached_property
+    def loop_effort_table(self) -> dict[str, int]:
+        """Reasoning effort -> core passes (--loop-effort-map, else FREETOKEN_LOOP_EFFORT_MAP, over the built-in map)."""
+        import os
+
+        from freetoken.tokenizer.effort import parse_loop_effort_map
+
+        spec = self.loop_effort_map if self.loop_effort_map is not None else os.environ.get("FREETOKEN_LOOP_EFFORT_MAP")
+        return parse_loop_effort_map(spec)
 
     @cached_property
     def mtp_source(self):

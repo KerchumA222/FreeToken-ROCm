@@ -205,6 +205,14 @@ def _read_config(path: Path) -> tuple[LoopAdapterConfig, bool]:
     return config, is_alesha
 
 
+def read_loop_adapter_config(path_or_dir: str | Path) -> LoopAdapterConfig:
+    """The adapter's config from its JSON sidecar, without reading the tensors (sizes the loop caches at config time)."""
+    path = Path(path_or_dir).expanduser()
+    if path.is_dir():
+        path = path / "ckpt_best.safetensors"
+    return _read_config(path.with_suffix(".json"))[0]
+
+
 def load_loop_adapter(
     path_or_dir: str | Path,
     *,

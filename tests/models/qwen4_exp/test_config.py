@@ -342,3 +342,82 @@ def test_the_engine_serves_the_model_card_1m_recipe(tmp_path):
     plain = EngineConfig(model_path=str(tmp_path), tp_info=DistributedInfo(rank=0, size=1), dtype=torch.bfloat16,
                          mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)))
     assert plain.model_config.rotary_config.scaling is None and plain.max_seq_len == 262144
+
+
+def _write_loop_adapter_config(path, **fields) -> None:
+    import json
+
+    text = _text_config()
+    loop = dict(core_start=12, core_end=28, mixer_layers=[15, 19, 23, 27], hc_count=text.hc_count,
+                hidden_size=text.hidden_size, entry_rank=8, mixer_rank=8, max_trained_passes=3)
+    loop.update(fields)
+    (path / "ckpt_best.json").write_text(json.dumps({"format": "looped-qwen4-exp-v1", "loop_config": loop}))
+
+
+def _loop_engine_config(tmp_path, **fields):
+    import torch
+
+    from freetoken.distributed import DistributedInfo
+    from freetoken.engine.config import EngineConfig
+    from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
+
+    return EngineConfig(
+        model_path=str(tmp_path / "ckpt"), tp_info=DistributedInfo(rank=0, size=1), dtype=torch.bfloat16,
+        mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)), loop_adapter=str(tmp_path / "loop"), **fields,
+    )
+
+
+@pytest.mark.parametrize("max_passes", [2, 3])
+@pytest.mark.parametrize("mtp", [False, True], ids=["plain", "mtp"])
+def test_loop_cache_ids_follow_the_decoder_and_draft_layers(tmp_path, mtp, max_passes):
+    """--loop-adapter: every extra pass of a core layer gets one cache id in its layer's group, numbered after the decoder
+    layers and the MTP draft block, so the pools size them and nothing aliases a decoder or draft layer."""
+    from freetoken.models.qwen4_exp.config import with_loop_layers
+    from freetoken.models.qwen4_exp.loop_adapter import read_loop_adapter_config
+    from freetoken.speculative.mtp import with_draft_layer
+
+    _write_loop_adapter_config(tmp_path)
+    model = parse_config(_hf_config())
+    if mtp:
+        model = with_draft_layer(model)
+    model = with_loop_layers(model, read_loop_adapter_config(tmp_path), max_passes)
+    plan = model.qwen4_args.loop
+    n, draft, passes = model.num_layers, int(mtp), max_passes
+    groups = {g.name: g for g in model.attention_groups}
+    full, linear = groups["full"], groups["linear"]
+    assert plan.max_passes == passes and plan.base == n + draft
+    assert [plan.cache_id(0, lid) for lid in range(n)] == list(range(n))
+    virtual = [plan.cache_id(p, lid) for p in range(1, passes) for lid in range(12, 28)]
+    assert virtual == list(range(n + draft, n + draft + 16 * (passes - 1)))
+    for p in range(1, passes):
+        for lid in range(12, 28):
+            assert (plan.cache_id(p, lid) in full.layer_ids) == (lid in full.layer_ids)
+            assert (plan.cache_id(p, lid) in linear.layer_ids) == (lid in linear.layer_ids)
+    # one KV id per decoder layer, draft block and virtual layer, each in exactly one group
+    assert model.kv_layer_count == n + draft + 16 * (passes - 1)
+    assert sorted(full.layer_ids + linear.layer_ids) == list(range(model.kv_layer_count))
+    assert (n in full.layer_ids) == mtp
+    assert full.num_index_layers == len(full.layer_ids) == 12 + draft + 4 * (passes - 1)
+    assert len(linear.layer_ids) == 36 + 12 * (passes - 1)
+    assert plan.moe_order(1) is None
+    assert plan.moe_order(passes) == (*range(28), *(tuple(range(12, 28)) * (passes - 1)), *range(28, n))
+
+
+def test_the_engine_sizes_the_loop_from_the_adapter(tmp_path):
+    (tmp_path / "ckpt").mkdir()
+    (tmp_path / "loop").mkdir()
+    _write_checkpoint_config(tmp_path / "ckpt")
+    _write_loop_adapter_config(tmp_path / "loop")
+    config = _loop_engine_config(tmp_path)
+    assert config.loop_passes_max == 3  # the adapter's max_trained_passes
+    assert config.model_config.qwen4_args.loop.max_passes == 3
+    assert config.model_config.kv_layer_count == 48 + 32
+
+
+def test_loop_adapter_of_another_geometry_is_refused(tmp_path):
+    (tmp_path / "ckpt").mkdir()
+    (tmp_path / "loop").mkdir()
+    _write_checkpoint_config(tmp_path / "ckpt")
+    _write_loop_adapter_config(tmp_path / "loop", hc_count=2)
+    with pytest.raises(ValueError, match="hc_count"):
+        _loop_engine_config(tmp_path).model_config

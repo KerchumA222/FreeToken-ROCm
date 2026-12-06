@@ -471,7 +471,11 @@ class GraphRunner:
     def can_replay_verify(self, batch: Batch) -> bool:
         """A verify of a captured request count and depth."""
         spec = batch.spec
-        return spec is not None and spec.step is None and (spec.num_reqs, spec.k) in self.verify_graphs
+        # the verify graphs are captured on the one-pass forward; a looped verify runs eagerly
+        return (
+            spec is not None and spec.step is None and getattr(batch, "loop_passes", 1) == 1
+            and (spec.num_reqs, spec.k) in self.verify_graphs
+        )
 
     def replay_verify(self, batch: Batch, with_tail: bool) -> tuple[torch.Tensor, tuple | None]:
         """Replay the verify's graph: (logits of its rows, the tail's (tokens, drafts, confidence) or None).
@@ -503,6 +507,9 @@ class GraphRunner:
     def can_use_cuda_graph(self, batch: Batch) -> bool:
         # the MTP draft head reads every row's hidden state after the forward, outside any graph
         if getattr(batch, "capture_hidden", False) or getattr(batch, "spec", None) is not None:
+            return False
+        # graphs hold the one-pass forward; a looped batch (--loop-adapter, T > 1) runs eagerly
+        if getattr(batch, "loop_passes", 1) > 1:
             return False
         return (
             batch.phase == self.phase

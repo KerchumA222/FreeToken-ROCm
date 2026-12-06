@@ -67,13 +67,13 @@ def _make_layer(ratio: int, output_gate: str, seed: int = 0):
     return op, ref
 
 
-def _ctx(monkeypatch, ratio: int, num_slots: int = 8) -> Context:
+def _ctx(monkeypatch, ratio: int, num_slots: int = 8, layer_ids: tuple[int, ...] = (0,)) -> Context:
     import freetoken.core as core
     from freetoken.kvcache.linear_state_pool import LinearStatePool
 
     num_k, num_v = HEADS[ratio]
     group = LinearGatedDeltaGroupConfig(
-        name="linear", layer_ids=(0,), num_key_heads=num_k, num_value_heads=num_v,
+        name="linear", layer_ids=layer_ids, num_key_heads=num_k, num_value_heads=num_v,
         key_head_dim=HEAD_DIM, value_head_dim=HEAD_DIM, conv_kernel_dim=CONV_K,
         output_gate="sigmoid",
     )
@@ -150,3 +150,56 @@ def test_prefill_decode_and_verify_match_reference(monkeypatch, ratio, output_ga
     for i, h in enumerate(seqs):
         want = _ref_out(ref, torch.cat([h, last[i:i + 1]]))[-1]
         torch.testing.assert_close(dec[i].float(), want, rtol=RTOL, atol=ATOL)
+
+
+def test_a_cache_layer_id_keeps_its_own_state_through_verify_and_commit(monkeypatch):
+    """A looped pass of the layer runs on a cache-only state-pool layer (``cache_layer_id``): in the same batches as the
+    base layer, on its own inputs, its prefill, decode, verify and the commit's replay of a partial accept each match the
+    reference over that pass's own sequence, so neither state leaks into the other."""
+    op, ref = _make_layer(3, "sigmoid", seed=5)
+    ctx = _ctx(monkeypatch, 3, layer_ids=(0, 41))
+    lengths = [64, 300, 9]
+    ids = (None, 41)
+    reqs = [
+        Req(input_ids=torch.zeros(n, dtype=torch.int32), table_idx=i + 1, cached_len=0,
+            output_len=1, uid=i, sampling_params=SamplingParams(), cache_handle=None)
+        for i, n in enumerate(lengths)
+    ]
+    torch.manual_seed(31)
+    seqs = {cid: [torch.randn(n, HIDDEN, device=DEV, dtype=torch.bfloat16) for n in lengths] for cid in ids}
+
+    def run(phase, inputs, rows=1):
+        batch = Batch(reqs=reqs, phase=phase, rows_per_req=None if phase == "prefill" else rows)
+        batch.padded_reqs = reqs
+        with ctx.forward_batch(batch):
+            return {cid: op.forward(inputs[cid], cache_layer_id=cid) for cid in ids}
+
+    out = run("prefill", {cid: torch.cat(seqs[cid]) for cid in ids})
+    for cid in ids:
+        off = 0
+        for h, n in zip(seqs[cid], lengths):
+            torch.testing.assert_close(out[cid][off:off + n].float(), _ref_out(ref, h), rtol=RTOL, atol=ATOL)
+            off += n
+
+    nxt = {cid: torch.randn(len(lengths), HIDDEN, device=DEV, dtype=torch.bfloat16) for cid in ids}
+    out = run("decode", nxt)
+    for cid in ids:
+        seqs[cid] = [torch.cat([h, nxt[cid][i:i + 1]]) for i, h in enumerate(seqs[cid])]
+        for i, h in enumerate(seqs[cid]):
+            torch.testing.assert_close(out[cid][i].float(), _ref_out(ref, h)[-1], rtol=RTOL, atol=ATOL)
+
+    rows = {cid: torch.randn(len(lengths), K + 1, HIDDEN, device=DEV, dtype=torch.bfloat16) for cid in ids}
+    out = run("verify", {cid: rows[cid].flatten(0, 1) for cid in ids}, K + 1)
+    for cid in ids:
+        ver = out[cid].view(len(lengths), K + 1, -1)
+        for i, h in enumerate(seqs[cid]):
+            want = _ref_out(ref, torch.cat([h, rows[cid][i]]))[-(K + 1):]
+            torch.testing.assert_close(ver[i].float(), want, rtol=RTOL, atol=ATOL)
+    accepted = [2, 1, K + 1]
+    ctx.linear_state_pool.commit_verify([r.table_idx for r in reqs], accepted)
+    last = {cid: torch.randn(len(lengths), HIDDEN, device=DEV, dtype=torch.bfloat16) for cid in ids}
+    out = run("decode", last)
+    for cid in ids:
+        for i, (h, n) in enumerate(zip(seqs[cid], accepted)):
+            want = _ref_out(ref, torch.cat([h, rows[cid][i, :n], last[cid][i:i + 1]]))[-1]
+            torch.testing.assert_close(out[cid][i].float(), want, rtol=RTOL, atol=ATOL)

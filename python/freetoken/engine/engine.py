@@ -1899,6 +1899,18 @@ class Engine:
         fixed, per_token = self.spec.budget(config)
         return fixed, per_token * config.page_size
 
+    def _set_loop_moe_order(self, batch: Batch) -> None:
+        """The offload prefill stages each MoE call's layer ahead of it: give it this prefill's call order (a looped forward
+        runs the core layers once per pass)."""
+        cache = self.moe_offload_cache
+        if cache is None or not batch.is_prefill or self.config.loop_passes_max <= 1:
+            return
+        order = self.config.model_config.qwen4_args.loop.moe_order(batch.loop_passes)
+        if order is not None:
+            # an MTP head's experts ride the cache as the layers after the decoder's; its pass follows the forward
+            order += tuple(range(self.config.model_config.num_layers, cache.num_layers))
+        cache.layer_order = order
+
     def raise_if_admission_failed(self) -> None:
         """Surface a disk-tier admission that failed on the host thread inside a graph replay."""
         if self.moe_offload_cache is not None:
@@ -1907,6 +1919,7 @@ class Engine:
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits."""
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
+        self._set_loop_moe_order(batch)
         with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
             logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
         if self.cpu_moe_executor is not None:
@@ -1924,6 +1937,7 @@ class Engine:
         if spec_prefill:
             batch.features = self.spec.feature_sink(batch)
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
+        self._set_loop_moe_order(batch)
         if self.moe_offload_cache is not None and cache_probe.enabled():
             cache_probe.step(self.moe_offload_cache, batch)
         next_tokens_gpu = draft_tokens_gpu = dflash_drafts_gpu = None
@@ -2062,6 +2076,9 @@ class Engine:
             if batch.active_table_idx is not None:
                 step.active_table_idx = batch.active_table_idx[rows]
             step.spec = replace(spec, step=s)
+            step.loop_passes = batch.loop_passes
+            if batch.loop_rows is not None:
+                step.loop_rows = batch.loop_rows[rows]
             step.verify_inputs = batch.input_ids
             step.capture_hidden = True
             step.capture_hidden_taps = batch.capture_hidden_taps
@@ -2086,7 +2103,7 @@ class Engine:
             batch, token_pool, self.ctx, self.attn_backend, self.config.model_config.model_is_mrope, graphs=self.graph_runner
         )
 
-    def _dummy_prefill(self, length: int) -> None:
+    def _dummy_prefill(self, length: int, loop_passes: int = 1) -> None:
         """One ``length``-token prefill forward on the dummy request's row (restored after), token id 0 throughout.
 
         Token 0 routes to a handful of experts, so on a disk tier it reads little; the model's host context stages it like a real prefill."""
@@ -2110,7 +2127,9 @@ class Engine:
             if self.config.model_config.model_is_mrope:
                 batch.mrope_positions = batch.positions.unsqueeze(0).expand(3, -1).contiguous()
             batch.out_loc = dummy_row[:length]
+            batch.loop_passes = loop_passes
             self.attn_backend.prepare_metadata(batch)
+            self._set_loop_moe_order(batch)
             with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, False):
                 self.model.forward()
         finally:
@@ -2126,12 +2145,12 @@ class Engine:
 
     @torch.inference_mode()
     def _prefill_peak_bytes(self, length: int) -> int:
-        """Peak torch-allocated bytes a ``length``-token dummy prefill adds."""
+        """Peak torch-allocated bytes a ``length``-token dummy prefill adds (at the most loop passes a request may run)."""
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         base = torch.cuda.memory_allocated(self.device)
         torch.cuda.reset_peak_memory_stats(self.device)
-        self._dummy_prefill(length)
+        self._dummy_prefill(length, self.config.loop_passes_max)
         torch.cuda.synchronize(self.device)
         return torch.cuda.max_memory_allocated(self.device) - base
 
@@ -2746,6 +2765,23 @@ def _adjust_disk_tier_config(config: EngineConfig, override) -> None:
         override("cuda_graph_max_bs", 0)
 
 
+def _check_loop_adapter(config: EngineConfig) -> None:
+    """Refuse what a looped forward (--loop-adapter) does not support yet, and log what it runs."""
+    if config.speculative_algorithm is not None and not config.in_tree_mtp:
+        # freetoken.spec feature drafters read single-pass layer outputs; the other in-tree drafters are untested with loops
+        raise ValueError(f"--loop-adapter runs with --speculative-algorithm mtp only, got {config.speculative_algorithm!r}")
+    if config.moe_strategy in ("cpu", "hybrid") or config.moe_cpu_layers:
+        raise ValueError("--loop-adapter does not run with the CPU MoE lane (--moe-strategy cpu/hybrid, --moe-cpu-layers) yet")
+    if getattr(config, "moe_disk_tier", False):
+        # its prefill read-ahead stages layer_id + 1 and its graph admission assumes one MoE call per layer
+        raise ValueError("--loop-adapter does not run with --moe-disk-tier yet")
+    plan = config.model_config.qwen4_args.loop
+    logger.info_rank0(
+        f"Loop adapter {config.loop_adapter}: core layers {plan.core_start}..{plan.core_end - 1}, up to {plan.max_passes} "
+        f"passes, cache ids {plan.base}..{plan.base + plan.num_virtual - 1}; effort -> passes {config.loop_effort_table}"
+    )
+
+
 def _adjust_config(config: EngineConfig):
     def override(attr: str, value: Any):  # this is dangerous, use with caution
         object.__setattr__(config, attr, value)
@@ -3115,6 +3151,9 @@ def _adjust_config(config: EngineConfig):
                 f"rope table ({rotary.table_positions} positions). Serving past it would read "
                 "out of bounds; extend the rope with --hf-overrides (YaRN rope_parameters) instead."
             )
+
+    if getattr(config, "loop_adapter", None):
+        _check_loop_adapter(config)
 
     # The startup ServerArgs dump is the *requested* config, printed in the frontend process
     # before any of the resolution above ran -- so "moe_strategy='auto'" is all it can say. This

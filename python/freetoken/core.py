@@ -32,6 +32,8 @@ class SamplingParams:
     # Stamp the ReqStats snapshot on every reply, not just the terminal one (llama.cpp's
     # timings_per_token; the API layer has already ANDed it with --enable-timings-report).
     timings_per_token: bool = False
+    # core passes of a looped model (--loop-adapter), resolved from the reasoning effort; the scheduler clamps it at admission
+    loop_passes: int = 1
 
     @property
     def is_greedy(self) -> bool:
@@ -323,6 +325,10 @@ class Batch:
     draft_conf: torch.Tensor | None = field(default=None, init=False)
     # per-row hidden states a draft model reads from this forward; None when nothing reads them
     features: "FeatureSink | None" = field(default=None, init=False)
+    # Looped model (--loop-adapter): core passes this forward runs (the largest of its requests'), and when its rows ask
+    # for different counts, each row's own count as an int32 [padded rows] device tensor (None: every row runs loop_passes).
+    loop_passes: int = field(default=1, init=False)
+    loop_rows: torch.Tensor | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if self.rows_per_req is None and self.phase == "decode":

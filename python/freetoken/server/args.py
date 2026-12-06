@@ -1158,6 +1158,33 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--loop-adapter",
+        type=str,
+        default=ServerArgs.loop_adapter,
+        help=(
+            "Looped inference (qwen4_exp): a loop adapter directory or its ckpt .safetensors. A request runs the adapter's "
+            "core layers T times, T picked from its reasoning effort (--loop-effort-map). Each pass beyond the first "
+            "keeps its own GDN state and KV, which costs VRAM taken from the expert cache. Off by default."
+        ),
+    )
+    parser.add_argument(
+        "--loop-max-passes",
+        type=int,
+        default=ServerArgs.loop_max_passes,
+        help="The most core passes a request may run; sizes the per-pass caches. Default: the adapter's max_trained_passes.",
+    )
+    parser.add_argument(
+        "--loop-effort-map",
+        type=str,
+        default=ServerArgs.loop_effort_map,
+        help=(
+            "Core passes per reasoning effort under --loop-adapter, as effort=passes pairs over the default "
+            "none/off/minimal/low/medium=1, high=2, xhigh/max=3 (env FREETOKEN_LOOP_EFFORT_MAP). The OpenAI field "
+            "loop_passes overrides it per request."
+        ),
+    )
+
+    parser.add_argument(
         "--shell-mode",
         action="store_true",
         help="Run the server in shell mode.",

@@ -151,6 +151,21 @@ def test_scheduler_rejection_emits_error_but_no_admission():
     assert not any(isinstance(msg, PromptAdmittedMsg) for msg in sent)
 
 
+@pytest.mark.parametrize("max_passes", [1, 3])
+def test_admission_clamps_the_loop_passes_to_the_served_maximum(max_passes):
+    """A request's loop pass count is fixed at admission: 1 without --loop-adapter, at most --loop-max-passes with one."""
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.engine = SimpleNamespace(max_seq_len=64)
+    scheduler.config = SimpleNamespace(loop_passes_max=max_passes)
+    added = []
+    scheduler.prefill_manager = SimpleNamespace(add_one_req=added.append)
+    for uid, asked in enumerate((0, 1, 2, 5)):
+        msg = UserMsg(uid=uid, input_ids=torch.arange(4, dtype=torch.int32),
+                      sampling_params=SamplingParams(max_tokens=1, loop_passes=asked))
+        Scheduler._process_one_msg(scheduler, msg)
+    assert [m.sampling_params.loop_passes for m in added] == [max(1, min(t, max_passes)) for t in (0, 1, 2, 5)]
+
+
 def test_scheduler_always_emits_terminal_abort_ack_for_unknown_uid():
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_manager = SimpleNamespace(abort_req=lambda uid: None)

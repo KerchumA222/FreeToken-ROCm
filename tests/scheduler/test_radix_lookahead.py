@@ -1,4 +1,5 @@
-"""radix_lookahead: a prefix hit also matches the token after it, so a draft KV slot that depends on the next token (MTP) is only reused when that token agrees. CPU, real CacheManager + real trees."""
+"""radix_lookahead: a prefix hit also matches the token after it, so a draft KV slot that depends on the next token (MTP) is only reused when that token agrees.
+Also the loop pass tag: a looped request's prefix lives in its own branch. CPU, real CacheManager + real trees."""
 
 from types import SimpleNamespace
 
@@ -12,15 +13,16 @@ from freetoken.models.config import LinearGatedDeltaGroupConfig
 from freetoken.scheduler.cache import CacheManager
 
 
-def _pend(ids):
-    return SimpleNamespace(input_ids=torch.tensor(ids, dtype=torch.int32), input_len=len(ids))
+def _pend(ids, passes=1):
+    return SimpleNamespace(input_ids=torch.tensor(ids, dtype=torch.int32), input_len=len(ids), mm_items=None,
+                           sampling_params=SamplingParams(loop_passes=passes))
 
 
-def _publish(cm, table_idx, ids, *, finished=True, track=None):
+def _publish(cm, table_idx, ids, *, finished=True, track=None, passes=1):
     """Admit ids at their prefix hit as prefill does, then commit them into the tree with the last id as the sampled token."""
-    handle = cm.match_req(_pend(ids)).cuda_handle
+    handle = cm.match_req(_pend(ids, passes)).cuda_handle
     req = Req(input_ids=torch.tensor(ids, dtype=torch.int32), table_idx=table_idx, cached_len=handle.cached_len,
-              output_len=0, uid=table_idx, sampling_params=SamplingParams(), cache_handle=handle)
+              output_len=0, uid=table_idx, sampling_params=SamplingParams(loop_passes=passes), cache_handle=handle)
     cm.lock(handle)
     if handle.cached_len > 0:
         cm.page_table[table_idx, : handle.cached_len].copy_(handle.get_matched_indices())
@@ -99,3 +101,39 @@ def test_hybrid_snapshot_hits_only_when_the_token_after_it_agrees():
         diff = cm.match_req(_pend(tokens[:8] + [500, 501]))
         assert (same.cuda_handle.cached_len if same.mamba_value is not None else None) == expect_same
         assert (diff.cuda_handle.cached_len if diff.mamba_value is not None else None) == expect_diff
+
+
+@pytest.mark.parametrize("lookahead", [False, True])
+@pytest.mark.parametrize("passes", [1, 2])
+def test_a_prefix_hits_only_requests_of_its_own_loop_pass_count(lookahead, passes):
+    """Pages and GDN snapshots of a T-pass request hold T passes of state: only a request of the same T may reuse them."""
+    tokens = list(range(1, 18))
+    cm = _hybrid(lookahead)
+    _publish(cm, 0, tokens, finished=True, passes=passes)
+    query = tokens + [500, 501]
+    for T in (1, 2, 3):
+        hit = cm.match_req(_pend(query, T))
+        got = hit.cuda_handle.cached_len if hit.mamba_value is not None else 0
+        assert got == (len(tokens) - 1 if T == passes else 0), T
+
+
+def test_the_loop_tag_sits_below_the_durable_namespaces():
+    cm = _hybrid(False)
+    ids = list(range(7, 20))
+    for T in (1, 2, 3):
+        req = _pend(ids, T)
+        keys = cm._req_keys(req, len(ids))
+        assert keys[1:].tolist() == ids[1:]
+        if T == 1:
+            assert keys[0] == ids[0]
+        else:  # durable namespaces count down from -1 per registered seed
+            assert keys[0] == -(1 << 30) - (T << 20) - ids[0] and keys[0] < -(1 << 29)
+
+
+def test_only_one_pass_requests_reach_the_durable_prefixes():
+    cm = _hybrid(False)
+    looked_up = []
+    cm.durable_prefixes = SimpleNamespace(match=lambda req, limit: looked_up.append(req.sampling_params.loop_passes))
+    for T in (1, 2, 3):
+        cm.match_req(_pend(list(range(1, 9)), T))
+    assert looked_up == [1]

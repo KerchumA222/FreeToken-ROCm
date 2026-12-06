@@ -85,6 +85,8 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: str | None = None
     # a thinking budget in tokens for this request, applied only under FREETOKEN_THINKING_BUDGET (the smaller one wins)
     thinking_budget: int | None = Field(default=None, ge=1)
+    # FreeToken extension: core passes of a looped model (--loop-adapter), overriding the one its reasoning effort maps to
+    loop_passes: int | None = Field(default=None, ge=1)
     # DeepSeek-wire thinking toggle ({"type": "enabled"|"disabled"}). Any so a
     # foreign shape stays ignored (extra="allow" swallowed it before this field
     # existed) instead of becoming a bare 422 at the route boundary; the handler

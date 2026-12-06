@@ -29,6 +29,10 @@ def _maybe_pinned(t: torch.Tensor) -> torch.Tensor:
     return t.pin_memory() if torch.cuda.is_available() else t
 
 
+def _loop_passes(req) -> int:
+    return getattr(req.sampling_params, "loop_passes", 1)
+
+
 class ChunkedReq(Req):
     def _alloc_ids_buf(self) -> None:
         pass  # never sampled; keep input_ids a view of the pending prompt
@@ -334,6 +338,8 @@ class PrefillManager:
         log_new_tokens = 0
         log_cached_tokens = 0
         for pending_req in self.pending_list:
+            if reqs and _loop_passes(pending_req) != _loop_passes(reqs[0]):
+                break  # a prefill forward runs one loop pass count
             is_continuation = pending_req.chunked_req is not None
             if req := adder.try_add_one(pending_req):
                 pending_req.chunked_req = None

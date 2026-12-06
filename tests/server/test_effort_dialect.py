@@ -187,6 +187,50 @@ def test_foreign_thinking_shapes_stay_ignored():
         assert state.sent.chat_template_kwargs == {}, shape
 
 
+def _loop_state(effort_map: str | None = None) -> FakeState:
+    from freetoken.tokenizer.effort import parse_loop_effort_map
+
+    state = FakeState(reasoning_parser="qwen3")
+    state.config.loop_adapter = "/models/loop"
+    state.config.loop_effort_table = parse_loop_effort_map(effort_map)
+    return state
+
+
+def test_reasoning_effort_picks_the_loop_passes():
+    """--loop-adapter: the folded effort picks the core passes (default map), a disabled thought runs one, and the
+    loop_passes extension field wins over both."""
+    cases = [
+        (dict(), 1), (dict(reasoning_effort="low"), 1), (dict(reasoning_effort="medium"), 1),
+        (dict(reasoning_effort="high"), 2), (dict(reasoning_effort="xhigh"), 3), (dict(reasoning_effort="max"), 3),
+        (dict(reasoning_effort="none"), 1), (dict(reasoning_effort="High"), 2),
+        (dict(reasoning_effort="xhigh", thinking={"type": "disabled"}), 1),
+        (dict(chat_template_kwargs={"reasoning_effort": "high"}), 2),
+        (dict(reasoning_effort="low", loop_passes=3), 3),
+    ]
+    for fields, passes in cases:
+        state = _loop_state()
+        response = run(handle_chat_completion(chat_request(**fields), None, state, {}))
+        assert not isinstance(response, JSONResponse), fields
+        assert state.sent.sampling_params.loop_passes == passes, fields
+    state = _loop_state("high=3,xhigh=4")
+    run(handle_chat_completion(chat_request(reasoning_effort="high"), None, state, {}))
+    assert state.sent.sampling_params.loop_passes == 3
+    # without an adapter nothing is resolved (the scheduler would clamp to 1 anyway)
+    state = FakeState(reasoning_parser="qwen3")
+    run(handle_chat_completion(chat_request(reasoning_effort="xhigh"), None, state, {}))
+    assert state.sent.sampling_params.loop_passes == 1
+
+
+def test_loop_effort_map_rejects_unknown_entries():
+    import pytest
+
+    from freetoken.tokenizer.effort import parse_loop_effort_map
+
+    for spec in ("hgih=2", "high=0", "high", "high=two"):
+        with pytest.raises(ValueError):
+            parse_loop_effort_map(spec)
+
+
 def test_anthropic_style_thinking_dict_works():
     state = FakeState(reasoning_parser="qwen3")
     response = run(
