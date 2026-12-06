@@ -483,3 +483,30 @@ def test_durable_seed_zeroes_the_loop_rows():
     assert payload["page.qsa_index"][2].eq(0).all() and payload["page.qsa_index"][:2].eq(1).all()
     assert payload["state.recurrent"][3:].eq(0).all() and payload["state.recurrent"][:3].eq(1).all()
     assert payload["page.rope_positions"].eq(1).all() and payload["state.slot.ple"].eq(1).all()
+
+
+def test_prefill_zeroes_the_spare_passes():
+    """A row with fewer passes than its batch still runs the rest; its slot's GDN state of those passes is zeroed at
+    prefill, and the passes it runs itself (and the decoder layers) are left alone."""
+    import torch
+
+    from freetoken.models.qwen4_exp.config import LoopPlan
+    from freetoken.scheduler.scheduler import Scheduler
+
+    # core 1..2 (GDN 1, QSA 2) of 4 layers, 3 passes: virtual ids 4, 5 (pass 1) and 6, 7 (pass 2)
+    plan = LoopPlan(core_start=1, core_end=3, mixer_layers=(), max_passes=3, base=4, num_layers=4)
+    linear = {0: 0, 1: 1, 4: 2, 6: 3}
+    pool = SimpleNamespace(local_index=lambda i: linear[i], is_linear_layer=lambda i: i in linear,
+                           conv_states=torch.ones(4, 3, 2), recurrent_states=torch.ones(4, 3, 5))
+    fake = SimpleNamespace(config=SimpleNamespace(model_config=SimpleNamespace(qwen4_args=SimpleNamespace(loop=plan))))
+
+    def req(T):
+        return SimpleNamespace(linear_slot_idx=1, sampling_params=SimpleNamespace(loop_passes=T))
+
+    Scheduler._clear_spare_passes(fake, pool, req(3))
+    assert pool.conv_states.eq(1).all() and pool.recurrent_states.eq(1).all()
+    Scheduler._clear_spare_passes(fake, pool, req(2))  # pass 2 (id 6) is spare
+    assert pool.recurrent_states[3, 1].eq(0).all() and pool.conv_states[3, 1].eq(0).all()
+    assert pool.recurrent_states[:3].eq(1).all() and pool.recurrent_states[3, [0, 2]].eq(1).all()
+    Scheduler._clear_spare_passes(fake, pool, req(1))  # passes 1 and 2
+    assert pool.recurrent_states[2:, 1].eq(0).all() and pool.recurrent_states[:2].eq(1).all()

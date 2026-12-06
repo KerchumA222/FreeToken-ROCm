@@ -1116,6 +1116,32 @@ class Scheduler(SchedulerIOMixin):
             if req.mamba_restore_src is not None:
                 pool.copy_from(req.mamba_restore_src, req.linear_slot_idx)
                 req.mamba_restore_src = None  # consumed: restore exactly once
+            self._clear_spare_passes(pool, req)
+
+    def _clear_spare_passes(self, pool, req) -> None:
+        """Zero the GDN state of the core passes a looped request never runs itself (its count .. the most passes).
+
+        A decode or verify batch runs its largest count, so a row with fewer passes still runs the rest; their outputs are
+        dropped, but they read the slot's state of those passes, which a previous request (or the donor of a restored
+        snapshot) left there. Zeroing it at each prefill chunk makes the spare passes start from the same state every time
+        instead of from history, recycled garbage or NaN. Prefill never runs a spare pass, so repeating this per chunk is
+        harmless."""
+        plan = getattr(getattr(self.config.model_config, "qwen4_args", None), "loop", None)
+        if plan is None or req.linear_slot_idx is None:
+            return
+        own = _loop_passes(req)
+        if own >= plan.max_passes:
+            return
+        rows = [
+            pool.local_index(plan.cache_id(p, lid))
+            for p in range(own, plan.max_passes)
+            for lid in range(plan.core_start, plan.core_end)
+            if pool.is_linear_layer(plan.cache_id(p, lid))
+        ]
+        if rows:
+            idx = torch.as_tensor(rows, dtype=torch.long, device=pool.conv_states.device)
+            pool.conv_states[idx, req.linear_slot_idx] = 0
+            pool.recurrent_states[idx, req.linear_slot_idx] = 0
 
     def _free_req_resources(self, req: Req) -> None:
         # Idempotent: an EOS-finished request can stay in running_reqs (output budget left), so an
