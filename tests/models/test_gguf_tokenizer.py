@@ -70,3 +70,18 @@ def _pre_split(pre: str):
 def test_laguna_pre_tokenizer_glues_a_leading_symbol_to_the_word():
     # llama.cpp's laguna split; the GPT-2 default would give "/", "home", ..., ".", "yml"
     assert _pre_split("laguna") == [_byte_level(p) for p in ["/home", "/user", "/ci", ".yml", " ", "1", "2", " it", "'s"]]
+
+
+def test_qwen4_pre_tokenizer_glues_a_leading_symbol_to_the_word():
+    # Qwen4's own tokenizer (the qwen35 split load_gguf_tokenizer builds for "qwen4"): "/home", ".yml"; GPT-2's
+    # default split gave "/", "home", ..., ".", "yml"
+    from tokenizers import Regex, pre_tokenizers
+
+    from transformers.integrations.gguf.gguf_tokenizer_mapping import GGUF_PRE_TOKENIZER_SPLITS
+
+    seq = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(Regex(GGUF_PRE_TOKENIZER_SPLITS["qwen35"]), behavior="isolated"),
+         pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)]
+    )
+    pieces = [piece for piece, _ in seq.pre_tokenize_str("/home/user/ci.yml 12 it's")]
+    assert pieces == [_byte_level(p) for p in ["/home", "/user", "/ci", ".yml", " ", "1", "2", " it", "'s"]]
