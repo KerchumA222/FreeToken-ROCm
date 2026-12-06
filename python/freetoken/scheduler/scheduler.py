@@ -1023,8 +1023,11 @@ class Scheduler(SchedulerIOMixin):
                 logger.warning_rank0(
                     f"Adjust max_tokens to {max_output_len} for request {msg.uid}."
                 )
-            # fixed for the request's life from here: its radix branch and its prefill batches key on it
-            msg.sampling_params.loop_passes = max(1, min(int(msg.sampling_params.loop_passes), getattr(self.config, "loop_passes_max", 1)))
+            # fixed for the request's life from here: its radix branch and its prefill batches key on it. Multimodal
+            # requests run one pass: their content-derived placeholder ids do not fit the radix T tag (cache._req_keys).
+            msg.sampling_params.loop_passes = 1 if msg.mm_items else max(
+                1, min(int(msg.sampling_params.loop_passes), getattr(self.config, "loop_passes_max", 1))
+            )
             self.prefill_manager.add_one_req(msg)
         elif isinstance(msg, AbortBackendMsg):
             logger.debug_rank0("Aborting request %d", msg.uid)

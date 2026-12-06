@@ -80,12 +80,17 @@ def open_durable_prefixes(engine, cache, config):
                 if not f.name.startswith("_") and f.name not in ("num_page_override", "moe_cache_size")]
     key = hashlib.sha256(repr((2, revision, checkpoints, settings, env, hardware,
                               cache.radix_lookahead)).encode()).hexdigest()
-    return DurablePrefixes(root, key, cache, engine.kv_cache, int(os.getenv("FT_DURABLE_PREFIX_MAX_BYTES", str(4 << 30))))
+    plan = getattr(getattr(config.model_config, "qwen4_args", None), "loop", None)
+    virtual = tuple(range(plan.base, plan.base + plan.num_virtual)) if plan is not None else ()
+    return DurablePrefixes(root, key, cache, engine.kv_cache, int(os.getenv("FT_DURABLE_PREFIX_MAX_BYTES", str(4 << 30))),
+                           virtual_ids=virtual)
 
 
 class DurablePrefixes:
-    def __init__(self, root, fingerprint, cache, kv_pool, max_bytes):
+    def __init__(self, root, fingerprint, cache, kv_pool, max_bytes, virtual_ids=()):
         self.root = Path(root)
+        # a looped model's cache-only layer ids (LoopPlan); seeds are one-pass requests and never write them
+        self.virtual_ids = tuple(virtual_ids)
         self.directory = self.root / fingerprint
         self.cache, self.kv_pool = cache, kv_pool
         self.max_bytes = max_bytes
@@ -161,6 +166,7 @@ class DurablePrefixes:
                     return False
                 payload = {"page." + name: t.index_select(1, pages).cpu().contiguous() for name, t in page.items()}
                 payload.update({"state." + name: t[:, slot].cpu().contiguous() for name, t in state.items()})
+                self._clear_virtual(payload)
                 with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as tmp:
                     temp_path = Path(tmp.name)
                 save_file(payload, temp_path, metadata={"key": path.stem, "checksum": _checksum(payload)})
@@ -184,6 +190,26 @@ class DurablePrefixes:
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
+
+    def _clear_virtual(self, payload):
+        """Zero the loop passes' rows: a seed runs one pass, so its recycled pages and snapshot slot may still hold an
+        earlier looped request's rows there, which must not end up in the file."""
+        if not self.virtual_ids:
+            return
+        layer_map = self.kv_pool._layer_map
+        if layer_map is None:
+            kv_rows = list(self.virtual_ids)
+        else:
+            kv_rows = [layer_map[i] for i in self.virtual_ids if i < len(layer_map) and layer_map[i] >= 0]
+        pool = self.cache.linear_state_pool
+        state_rows = [pool.local_index(i) for i in self.virtual_ids if pool.is_linear_layer(i)]
+        for name, tensor in payload.items():
+            if name == "page.rope_positions" or name.startswith("state.slot."):
+                continue  # not per layer
+            rows = state_rows if name.startswith("state.") else kv_rows
+            if rows:
+                assert max(rows) < tensor.shape[0], (name, max(rows), tensor.shape)
+                tensor[rows] = 0
 
     def match(self, req, limit):
         """Resolve exact seed admission or a hit in the registered prefix's own radix branch."""

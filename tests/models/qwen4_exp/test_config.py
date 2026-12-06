@@ -421,3 +421,40 @@ def test_loop_adapter_of_another_geometry_is_refused(tmp_path):
     _write_loop_adapter_config(tmp_path / "loop", hc_count=2)
     with pytest.raises(ValueError, match="hc_count"):
         _loop_engine_config(tmp_path).model_config
+
+
+def test_loop_mixers_run_in_layer_order(tmp_path):
+    """The reference treats mixer_layers as a set; the plan keeps them ascending so the forward's spans never repeat."""
+    from freetoken.models.qwen4_exp.config import with_loop_layers
+    from freetoken.models.qwen4_exp.loop_adapter import read_loop_adapter_config
+
+    _write_loop_adapter_config(tmp_path, mixer_layers=[19, 15, 27, 23])
+    model = with_loop_layers(parse_config(_hf_config()), read_loop_adapter_config(tmp_path), 3)
+    assert model.qwen4_args.loop.mixer_layers == (15, 19, 23, 27)
+
+
+def test_durable_seed_zeroes_the_loop_rows():
+    """A one-pass seed's recycled pages and snapshot slot may hold an earlier looped request's rows on the virtual ids;
+    the file gets zeros there and this prefix's rows everywhere else."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from freetoken.kvcache.durable_prefix import DurablePrefixes
+
+    # QSA group: decoder ids 3, 7 and virtual 9; GDN: decoder 0..2 and virtual 8, 10
+    layer_map = [-1] * 11
+    for dense, lid in enumerate((3, 7, 9)):
+        layer_map[lid] = dense
+    linear = {0: 0, 1: 1, 2: 2, 8: 3, 10: 4}
+    pool = SimpleNamespace(local_index=lambda i: linear[i], is_linear_layer=lambda i: i in linear)
+    fake = SimpleNamespace(virtual_ids=(8, 9, 10), kv_pool=SimpleNamespace(_layer_map=layer_map),
+                           cache=SimpleNamespace(linear_state_pool=pool))
+    payload = {"page.k": torch.ones(3, 2, 4), "page.qsa_index": torch.ones(3, 2, 2, 4),
+               "page.rope_positions": torch.ones(1, 2, 4, 3), "state.recurrent": torch.ones(5, 6),
+               "state.slot.ple": torch.ones(1, 6)}
+    DurablePrefixes._clear_virtual(fake, payload)
+    assert payload["page.k"][2].eq(0).all() and payload["page.k"][:2].eq(1).all()
+    assert payload["page.qsa_index"][2].eq(0).all() and payload["page.qsa_index"][:2].eq(1).all()
+    assert payload["state.recurrent"][3:].eq(0).all() and payload["state.recurrent"][:3].eq(1).all()
+    assert payload["page.rope_positions"].eq(1).all() and payload["state.slot.ple"].eq(1).all()
