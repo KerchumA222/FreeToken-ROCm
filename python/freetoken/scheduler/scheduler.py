@@ -574,7 +574,10 @@ class Scheduler(SchedulerIOMixin):
             req.toolcall_anchor_len = req.input_ids.numel()
         return finished, finish_reason, matched_stop
 
-    def _settle_token(self, batch: Batch, req: Req, next_token: int, judged, reply, new_finished_reqs) -> None:
+    def _settle_token(
+        self, batch: Batch, req: Req, next_token: int, judged, reply, new_finished_reqs, now: float | None = None,
+        completion_n: int | None = None,
+    ) -> None:
         """Reply with one committed token, and finish or (prefill) cache the request; the verify
         path's split of the per-token commit in _process_last_data, which it mirrors."""
         finished, finish_reason, matched_stop = judged
@@ -586,9 +589,11 @@ class Scheduler(SchedulerIOMixin):
             matched_stop=matched_stop,
             stop_strs=req.sampling_params.stop_strs or None,
         )
-        req.stats.stamp_token(time.perf_counter())
+        # a verify settles its tokens after appending all of them: it passes one step time and each token's own count
+        req.stats.stamp_token(time.perf_counter() if now is None else now)
         if finished or req.sampling_params.timings_per_token:
-            msg.timings = req.stats.finish(req.input_ids.numel() - req.prompt_len)
+            n = req.input_ids.numel() - req.prompt_len if completion_n is None else completion_n
+            msg.timings = req.stats.finish(n)
         reply.append(msg)
 
         # NOTE: overlap scheduling may make the request freed twice, skip second free
@@ -687,8 +692,9 @@ class Scheduler(SchedulerIOMixin):
                 + (f", mean depth {stats['drafted'] / stats['rounds']:.2f}" if tracks_confidence() else "")
                 + ", draft j accepted after j-1: " + "/".join(f"{c:.2f}" for c in cond)
             )
-        for token, j in judged:
-            self._settle_token(batch, req, token, j, reply, new_finished_reqs)
+        now, before = time.perf_counter(), req.input_ids.numel() - req.prompt_len - m
+        for n, (token, j) in enumerate(judged, start=1):
+            self._settle_token(batch, req, token, j, reply, new_finished_reqs, now=now, completion_n=before + n)
 
     def _propose_from_history(self, req: Req) -> None:
         """Draft ``req``'s next tokens from repeats in its own committed history (drafters that need no hidden states)."""

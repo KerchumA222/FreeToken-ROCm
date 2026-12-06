@@ -334,8 +334,11 @@ all but the C7 mixed runs before 65c291e6, which changes only KV positions nothi
   process the higher-T row of a mixed pair still depends on history: two eager repeats differ by exactly the values an
   eager and a graph repeat do (up to 1.2), and the eager2 vs graph2 runs are equal. The lower-T row's spare passes
   read the stale virtual GDN/KV state its slot kept from earlier requests (a prefill zeroes only the layers it runs),
-  and some cross-row path, probably expert residency, carries that into the other row. Zeroing a slot's virtual
-  state up to T_max at prefill would remove the history term; not done.
+  and some cross-row path, probably expert residency, carries that into the other row. 0b0936f3 now zeroes the
+  live slot's GDN state of the spare passes at prefill. Two history terms remain (GPT review): MTP snapshot slots
+  keep virtual-layer state from earlier verifies and a rollback copies it back, and a reused page keeps an earlier
+  request's virtual QSA K/V. Both only feed passes whose output is dropped, so they move the other row by batch-
+  composition noise (the class every batched forward has), not by a wrong value; left as is.
 - C3 on graphs: greedy MTP on vs off (40 tokens) gives the same text in 15 of 28 requests across T = 1 / 2 / 3; the
   others diverge after 12-96 chars, identically for eager and graph runs, so this is the noise floor of (a), not graphs.
 - Graph safety: the adapter and `_per_row` are pure tensor ops with Python-int indexing (no host sync, no
