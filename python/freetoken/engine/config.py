@@ -315,6 +315,15 @@ class EngineConfig:
         spec = self.loop_effort_map if self.loop_effort_map is not None else os.environ.get("FREETOKEN_LOOP_EFFORT_MAP")
         return parse_loop_effort_map(spec)
 
+    @property
+    def loop_graph_passes(self) -> tuple[int, ...]:
+        """The pass counts CUDA graphs are captured for: 1, every count the effort map gives and the most passes, clamped
+        to ``1..loop_passes_max``; just (1,) without a loop adapter."""
+        top = self.loop_passes_max
+        if top <= 1:
+            return (1,)
+        return tuple(sorted({1, top, *(max(1, min(t, top)) for t in self.loop_effort_table.values())}))
+
     @cached_property
     def mtp_source(self):
         """Where the MTP draft head's weights live (``speculative.mtp.MtpSource``), None when speculation is off."""

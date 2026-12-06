@@ -1874,6 +1874,7 @@ class Engine:
             mrope=config.model_config.model_is_mrope,
             out_dtype=torch.float32,
             linear_backend=self.linear_backend,
+            loop_passes=config.loop_graph_passes,
             **verify,
             **self._verify_graph_args(config),
         )

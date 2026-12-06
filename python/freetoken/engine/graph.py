@@ -5,6 +5,7 @@ import functools
 import gc
 import os
 import sys
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Sequence
 
@@ -34,9 +35,13 @@ class GraphCaptureBuffer:
     # [3, bs * rows_per_req] t/h/w rope positions; allocated only for mrope models (else None).
     mrope_positions: torch.Tensor | None
     rows_per_req: int = 1
+    # [rows] int32 core passes of each row of a looped graph (--loop-adapter); allocated only when T > 1 graphs exist
+    loop_rows: torch.Tensor | None = None
 
     @classmethod
-    def init(cls, bs: int, device: torch.device, dummy_loc: int, mrope: bool = False, rows_per_req: int = 1) -> GraphCaptureBuffer:
+    def init(
+        cls, bs: int, device: torch.device, dummy_loc: int, mrope: bool = False, rows_per_req: int = 1, loop: bool = False
+    ) -> GraphCaptureBuffer:
         n = bs * rows_per_req
         return GraphCaptureBuffer(
             input_ids=torch.zeros(n, dtype=torch.int32, device=device),
@@ -46,6 +51,7 @@ class GraphCaptureBuffer:
                 torch.zeros(3, n, dtype=torch.int32, device=device) if mrope else None
             ),
             rows_per_req=rows_per_req,
+            loop_rows=torch.ones(n, dtype=torch.int32, device=device) if loop else None,
         )
 
     def set_batch(self, batch: Batch) -> None:
@@ -56,6 +62,9 @@ class GraphCaptureBuffer:
         batch.positions = self.positions[_rows]
         if self.mrope_positions is not None:
             batch.mrope_positions = self.mrope_positions[:, _rows]
+        if batch.loop_passes > 1:
+            # always the per-row path: a graph captured on uniform rows must still select each replayed row's own count
+            batch.loop_rows = self.loop_rows[_rows]
 
     def copy_from(self, batch: Batch) -> None:
         _rows = slice(batch.padded_size * self.rows_per_req)
@@ -65,6 +74,14 @@ class GraphCaptureBuffer:
         self.positions[_rows] = batch.positions
         if self.mrope_positions is not None:
             self.mrope_positions[:, _rows] = batch.mrope_positions
+        if batch.loop_passes > 1:
+            if batch.loop_rows is not None:
+                self.loop_rows[_rows] = batch.loop_rows
+            else:
+                # every real row runs the batch's count, padding rows one
+                n = batch.size * self.rows_per_req
+                self.loop_rows[:n].fill_(batch.loop_passes)
+                self.loop_rows[n : _rows.stop].fill_(1)
 
 
 def _determine_cuda_graph_bs(
@@ -142,7 +159,11 @@ class ChainGraph:
 
 
 class GraphRunner:
-    """CUDA graphs of ``forward`` over padded batches of ``rows_per_req`` rows per request, one graph per batch size; ``replay`` returns the real requests' rows of each output."""
+    """CUDA graphs of ``forward`` over padded batches of ``rows_per_req`` rows per request, one graph per batch size; ``replay`` returns the real requests' rows of each output.
+
+    With a loop adapter every graph is also captured per core pass count T > 1 of ``loop_passes``: ``loop_graphs[(bs, T)]``
+    and ``loop_verify_graphs[(B, k, T)]`` sit next to the one-pass ``graph_map[bs]`` and ``verify_graphs[(B, k)]``. A batch
+    replays the graph of its largest count; each row's own count is a static input (``GraphCaptureBuffer.loop_rows``)."""
 
     def __init__(
         self,
@@ -169,6 +190,7 @@ class GraphRunner:
         verify_tail: Callable[[Batch, torch.Tensor], tuple] | None = None,
         mtp: MtpDrafter | None = None,
         verify_max_reqs: int = 1,
+        loop_passes: Sequence[int] = (1,),
     ) -> None:
         # MTP verify graphs, one per draft depth: verify_tail(batch, logits) is the greedy sample and draft head
         # captured after the forward, and the chained step of ``mtp``'s head is captured with them
@@ -177,6 +199,10 @@ class GraphRunner:
         # verify and chain graphs are captured for 1..verify_max_reqs requests (rows are step-major, so B requests at
         # depth k are (k + 1) * B decode rows)
         self.verify_max_reqs = max(1, int(verify_max_reqs))
+        # core pass counts the graphs are captured for (EngineConfig.loop_graph_passes); (1,) without a loop adapter
+        self.loop_passes = tuple(sorted(set(loop_passes) | {1}))
+        # a looped graph keeps one count per decode row; the multi-row-per-request family never runs with an adapter
+        assert rows_per_req == 1 or self.loop_passes == (1,), (rows_per_req, self.loop_passes)
         self._step_events: list = []  # FT_STEP_TIMING
         self.verify_tail = verify_tail
         self.mtp = mtp
@@ -236,6 +262,8 @@ class GraphRunner:
         emit_progress("Capturing CUDA graphs / warming up", 0, 0)
         self.graph_map: Dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: Dict[tuple[int, int], VerifyGraph] = {}  # (requests, depth)
+        self.loop_graphs: Dict[tuple[int, int], torch.cuda.CUDAGraph] = {}  # (batch size, passes > 1)
+        self.loop_verify_graphs: Dict[tuple[int, int, int], VerifyGraph] = {}  # (requests, depth, passes > 1)
         self.chain_graphs: Dict[int, ChainGraph] = {}  # requests
         if self.max_graph_bs == 0 and not self.verify_depths:
             return logger.info_rank0("CUDA graph is disabled.")
@@ -252,32 +280,40 @@ class GraphRunner:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(self.device)
 
-        logger.info_rank0(f"Start capturing CUDA graphs with sizes: {self.graph_bs_list}")
+        loop_note = f", core passes {list(self.loop_passes)}" if self._looped else ""
+        logger.info_rank0(f"Start capturing CUDA graphs with sizes: {self.graph_bs_list}{loop_note}")
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory before capturing CUDA graphs: {mem_GB(free_memory)}")
+        started = time.perf_counter()
 
         # capture runs the forward eagerly and stores K/V, so aim it at the dummy page as replay does for padded rows; slot 0 is a real page
         dummy_loc = int(get_global_ctx().page_table[self.dummy_req.table_idx, 0])
-        self.buffer = GraphCaptureBuffer.init(self.max_graph_bs, self.device, dummy_loc, mrope=self.mrope, rows_per_req=self.rows_per_req)
+        self.buffer = GraphCaptureBuffer.init(
+            self.max_graph_bs, self.device, dummy_loc, mrope=self.mrope, rows_per_req=self.rows_per_req, loop=self._looped
+        )
         self._reset_moe_offload_cache()
 
         pbar = tqdm(
-            sorted(self.graph_bs_list, reverse=True),
+            [(bs, T) for bs in sorted(self.graph_bs_list, reverse=True) for T in reversed(self.loop_passes)],
             desc="Preparing for capturing CUDA graphs...",
             unit="batch",
             disable=not get_tp_info().is_primary(),  # disable for non-primary ranks
         )
         pool = self.graph_pool
-        for bs in pbar:
+        for bs, T in pbar:
             free_memory = get_free_memory(self.device)
-            pbar.desc = f"Capturing graphs: bs = {bs:<3} | avail_mem = {mem_GB(free_memory)}"
+            passes = f" | passes = {T}" if self._looped else ""
+            pbar.desc = f"Capturing graphs: bs = {bs:<3}{passes} | avail_mem = {mem_GB(free_memory)}"
             pbar.refresh()
             graph = torch.cuda.CUDAGraph()
             batch = Batch(reqs=[self.dummy_req] * bs, phase=self.phase, rows_per_req=self.rows_per_req)
             batch.padded_reqs = batch.reqs
+            batch.loop_passes = T
             if self.batch_hook is not None:
                 self.batch_hook(batch)
             self.attn_backend.prepare_for_capture(batch)
+            if T > 1:
+                self.buffer.loop_rows.fill_(T)
             self.buffer.set_batch(batch)
             if self.linear_backend is not None:
                 self.linear_backend.prepare_for_capture(batch)
@@ -291,7 +327,10 @@ class GraphRunner:
                 self._reset_moe_offload_cache()
             if pool is None:
                 pool = graph.pool()  # reuse cuda graph handle to reduce memory
-            self.graph_map[bs] = graph
+            if T == 1:
+                self.graph_map[bs] = graph
+            else:
+                self.loop_graphs[(bs, T)] = graph
         self.graph_pool = pool
 
         if self.verify_depths:
@@ -301,7 +340,13 @@ class GraphRunner:
 
         self._reset_moe_offload_cache()
         free_memory = get_free_memory(self.device)
-        logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
+        logger.info_rank0(
+            f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)} ({time.perf_counter() - started:.1f} s)"
+        )
+
+    @property
+    def _looped(self) -> bool:
+        return len(self.loop_passes) > 1
 
     def _capture_verify_graphs(self, pool):
         """Verifies of ``B`` = 1..verify_max_reqs requests at each draft depth, each a decode batch of ``(1 + depth) * B``
@@ -316,7 +361,7 @@ class GraphRunner:
         rows_max = (K + 1) * widest
         # capture writes K/V of every row to the dummy request's page, as the decode capture does (upstream 340db81e)
         dummy_loc = int(get_global_ctx().page_table[self.dummy_req.table_idx, 0])
-        self.vbuffer = GraphCaptureBuffer.init(rows_max, self.device, dummy_loc, mrope=self.mrope)
+        self.vbuffer = GraphCaptureBuffer.init(rows_max, self.device, dummy_loc, mrope=self.mrope, loop=self._looped)
         self.v_logits = None
         store_rows = [self.mtp.store_index(self.dummy_req.table_idx, s) for s in range(K + 1) for _ in range(widest)]
         self.v_store_idx = torch.tensor(store_rows, dtype=torch.int64, device=self.device)
@@ -333,20 +378,23 @@ class GraphRunner:
 
         captured = []
         for b in range(widest, 0, -1):
-            for k in sorted(self.verify_depths, reverse=True):
+            for k, T in [(k, T) for k in sorted(self.verify_depths, reverse=True) for T in reversed(self.loop_passes)]:
                 # FREETOKEN_SPEC_DEPTH_BY_BATCH: the scheduler never verifies b requests deeper than its cap, and the MoE
                 # pools are only sized for the largest verify it allows (engine._clamp_decode_batch_to_pools)
                 if k > spec_depth_cap(b, ENV.SPEC_DEPTH_BY_BATCH.value, k):
                     continue
-                captured.append((b, k))
+                captured.append((b, k) if T == 1 else (b, k, T))
                 rows = (k + 1) * b
                 batch = Batch(reqs=[VerifyRow(self.dummy_req, s) for s in range(k + 1) for _ in range(b)], phase="decode")
                 batch.padded_reqs = batch.reqs
+                batch.loop_passes = T
                 snap_slots = self.v_snap_slots[b][:k] if self.v_snap_slots is not None else None
                 batch.spec = SpecVerify(reqs=[self.dummy_req] * b, k=k, first_drafts=[0] * b, snap_slots=snap_slots)
                 batch.capture_hidden = True
                 batch.mtp_plan = MtpPlan(store_idx=self.v_store_idx[:rows])
                 self.attn_backend.prepare_for_capture(batch)
+                if T > 1:
+                    self.vbuffer.loop_rows.fill_(T)
                 self.vbuffer.set_batch(batch)
                 if self.linear_backend is not None:
                     self.linear_backend.prepare_for_capture(batch)
@@ -369,8 +417,15 @@ class GraphRunner:
                         tail_out = self.verify_tail(batch, logits)
                     _upload_graph(tail, self.stream)
                     self._reset_moe_offload_cache()
-                self.verify_graphs[(b, k)] = VerifyGraph(forward, tail, hidden, tail_out)
-        logger.info_rank0(f"Captured MTP verify graphs (requests, depth): {sorted(captured)}")
+                if T == 1:
+                    self.verify_graphs[(b, k)] = VerifyGraph(forward, tail, hidden, tail_out)
+                else:
+                    self.loop_verify_graphs[(b, k, T)] = VerifyGraph(forward, tail, hidden, tail_out)
+        looped = sorted(c for c in captured if len(c) == 3)
+        logger.info_rank0(
+            f"Captured MTP verify graphs (requests, depth): {sorted(c for c in captured if len(c) == 2)}"
+            + (f"; looped (requests, depth, passes): {looped}" if looped else "")
+        )
         return pool
 
     def _chain_depth(self) -> int:
@@ -468,21 +523,23 @@ class GraphRunner:
             token_pool[tbl.view(-1, 1), cols] = drafts.to(token_pool.dtype)
         return drafts.contiguous()
 
+    def _verify_graph(self, batch: Batch) -> VerifyGraph | None:
+        spec, T = batch.spec, batch.loop_passes
+        if T == 1:
+            return self.verify_graphs.get((spec.num_reqs, spec.k))
+        return self.loop_verify_graphs.get((spec.num_reqs, spec.k, T))
+
     def can_replay_verify(self, batch: Batch) -> bool:
-        """A verify of a captured request count and depth."""
+        """A verify of a captured request count, depth and core pass count."""
         spec = batch.spec
-        # the verify graphs are captured on the one-pass forward; a looped verify runs eagerly
-        return (
-            spec is not None and spec.step is None and getattr(batch, "loop_passes", 1) == 1
-            and (spec.num_reqs, spec.k) in self.verify_graphs
-        )
+        return spec is not None and spec.step is None and self._verify_graph(batch) is not None
 
     def replay_verify(self, batch: Batch, with_tail: bool) -> tuple[torch.Tensor, tuple | None]:
         """Replay the verify's graph: (logits of its rows, the tail's (tokens, drafts, confidence) or None).
 
         ``batch.hidden_states`` is the graph's LM-head input for an eager tail."""
         assert self.can_replay_verify(batch)
-        graph = self.verify_graphs[(batch.spec.num_reqs, batch.spec.k)]
+        graph = self._verify_graph(batch)
         rows = batch.padded_size
         if _STEP_TIMING:
             start_event = torch.cuda.Event(enable_timing=True)
@@ -508,8 +565,7 @@ class GraphRunner:
         # the MTP draft head reads every row's hidden state after the forward, outside any graph
         if getattr(batch, "capture_hidden", False) or getattr(batch, "spec", None) is not None:
             return False
-        # graphs hold the one-pass forward; a looped batch (--loop-adapter, T > 1) runs eagerly
-        if getattr(batch, "loop_passes", 1) > 1:
+        if batch.loop_passes not in self.loop_passes:
             return False
         return (
             batch.phase == self.phase
@@ -544,7 +600,7 @@ class GraphRunner:
             start_event.record()
         self.buffer.copy_from(batch)
         padded = batch.padded_size
-        g = self.graph_map[padded]
+        g = self.graph_map[padded] if batch.loop_passes == 1 else self.loop_graphs[(padded, batch.loop_passes)]
         self.attn_backend.prepare_for_replay(batch)
         if self.linear_backend is not None:
             self.linear_backend.prepare_for_replay(batch)
@@ -575,9 +631,11 @@ class GraphRunner:
         # free-before-alloc cannot reclaim this GPU memory. empty_cache() is left to the
         # caller / next capture (GraphRunner._capture_graphs already runs it).
         self.graph_map = {}
+        self.loop_graphs = {}
         self.buffer = None
         self._out = None
         self.verify_graphs = {}
+        self.loop_verify_graphs = {}
         self.vbuffer = self.cbuffer = None
         self.v_logits = None
         self.v_snap_slots = None

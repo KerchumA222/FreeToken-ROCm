@@ -1334,7 +1334,7 @@ class Scheduler(SchedulerIOMixin):
                 mark_t = now
 
         if getattr(self.config, "loop_passes_max", 1) > 1:
-            # before the padding: a looped batch does not take the T=1 graphs
+            # before the padding: a batch replays the graphs of its largest pass count
             batch.loop_passes = max(_loop_passes(r) for r in batch.reqs)
         self.engine.graph_runner.pad_batch(batch)
         if getattr(batch, "loop_passes", 1) > 1 and not batch.is_prefill:

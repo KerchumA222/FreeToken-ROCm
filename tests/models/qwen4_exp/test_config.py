@@ -414,6 +414,31 @@ def test_the_engine_sizes_the_loop_from_the_adapter(tmp_path):
     assert config.model_config.kv_layer_count == 48 + 32
 
 
+@pytest.mark.parametrize(
+    "fields, graph_passes",
+    [
+        ({}, (1, 2, 3)),  # the built-in map: high -> 2, xhigh/max -> 3
+        ({"loop_max_passes": 2}, (1, 2)),  # xhigh's 3 clamps to the most passes
+        ({"loop_effort_map": "high=1,xhigh=1,max=1"}, (1, 3)),  # a loop_passes field can still ask for the most
+    ],
+)
+def test_graphs_cover_every_pass_count_a_request_gets(tmp_path, fields, graph_passes):
+    import torch
+
+    from freetoken.distributed import DistributedInfo
+    from freetoken.engine.config import EngineConfig
+    from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
+
+    (tmp_path / "ckpt").mkdir()
+    (tmp_path / "loop").mkdir()
+    _write_checkpoint_config(tmp_path / "ckpt")
+    _write_loop_adapter_config(tmp_path / "loop")
+    assert _loop_engine_config(tmp_path, **fields).loop_graph_passes == graph_passes
+    plain = EngineConfig(model_path=str(tmp_path / "ckpt"), tp_info=DistributedInfo(rank=0, size=1), dtype=torch.bfloat16,
+                         mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)))
+    assert plain.loop_graph_passes == (1,)
+
+
 def test_loop_adapter_of_another_geometry_is_refused(tmp_path):
     (tmp_path / "ckpt").mkdir()
     (tmp_path / "loop").mkdir()
