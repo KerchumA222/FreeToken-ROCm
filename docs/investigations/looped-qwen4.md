@@ -339,6 +339,13 @@ all but the C7 mixed runs before 65c291e6, which changes only KV positions nothi
   keep virtual-layer state from earlier verifies and a rollback copies it back, and a reused page keeps an earlier
   request's virtual QSA K/V. Both only feed passes whose output is dropped, so they move the other row by batch-
   composition noise (the class every batched forward has), not by a wrong value; left as is.
+- Final validation (orchestrator, ea2a788e, same probe setup): across processes the MTP mixed pairs 1+3, 3+2 and 2+3
+  are now all bitwise equal graph vs eager (248/248 rows; 3+2 failed before 0b0936f3), and plain 3+2, 3+1, 2+3 too.
+  Plain 1+3 differed in 8 of 78 rows (up to 2.4, same text) in one run; three fresh servers on it (eager, eager,
+  graph) split into two classes, the graph server bitwise equal to one eager server and both differing from the
+  other eager server by the same values, so this is per-process nondeterminism of the mixed forward, not graphs.
+  Within one process mixed pairs still vary run to run (remaining history terms above). loop_bench repeat: lone
+  72.0 / 48.9 / 33.6 tok/s, pair 95.4 / 65.0 / 45.6, mixed 1+3 46.0; MTP accept 65 / 66 / 67 % lone.
 - C3 on graphs: greedy MTP on vs off (40 tokens) gives the same text in 15 of 28 requests across T = 1 / 2 / 3; the
   others diverge after 12-96 chars, identically for eager and graph runs, so this is the noise floor of (a), not graphs.
 - Graph safety: the adapter and `_per_row` are pure tensor ops with Python-int indexing (no host sync, no
