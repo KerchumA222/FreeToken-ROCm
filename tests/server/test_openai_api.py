@@ -396,6 +396,13 @@ def test_completion_accepts_text_prompt():
     assert response["object"] == "text_completion"
     assert response["choices"][0]["text"] == "hello"
     assert response["usage"] == {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    assert state.sent.sampling_params.loop_passes == 1
+
+
+def test_completion_carries_the_loop_passes_extension():
+    state = FakeState([UserReply(uid=42, incremental_output="hello", finished=True)])
+    run(handle_completion(CompletionRequest(model="m", prompt="say hi", loop_passes=3), None, state, {}))
+    assert state.sent.sampling_params.loop_passes == 3
 
 
 def test_completion_forwards_length_finish_reason():

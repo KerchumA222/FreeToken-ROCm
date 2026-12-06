@@ -639,7 +639,7 @@ def _resolve_sampling(
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     timings_per_token: bool = False,
 ) -> SamplingParams:
-    return resolve_sampling(
+    params = resolve_sampling(
         temperature=req.temperature,
         top_k=req.top_k,
         top_p=req.top_p,
@@ -652,6 +652,10 @@ def _resolve_sampling(
         frequency_penalty=req.frequency_penalty,
         timings_per_token=timings_per_token,
     )
+    if isinstance(req, CompletionRequest) and req.loop_passes is not None:
+        # chat requests resolve theirs from the effort in submit_generation; the scheduler clamps both
+        params.loop_passes = req.loop_passes
+    return params
 
 
 def _tools_for_template(req: ChatCompletionRequest) -> list[dict[str, Any]] | None:

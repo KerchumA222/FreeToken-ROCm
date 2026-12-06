@@ -132,6 +132,8 @@ class CompletionRequest(BaseModel):
     suffix: str | None = None
     logit_bias: dict[str, float] | None = None
     response_format: dict[str, Any] | None = None
+    # FreeToken extension: core passes of a looped model (--loop-adapter); a raw prompt carries no effort, so 1 without it
+    loop_passes: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _sync_max_completion_tokens(self) -> "CompletionRequest":
