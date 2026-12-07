@@ -359,12 +359,24 @@ def parse_loop_effort_map(spec: str | None) -> dict[str, int]:
     return table
 
 
-def loop_passes_for(chat_template_kwargs: dict[str, Any] | None, effort_map: dict[str, int]) -> int:
-    """Core passes for a request from its folded template kwargs: a disabled thought reads as "off", no effort as 1."""
+def loop_passes_for(
+    chat_template_kwargs: dict[str, Any] | None, effort_map: dict[str, int], profile: EffortProfile | None = None
+) -> int:
+    """Core passes for a request from its folded template kwargs: a disabled thought reads as "off".
+
+    With the checkpoint's ``profile`` the passes follow the effort the model actually runs at, the one the tokenizer
+    renders after :func:`quantize_effort`: an unsupported or absent effort is the template default (Qwen4 has no
+    "medium", so Pi's "medium" runs at its default "high"). Without a profile the requested name is looked up as is
+    and no effort reads as 1."""
     ctk = chat_template_kwargs or {}
     if ctk.get("enable_thinking") is False or ctk.get("thinking") is False or ctk.get("thinking_mode") == "disabled":
         return effort_map["off"]
     effort = ctk.get("reasoning_effort")
+    if isinstance(effort, str):
+        effort = effort.strip().lower() or None
+    if profile is not None and profile.consumes_effort and (effort is None or isinstance(effort, str)):
+        served = quantize_effort(effort, profile) if effort is not None else None
+        effort = served if isinstance(served, str) else profile.default
     if not isinstance(effort, str):
         return 1
-    return effort_map.get(effort.strip().lower(), 1)
+    return effort_map.get(effort, 1)

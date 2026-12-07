@@ -221,6 +221,33 @@ def test_reasoning_effort_picks_the_loop_passes():
     assert state.sent.sampling_params.loop_passes == 1
 
 
+def test_loop_passes_follow_the_effort_the_model_runs_at():
+    """With the checkpoint's effort profile (Qwen4: low/high/xhigh, default high) an unsupported or absent effort
+    loops like the template default the tokenizer renders: Pi's "medium" runs Qwen4 at "high", so 2 passes."""
+    from types import SimpleNamespace
+    from freetoken.tokenizer.effort import EffortProfile
+
+    profile = EffortProfile(supported=frozenset({"low", "high", "xhigh"}), default="high", consumes_effort=True,
+                            validates=True)
+    cases = [
+        (dict(), 2), (dict(reasoning_effort="medium"), 2), (dict(reasoning_effort="low"), 1),
+        (dict(reasoning_effort="high"), 2), (dict(reasoning_effort="High"), 2), (dict(reasoning_effort="xhigh"), 3),
+        (dict(reasoning_effort="xhigh", thinking={"type": "disabled"}), 1),
+        (dict(reasoning_effort="medium", loop_passes=1), 1),
+    ]
+    for fields, passes in cases:
+        state = _loop_state()
+        state.frontend_tokenizer = lambda: SimpleNamespace(effort_profile=lambda: profile)
+        response = run(handle_chat_completion(chat_request(**fields), None, state, {}))
+        assert not isinstance(response, JSONResponse), fields
+        assert state.sent.sampling_params.loop_passes == passes, fields
+    # a frontend tokenizer that fails to build falls back to the requested name
+    state = _loop_state()
+    state.frontend_tokenizer = lambda: (_ for _ in ()).throw(RuntimeError("no tokenizer"))
+    run(handle_chat_completion(chat_request(reasoning_effort="medium"), None, state, {}))
+    assert state.sent.sampling_params.loop_passes == 1
+
+
 def test_loop_effort_map_rejects_unknown_entries():
     import pytest
 

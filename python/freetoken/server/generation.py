@@ -27,6 +27,7 @@ from freetoken.mm.media import collect_image_refs, fetch_image_bytes, image_reje
 from freetoken.tokenizer.effort import resolve_thinking_mode
 from freetoken.tokenizer.inline_system import InlineSystemError
 from freetoken.tokenizer.renderers import ChatRenderError, join_text_parts
+from freetoken.utils import init_logger
 
 try:
     # Chat templates render through jinja2 (a transformers dependency): a TemplateError means
@@ -376,6 +377,20 @@ def _prepare_request(
         raise GenerationError(str(exc)) from exc
 
 
+async def _effort_profile(state: Any) -> Any:
+    """The checkpoint's effort profile (probed once, then cached), or None without a frontend tokenizer: the loop
+    passes must follow the effort the tokenizer will render, not the client's spelling of it."""
+    build = getattr(state, "frontend_tokenizer", None)
+    if build is None:
+        return None
+    try:
+        manager = await asyncio.to_thread(build)
+        return await asyncio.to_thread(manager.effort_profile)
+    except Exception:  # noqa: BLE001 -- the worker reports real tokenizer faults; fall back to the requested name
+        init_logger(__name__).warning("no effort profile for the loop passes; using the requested effort as is", exc_info=True)
+        return None
+
+
 async def submit_generation(spec: GenSpec, state: Any) -> int:
     """Enqueue one generation from a GenSpec; return its uid. Every protocol adapter
     calls this — it takes the neutral spec, not a wire request type. The renderer's
@@ -390,10 +405,11 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
         from freetoken.tokenizer.effort import loop_passes_for
 
         # every route has folded its effort into the template kwargs by now; the scheduler clamps to --loop-max-passes
-        spec.sampling_params.loop_passes = (
-            spec.loop_passes if spec.loop_passes is not None
-            else loop_passes_for(spec.chat_template_kwargs, config.loop_effort_table)
-        )
+        if spec.loop_passes is not None:
+            spec.sampling_params.loop_passes = spec.loop_passes
+        else:
+            spec.sampling_params.loop_passes = loop_passes_for(
+                spec.chat_template_kwargs, config.loop_effort_table, await _effort_profile(state))
     await state.send_one(
         TokenizeMsg(
             uid=uid,
