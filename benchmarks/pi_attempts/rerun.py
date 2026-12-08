@@ -11,11 +11,11 @@ after the running attempts.
 until the server's /v1/models root path contains SUBSTR, so a watchdog restart onto the usual model never runs under it.
 
 Usage: rerun.py BASE --tag hungretry [--server rx6800] [--parallel 1] [--ids FILE.json | --low-turn-timeouts 15]
-       [--policy LABEL] [--expect-model SUBSTR] [--agent-timeout SECS]
-
---agent-timeout changes the agent's wall-clock limit, e.g. to give a slower server arm the same token budget. [--agent-timeout SECS]
+       [--policy LABEL] [--expect-model SUBSTR] [--agent-timeout SECS] [--thinking LEVEL]
 
 --agent-timeout raises or lowers the agent's wall-clock limit, e.g. to give a slower server arm the same token budget.
+--thinking sets Pi's thinking level (default: the runner's "medium"; BASE/pi-models.json maps it to the request's
+reasoning_effort, e.g. "xhigh" stays "xhigh").
 """
 import argparse
 import json
@@ -48,9 +48,13 @@ def main():
     p.add_argument("--policy", default="")
     p.add_argument("--expect-model", default="")
     p.add_argument("--agent-timeout", type=int, default=0, help="seconds an agent may run (default: runner.AGENT_TIMEOUT)")
+    p.add_argument("--thinking", default="", choices=["", "off", "minimal", "low", "medium", "high", "xhigh"],
+                   help="Pi's --thinking level (default: the runner's)")
     a = p.parse_args()
     if a.agent_timeout:
         runner.AGENT_TIMEOUT = a.agent_timeout
+    if a.thinking:
+        runner.PI_ARGS[runner.PI_ARGS.index("--thinking") + 1] = a.thinking
     base = Path(a.base)
     runner.ARGS = argparse.Namespace(attempts=1)
     db = runner.DB(base / "attempts.db")
