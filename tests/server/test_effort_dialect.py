@@ -248,6 +248,40 @@ def test_loop_passes_follow_the_effort_the_model_runs_at():
     assert state.sent.sampling_params.loop_passes == 1
 
 
+def test_loop_effort_render_runs_xhigh_as_high_with_its_passes():
+    """--loop-effort-render xhigh=high with high=1,xhigh=2: xhigh picks 2 passes, then renders "high"; every other
+    effort keeps its own rendering and one pass; a disabled thought runs one pass."""
+    from types import SimpleNamespace
+    from freetoken.tokenizer.effort import EffortProfile, parse_loop_effort_render
+
+    profile = EffortProfile(supported=frozenset({"low", "high", "xhigh"}), default="high", consumes_effort=True,
+                            validates=True)
+    cases = [
+        (dict(reasoning_effort="xhigh"), 2, "high"), (dict(reasoning_effort="max"), 2, "high"),
+        (dict(reasoning_effort="high"), 1, "high"), (dict(reasoning_effort="medium"), 1, "medium"),
+        (dict(reasoning_effort="low"), 1, "low"), (dict(), 1, None),
+        (dict(reasoning_effort="xhigh", thinking={"type": "disabled"}), 1, None),  # the route drops the effort
+    ]
+    for fields, passes, rendered in cases:
+        state = _loop_state("high=1,xhigh=2")
+        state.config.loop_effort_render_table = parse_loop_effort_render("xhigh=high")
+        state.frontend_tokenizer = lambda: SimpleNamespace(effort_profile=lambda: profile)
+        response = run(handle_chat_completion(chat_request(**fields), None, state, {}))
+        assert not isinstance(response, JSONResponse), fields
+        assert state.sent.sampling_params.loop_passes == passes, fields
+        assert state.sent.chat_template_kwargs.get("reasoning_effort") == rendered, fields
+
+
+def test_loop_effort_render_rejects_unknown_efforts():
+    import pytest
+    from freetoken.tokenizer.effort import parse_loop_effort_render
+
+    assert parse_loop_effort_render(" XHigh=high ,") == {"xhigh": "high"}
+    for spec in ("xhigh", "xhigh=turbo", "ultra=high"):
+        with pytest.raises(ValueError):
+            parse_loop_effort_render(spec)
+
+
 def test_loop_effort_map_rejects_unknown_entries():
     import pytest
 

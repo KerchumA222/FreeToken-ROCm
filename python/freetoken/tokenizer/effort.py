@@ -359,24 +359,58 @@ def parse_loop_effort_map(spec: str | None) -> dict[str, int]:
     return table
 
 
-def loop_passes_for(
-    chat_template_kwargs: dict[str, Any] | None, effort_map: dict[str, int], profile: EffortProfile | None = None
-) -> int:
-    """Core passes for a request from its folded template kwargs: a disabled thought reads as "off".
+def parse_loop_effort_render(spec: str | None) -> dict[str, str]:
+    """``"xhigh=high"`` -> served effort -> the effort the template renders instead, under --loop-adapter: the loop
+    passes are picked from the served name first, so xhigh can mean "high reasoning, more passes"."""
+    table: dict[str, str] = {}
+    for item in (spec or "").replace(" ", "").split(","):
+        if not item:
+            continue
+        name, sep, value = item.lower().partition("=")
+        if not sep or name not in EFFORT_SCALE or value not in EFFORT_SCALE:
+            raise ValueError(
+                f"loop effort render entry {item!r}: expected <effort>=<effort> with efforts from {', '.join(EFFORT_SCALE)}"
+            )
+        table[name] = value
+    return table
 
-    With the checkpoint's ``profile`` the passes follow the effort the model actually runs at, the one the tokenizer
-    renders after :func:`quantize_effort`: an unsupported or absent effort is the template default (Qwen4 has no
-    "medium", so Pi's "medium" runs at its default "high"). Without a profile the requested name is looked up as is
-    and no effort reads as 1."""
+
+def thinking_disabled(chat_template_kwargs: dict[str, Any] | None) -> bool:
     ctk = chat_template_kwargs or {}
-    if ctk.get("enable_thinking") is False or ctk.get("thinking") is False or ctk.get("thinking_mode") == "disabled":
-        return effort_map["off"]
-    effort = ctk.get("reasoning_effort")
+    return ctk.get("enable_thinking") is False or ctk.get("thinking") is False or ctk.get("thinking_mode") == "disabled"
+
+
+def served_effort(chat_template_kwargs: dict[str, Any] | None, profile: EffortProfile | None = None) -> str | None:
+    """The named effort the model runs at: with the checkpoint's ``profile``, the one the tokenizer renders after
+    :func:`quantize_effort` (an unsupported or absent effort is the template default: Qwen4 has no "medium", so Pi's
+    "medium" runs at its default "high"); without one, the requested name. None for no named effort."""
+    effort = (chat_template_kwargs or {}).get("reasoning_effort")
     if isinstance(effort, str):
         effort = effort.strip().lower() or None
     if profile is not None and profile.consumes_effort and (effort is None or isinstance(effort, str)):
         served = quantize_effort(effort, profile) if effort is not None else None
         effort = served if isinstance(served, str) else profile.default
-    if not isinstance(effort, str):
-        return 1
-    return effort_map.get(effort, 1)
+    return effort if isinstance(effort, str) else None
+
+
+def loop_passes_for(
+    chat_template_kwargs: dict[str, Any] | None, effort_map: dict[str, int], profile: EffortProfile | None = None
+) -> int:
+    """Core passes for a request from its folded template kwargs: a disabled thought reads as "off", otherwise the
+    :func:`served_effort` (no named effort: 1)."""
+    if thinking_disabled(chat_template_kwargs):
+        return effort_map["off"]
+    effort = served_effort(chat_template_kwargs, profile)
+    return 1 if effort is None else effort_map.get(effort, 1)
+
+
+def loop_render_kwargs(
+    chat_template_kwargs: dict[str, Any] | None, render: dict[str, str], profile: EffortProfile | None = None
+) -> dict[str, Any] | None:
+    """The template kwargs with the served effort replaced per ``render`` (--loop-effort-render), or None to keep them."""
+    if not render or thinking_disabled(chat_template_kwargs):
+        return None
+    target = render.get(served_effort(chat_template_kwargs, profile) or "")
+    if target is None:
+        return None
+    return {**(chat_template_kwargs or {}), "reasoning_effort": target}

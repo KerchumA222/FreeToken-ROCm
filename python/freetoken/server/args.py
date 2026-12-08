@@ -1183,6 +1183,16 @@ def parse_args(
             "loop_passes overrides it per request."
         ),
     )
+    parser.add_argument(
+        "--loop-effort-render",
+        type=str,
+        default=ServerArgs.loop_effort_render,
+        help=(
+            "Under --loop-adapter, effort=effort pairs: a request served at the first effort renders the second in the "
+            "chat template, after its passes are picked from the first (xhigh=high: high reasoning at xhigh's passes). "
+            "Empty by default (env FREETOKEN_LOOP_EFFORT_RENDER)."
+        ),
+    )
 
     parser.add_argument(
         "--shell-mode",

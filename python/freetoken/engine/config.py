@@ -166,6 +166,9 @@ class EngineConfig:
     loop_max_passes: int = 0
     # --loop-effort-map: "effort=passes,..." over the built-in map; None reads FREETOKEN_LOOP_EFFORT_MAP
     loop_effort_map: str | None = None
+    # --loop-effort-render: "effort=effort,..." the template renders instead of a served effort (after the passes are
+    # picked: xhigh=high runs high reasoning at xhigh's passes); None reads FREETOKEN_LOOP_EFFORT_RENDER
+    loop_effort_render: str | None = None
 
     @property
     def kv_format(self) -> KVFormat:
@@ -221,6 +224,7 @@ class EngineConfig:
         if self.loop_max_passes and not self.loop_adapter:
             raise ValueError("--loop-max-passes needs --loop-adapter")
         self.loop_effort_table  # a malformed map fails at startup, not on the first request
+        self.loop_effort_render_table
         if self.online_quant_modules and not self.online_quant:
             raise ValueError("--online-quant-modules names the modules --online-quant converts; pass --online-quant too")
         if self.online_quant is not None and self.online_quant not in (known := sorted(str(k) for k in online_kinds())):
@@ -314,6 +318,16 @@ class EngineConfig:
 
         spec = self.loop_effort_map if self.loop_effort_map is not None else os.environ.get("FREETOKEN_LOOP_EFFORT_MAP")
         return parse_loop_effort_map(spec)
+
+    @cached_property
+    def loop_effort_render_table(self) -> dict[str, str]:
+        """Served effort -> rendered effort (--loop-effort-render, else FREETOKEN_LOOP_EFFORT_RENDER); empty by default."""
+        import os
+
+        from freetoken.tokenizer.effort import parse_loop_effort_render
+
+        spec = self.loop_effort_render if self.loop_effort_render is not None else os.environ.get("FREETOKEN_LOOP_EFFORT_RENDER")
+        return parse_loop_effort_render(spec)
 
     @property
     def loop_graph_passes(self) -> tuple[int, ...]:

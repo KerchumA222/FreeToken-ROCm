@@ -402,14 +402,18 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
     uid = state.new_user()
     config = getattr(state, "config", None)
     if getattr(config, "loop_adapter", None):
-        from freetoken.tokenizer.effort import loop_passes_for
+        from freetoken.tokenizer.effort import loop_passes_for, loop_render_kwargs
 
         # every route has folded its effort into the template kwargs by now; the scheduler clamps to --loop-max-passes
+        profile = await _effort_profile(state)
         if spec.loop_passes is not None:
             spec.sampling_params.loop_passes = spec.loop_passes
         else:
-            spec.sampling_params.loop_passes = loop_passes_for(
-                spec.chat_template_kwargs, config.loop_effort_table, await _effort_profile(state))
+            spec.sampling_params.loop_passes = loop_passes_for(spec.chat_template_kwargs, config.loop_effort_table, profile)
+        # --loop-effort-render: after the passes are picked, the template renders another effort (xhigh -> high)
+        rendered = loop_render_kwargs(spec.chat_template_kwargs, getattr(config, "loop_effort_render_table", {}), profile)
+        if rendered is not None:
+            spec.chat_template_kwargs = rendered
     await state.send_one(
         TokenizeMsg(
             uid=uid,
