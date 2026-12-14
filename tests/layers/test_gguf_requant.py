@@ -73,3 +73,21 @@ def test_cache_identity_covers_rows_outside_the_old_sample():
     changed[1, 5] = 1
     assert _fingerprint(changed, 2, 32, IQ4_NL) != original
     assert _fingerprint(w.clone(), 2, 32, IQ4_NL) == original
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("rows", [1, 3, 8, 9])
+def test_a_float_segment_beside_a_packed_one_matches_the_reference(rows):
+    """Qwen4 GSQ-RCO's QSA qkv: a packed q run and a float k|v run in one module; decode sizes take the small GEMV, larger ones mm."""
+    torch.manual_seed(2)
+    n_q, n_kv, k = 256, 128, 512
+    wq = torch.randn(n_q, k, device="cuda") * 0.03
+    wkv = (torch.randn(n_kv, k, device="cuda") * 0.03).half()
+    layer = SimpleNamespace(_ggml_segments=[Segment(2, 0, 1, 0, n_q), Segment(1, 1, 1, n_q, n_kv)], bias=None, ggml_scale=None)
+    setattr(layer, segment_param(0), quantize_q4_0(wq.cpu()).cuda())
+    setattr(layer, segment_param(1), wkv)
+    x = torch.randn(rows, k, device="cuda", dtype=torch.float16)
+    y = gguf_linear.GgmlLinearKernel().apply(layer, x).float()
+    assert y.shape == (rows, n_q + n_kv)
+    ref = x.float() @ wkv.float().t()
+    assert (y[:, n_q:] - ref).abs().max() < 2e-2 * ref.abs().max()

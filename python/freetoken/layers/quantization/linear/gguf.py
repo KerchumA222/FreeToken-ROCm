@@ -11,7 +11,15 @@ from ..ggml_types import is_quantized, pad_rows, row_bytes, segment_param, segme
 from ..registry import LayerKind, register_method
 from ..scheme import QuantKind, gguf_types
 from .base import LinearConfig, LinearKernel, LinearMethod
+from freetoken.env import ENV
 
+_SMALL_ROWS = 8  # kernel/triton/small_gemv.py MAX_ROWS
+
+
+def _dense_linear(x, w, b, untuned):
+    from freetoken.kernel.triton.small_gemv import dense_linear
+
+    return dense_linear(x, w, b, untuned=untuned)
 
 
 class GgmlLinearKernel(LinearKernel):
@@ -32,12 +40,17 @@ class GgmlLinearKernel(LinearKernel):
         y = torch.empty(m, sum(s.rows for s in segs), dtype=x.dtype, device=x.device)
         # quantize x once for every vector-kernel segment, and for any other GEMV that reads the same x (ggml.q8_of keeps it on x)
         if xq is None and any(is_quantized(s.ggml_type) and ggml.uses_mmvq(s.ggml_type, m) for s in segs) and x2.stride(1) == 1:
-            xq = ggml.q8_of(x2)
+            made = getattr(x, "_ft_q8", None)  # written by x's producer; x2 is a new tensor object (an inference-mode view has no _base)
+            xq = made if made is not None and made.shape[0] == m and x.dim() == 2 else ggml.q8_of(x2)
         for i, s in enumerate(segs):
             w = getattr(layer, segment_param(i))[: s.rows]
             out = y[:, s.out_start : s.out_start + s.rows]
             if is_quantized(s.ggml_type):
                 ggml.mul_mat(w, s.ggml_type, x2, out=out, xq=xq)
+            elif torch.version.hip is not None and x2.is_cuda and m <= _SMALL_ROWS and w.dtype == x2.dtype:
+                # a float run beside packed ones (Qwen4 GSQ-RCO: IQ4_XS q + BF16 k/v): rocBLAS runs a <=8-row mm into a strided
+                # slice as a large Tensile tile plus copies (~55 us for 4 MiB on the RX 6800); the small GEMV reads it in ~12
+                out.copy_(_dense_linear(x2, w, None, untuned="small" if (ENV.SMALL_GEMV or ENV.PREFILL_GEMM_PICK) else "library"))
             else:
                 torch.mm(x2, w.t(), out=out)
         # llama.cpp multiplies an NVFP4 result by the tensor's weight_scale_2 (build_lora_mm)
