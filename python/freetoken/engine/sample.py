@@ -9,6 +9,7 @@ from freetoken.utils import is_sm90_supported, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
+    from freetoken.engine.choice import ChoiceConstraints, ChoiceTrie
     from freetoken.engine.think_budget import ThinkBudget
 
 
@@ -24,6 +25,8 @@ class BatchSamplingArgs:
     # FREETOKEN_THINKING_BUDGET: (row, bias) added to the </think> logit (token think_end_id)
     think_biases: list[tuple[int, float]] = field(default_factory=list)
     think_end_id: int = -1
+    # constrained requests (engine/choice.py): (row, trie) restricting the row to its allowed tokens
+    choice_rows: list[tuple[int, "ChoiceTrie"]] = field(default_factory=list)
 
     def first_rows(self, n: int) -> "BatchSamplingArgs":
         """The args of the first ``n`` rows of the batch."""
@@ -32,6 +35,7 @@ class BatchSamplingArgs:
             cut(self.temperatures), cut(self.top_k), cut(self.top_p), cut(self.greedy_mask),
             [p for p in self.penalties if p[0] < n], self.max_top_k,
             [b for b in self.think_biases if b[0] < n], self.think_end_id,
+            [c for c in self.choice_rows if c[0] < n],
         )
 
 
@@ -121,12 +125,16 @@ class Sampler:
     vocab_size: int
     # FREETOKEN_THINKING_BUDGET (set by the scheduler, which has the tokenizer)
     think_budget: "ThinkBudget | None" = None
+    # constrained decoding (set by the scheduler, which has the end-of-sequence ids)
+    choices: "ChoiceConstraints | None" = None
 
     def prepare(self, batch: Batch) -> BatchSamplingArgs:
         args = self._prepare(batch)
         if self.think_budget is not None:
             args.think_biases = self.think_budget.row_biases(batch.reqs)
             args.think_end_id = self.think_budget.end_id
+        if self.choices is not None and batch.spec is None:
+            args.choice_rows = self.choices.rows(batch.reqs)
         return args
 
     def _prepare(self, batch: Batch) -> BatchSamplingArgs:
@@ -186,6 +194,11 @@ class Sampler:
                 logits = logits.float().clone()
                 for row, counts, presence, frequency in args.penalties:
                     logits[row] -= frequency * counts + presence * (counts > 0)
+            if args.choice_rows:
+                if not args.penalties:
+                    logits = logits.float().clone()
+                for row, trie in args.choice_rows:
+                    trie.restrict(logits, row)
             if args.temperatures is None:  # greedy sampling
                 tokens = torch.argmax(logits, dim=-1)
             else:
@@ -204,6 +217,8 @@ class Sampler:
                 counts.scatter_add_(
                     0, tokens[row : row + 1].long(), counts.new_ones(1)
                 )
+            for row, trie in args.choice_rows:
+                trie.advance(tokens[row : row + 1])
             return tokens
 
     def sample_verify(self, logits: torch.Tensor, args: BatchSamplingArgs, drafts: torch.Tensor) -> torch.Tensor:

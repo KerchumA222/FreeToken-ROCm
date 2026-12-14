@@ -99,6 +99,9 @@ class ChatCompletionRequest(BaseModel):
     function_call: Any | None = None
     logit_bias: dict[str, float] | None = None
     response_format: dict[str, Any] | None = None
+    # constrained decoding to one of these answers (vLLM's guided_choice / structured_outputs.choice)
+    guided_choice: list[str] | None = None
+    structured_outputs: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _sync_max_completion_tokens(self) -> "ChatCompletionRequest":
@@ -132,6 +135,9 @@ class CompletionRequest(BaseModel):
     suffix: str | None = None
     logit_bias: dict[str, float] | None = None
     response_format: dict[str, Any] | None = None
+    # constrained decoding to one of these answers (vLLM's guided_choice / structured_outputs.choice)
+    guided_choice: list[str] | None = None
+    structured_outputs: dict[str, Any] | None = None
     # FreeToken extension: core passes of a looped model (--loop-adapter); a raw prompt carries no effort, so 1 without it
     loop_passes: int | None = Field(default=None, ge=1)
 

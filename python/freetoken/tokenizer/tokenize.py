@@ -56,6 +56,7 @@ class TokenizeManager:
             else:
                 ids = self.tokenizer.encode(msg.text)
             input_ids = torch.tensor(ids, dtype=torch.int32)
+            self._tokenize_choices(msg.sampling_params)
             if images:
                 if self.mm_processor is None:
                     raise ValueError("image input is not supported for this model")
@@ -75,6 +76,38 @@ class TokenizeManager:
                     UserMsg(uid=msg.uid, input_ids=input_ids, sampling_params=msg.sampling_params)
                 )
         return results
+
+    def _tokenize_choices(self, params) -> None:
+        """Constrained decoding: the token graph of the allowed answers (any tokenization of each), and an output budget
+        of the longest answer (a token per character at worst) plus the end of sequence."""
+        choices = getattr(params, "choices", None)
+        if not choices:
+            return
+        from freetoken.engine.choice import choice_graph
+
+        key = tuple(choices)
+        cache = self.__dict__.setdefault("_choice_graphs", {})
+        graph = cache.get(key)
+        if graph is None:
+            graph = choice_graph(list(choices), self._choice_vocab())
+            if len(cache) >= 64:
+                cache.pop(next(iter(cache)))
+            cache[key] = graph
+        params.choice_edges, params.choice_accept = graph
+        params.ignore_eos = False
+        params.max_tokens = min(params.max_tokens, max(len(c) for c in choices) + 1)
+
+    def _choice_vocab(self) -> list[tuple[int, str]]:
+        """(id, text) of every ordinary token (no special tokens, no partial characters), decoded once."""
+        vocab = self.__dict__.get("_choice_vocab_cache")
+        if vocab is None:
+            tok = self.tokenizer
+            special = set(getattr(tok, "all_special_ids", None) or [])
+            n = len(tok)
+            texts = tok.batch_decode([[i] for i in range(n)], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            vocab = [(i, t) for i, t in enumerate(texts) if t and i not in special and "\ufffd" not in t]
+            self._choice_vocab_cache = vocab
+        return vocab
 
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can

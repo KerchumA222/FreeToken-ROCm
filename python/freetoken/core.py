@@ -34,6 +34,13 @@ class SamplingParams:
     timings_per_token: bool = False
     # core passes of a looped model (--loop-adapter), resolved from the reasoning effort; the scheduler clamps it at admission
     loop_passes: int = 1
+    # constrained decoding: the output is exactly one of these strings, then end of sequence (guided_choice,
+    # structured_outputs.choice, or a string-enum json_schema response_format); engine/choice.py
+    choices: list[str] | None = None
+    # their token graph (engine/choice.choice_graph), filled by the tokenizer worker: src, token, dst triples from
+    # state 0, and the states where a whole answer is written
+    choice_edges: list[int] | None = None
+    choice_accept: list[int] | None = None
 
     @property
     def is_greedy(self) -> bool:

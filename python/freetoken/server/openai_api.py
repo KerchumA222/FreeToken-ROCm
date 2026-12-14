@@ -68,13 +68,17 @@ def chat_request_to_genspec(
     timings_per_token: bool = False,
 ) -> GenSpec:
     """OpenAI ChatCompletionRequest -> GenSpec (the OpenAI 'to_sampling_params')."""
-    from .model_meta import effort_toggle_kwargs
+    from .model_meta import _THINKING_KWARG_KEYS, effort_toggle_kwargs
 
     ctk = req.chat_template_kwargs
     thinking_type = _thinking_type(req)
-    if req.reasoning_effort or thinking_type:
+    choices = requested_choices(req)
+    if choices:
+        # the answer is constrained from its first token, so there is no room to think: render with thinking off
+        ctk = effort_toggle_kwargs("none", {k: v for k, v in (ctk or {}).items() if k not in _THINKING_KWARG_KEYS})
+    elif req.reasoning_effort or thinking_type:
         ctk = effort_toggle_kwargs(req.reasoning_effort, ctk, thinking_type=thinking_type)
-    return GenSpec(
+    spec = GenSpec(
         messages=render_messages([m.model_dump(exclude_none=True) for m in req.messages]),
         sampling_params=resolve_sampling(
             temperature=req.temperature,
@@ -95,6 +99,46 @@ def chat_request_to_genspec(
         parser_tools=(_all_tool_dicts(req.tools) if _should_parse_tools(req) else None),
         loop_passes=req.loop_passes,
     )
+    spec.sampling_params.choices = choices
+    return spec
+
+
+_MAX_CHOICES = 256
+_MAX_CHOICE_CHARS = 1024
+
+
+def requested_choices(req: ChatCompletionRequest | CompletionRequest) -> list[str] | None:
+    """The answers a request constrains its output to, from ``guided_choice``, ``structured_outputs.choice`` or a
+    ``json_schema`` response_format whose schema is a string enum (each answer is then the JSON string, quotes
+    included). None for an unconstrained request; ValueError for a constraint this server cannot enforce."""
+    found: list[tuple[str, list[str]]] = []
+    if req.guided_choice is not None:
+        found.append(("guided_choice", req.guided_choice))
+    so = req.structured_outputs
+    if so is not None:
+        if not isinstance(so, dict) or set(so) - {"choice"} or "choice" not in so:
+            raise ValueError("structured_outputs supports only {\"choice\": [...]} (constrained decoding to fixed answers)")
+        found.append(("structured_outputs.choice", so["choice"]))
+    rf = req.response_format
+    if rf is not None and rf.get("type") not in (None, "text"):
+        if rf.get("type") != "json_schema":
+            raise ValueError("response_format json_object is not supported; use json_schema with a string enum")
+        schema = (rf.get("json_schema") or {}).get("schema")
+        enum = schema.get("enum") if isinstance(schema, dict) else None
+        if (not isinstance(enum, list) or not enum or not all(isinstance(e, str) for e in enum)
+                or schema.get("type", "string") != "string"):
+            raise ValueError("response_format json_schema supports only a string enum schema "
+                             "({\"type\": \"string\", \"enum\": [...]}); constrained decoding is limited to fixed answers")
+        found.append(("response_format", [json.dumps(e, ensure_ascii=False) for e in enum]))
+    if not found:
+        return None
+    if len(found) > 1:
+        raise ValueError(f"give one of {', '.join(name for name, _ in found)}, not several")
+    name, choices = found[0]
+    if (not isinstance(choices, list) or not choices or len(choices) > _MAX_CHOICES
+            or not all(isinstance(c, str) and 0 < len(c) <= _MAX_CHOICE_CHARS for c in choices)):
+        raise ValueError(f"{name} must list 1 to {_MAX_CHOICES} non-empty strings of at most {_MAX_CHOICE_CHARS} characters")
+    return list(dict.fromkeys(choices))
 
 
 def _all_tool_dicts(tools) -> list[dict[str, Any]]:
@@ -168,11 +212,10 @@ async def handle_chat_completion(
         return create_error_response("function_call is not supported; use tools/tool_choice instead")
     if req.logit_bias is not None:
         return create_error_response("logit_bias is not supported")
-    if _response_format_unsupported(req.response_format):
-        return create_error_response(
-            "response_format json_object/json_schema is not supported (no constrained decoding)",
-            param="response_format",
-        )
+    try:
+        requested_choices(req)
+    except ValueError as exc:
+        return create_error_response(str(exc), param="response_format")
     if req.n != 1:
         return create_error_response("Only n=1 is supported", param="n")
     # Case/whitespace and the "off" disable synonym stay accepted here because
@@ -655,6 +698,8 @@ def _resolve_sampling(
     if isinstance(req, CompletionRequest) and req.loop_passes is not None:
         # chat requests resolve theirs from the effort in submit_generation; the scheduler clamps both
         params.loop_passes = req.loop_passes
+    if isinstance(req, CompletionRequest):
+        params.choices = requested_choices(req)
     return params
 
 
@@ -752,11 +797,6 @@ def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -
     return usage
 
 
-def _response_format_unsupported(response_format: dict[str, Any] | None) -> bool:
-    # We have no constrained/guided decoding; only plain text ('text' or unset) is honored.
-    return response_format is not None and response_format.get("type") not in (None, "text")
-
-
 def _completion_unsupported_reason(req: CompletionRequest) -> str | None:
     if _is_token_prompt(req.prompt):
         return "OpenAI token-id prompt inputs are not supported; pass text prompt strings instead"
@@ -768,8 +808,10 @@ def _completion_unsupported_reason(req: CompletionRequest) -> str | None:
         return "suffix is not supported"
     if req.logit_bias is not None:
         return "logit_bias is not supported"
-    if _response_format_unsupported(req.response_format):
-        return "response_format json_object/json_schema is not supported (no constrained decoding)"
+    try:
+        requested_choices(req)
+    except ValueError as exc:
+        return str(exc)
     return None
 
 

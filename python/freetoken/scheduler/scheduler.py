@@ -158,6 +158,9 @@ class Scheduler(SchedulerIOMixin):
                 toolcall_opener_for(getattr(config, "tool_call_parser", "")),
             )
         self.token_pool = self.table_manager.token_pool
+        from freetoken.engine.choice import ChoiceConstraints
+
+        self.engine.sampler.choices = ChoiceConstraints(self.eos_token_ids, self.device)
         if ENV.THINKING_BUDGET.value > 0:
             from freetoken.engine.think_budget import ThinkBudget
 
@@ -734,6 +737,8 @@ class Scheduler(SchedulerIOMixin):
             p = req.sampling_params
             if req.pending_draft is None or p.presence_penalty or p.frequency_penalty:
                 return batch
+            if p.choice_edges:  # constrained decoding masks only plain steps (engine/choice.py)
+                return batch
             if self._dflash is not None and not p.is_greedy:
                 return batch
             if not p.is_greedy and not ENV.SPEC_SAMPLED:
@@ -1173,6 +1178,9 @@ class Scheduler(SchedulerIOMixin):
         think_budget = getattr(getattr(self.engine, "sampler", None), "think_budget", None)
         if think_budget is not None:
             think_budget.forget(req.uid)
+        choices = getattr(getattr(self.engine, "sampler", None), "choices", None)
+        if choices is not None:
+            choices.forget(req.uid)
 
     def _reply_rebuild(self, request_id: str, status: str, error: str | None = None) -> None:
         # Single source of truth with the rollback snapshot (_current_cache_geometry): mamba is
