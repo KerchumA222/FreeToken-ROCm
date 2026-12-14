@@ -145,11 +145,16 @@ def test_one_step_of_a_sequential_verify_is_a_decode_step(family, monkeypatch):
 
 @pytest.mark.parametrize("num_reqs, K, k", [(1, 1, 1), (1, 2, 2), (1, 3, 3), (1, 3, 1),
                                          (2, 1, 1), (2, 3, 1), (2, 3, 2), (2, 3, 3), (3, 2, 2)])
-def test_fused_verify_matches_the_stepwise_verify(family, num_reqs, K, k, monkeypatch):
+@pytest.mark.parametrize("snap_kernel", [True, False], ids=["snap-kernel", "snap-torch"])
+def test_fused_verify_matches_the_stepwise_verify(family, num_reqs, K, k, snap_kernel, monkeypatch):
     """FREETOKEN_GDN_FUSED_VERIFY: one conv update and one recurrent kernel writing the snapshots must give the
     stepwise verify's outputs, live states, snapshots and rollbacks, for one request or several, and for a verify
-    shallower than the ``K`` snapshot slots each request owns."""
+    shallower than the ``K`` snapshot slots each request owns. The conv snapshots come from kernel/triton/gdn_snap.py or,
+    with FT_GDN_SNAP_KERNEL=0, from torch."""
     from freetoken.env import ENV
+    from freetoken.layers.linear_attn import gdn as gdn_module
+
+    monkeypatch.setattr(gdn_module, "_SNAP_KERNEL", snap_kernel)
 
     op, pool = _op_and_pool(num_reqs, K, family)
     live = torch.arange(1, num_reqs + 1, dtype=torch.int32, device="cuda")

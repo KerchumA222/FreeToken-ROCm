@@ -320,6 +320,7 @@ def _causal_conv1d_update_kernel(
     NP2_STATELEN: tl.constexpr,
     USE_PAD_SLOT: tl.constexpr,
     SAVE_INTERMEDIATE: tl.constexpr,
+    SAVE_TO_SLOTS: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     idx_seq = tl.program_id(0)
@@ -354,38 +355,39 @@ def _causal_conv1d_update_kernel(
     if KERNEL_WIDTH == 5:
         col3 = tl.load(prior_tokens + 3 * stride_conv_state_tok, mask_w, 0.0)
 
-    # STEP 2: shift conv_state left by seqlen, append new tokens from x
-    idx_tokens = tl.arange(0, NP2_STATELEN)
-    conv_state_ptrs_source = (
-        conv_state_ptr
-        + (conv_state_batch_coord * stride_conv_state_seq)
-        + (idx_feats * stride_conv_state_dim)[None, :]
-        + ((idx_tokens + seqlen) * stride_conv_state_tok)[:, None]
-    )
-    mask = (
-        (conv_state_batch_coord < num_cache_lines)
-        & ((idx_tokens + seqlen) < state_len)[:, None]
-        & (idx_feats < dim)[None, :]
-    )
-    conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
+    x_base = x_ptr + idx_seq * stride_x_seq + idx_feats * stride_x_dim
+    if not SAVE_TO_SLOTS:
+        # STEP 2: shift conv_state left by seqlen, append new tokens from x
+        idx_tokens = tl.arange(0, NP2_STATELEN)
+        conv_state_ptrs_source = (
+            conv_state_ptr
+            + (conv_state_batch_coord * stride_conv_state_seq)
+            + (idx_feats * stride_conv_state_dim)[None, :]
+            + ((idx_tokens + seqlen) * stride_conv_state_tok)[:, None]
+        )
+        mask = (
+            (conv_state_batch_coord < num_cache_lines)
+            & ((idx_tokens + seqlen) < state_len)[:, None]
+            & (idx_feats < dim)[None, :]
+        )
+        conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
 
-    VAL = state_len - seqlen
-    x_base = x_ptr + (idx_seq * stride_x_seq) + (idx_feats * stride_x_dim)
-    x_ptrs = x_base[None, :] + ((idx_tokens - VAL) * stride_x_token)[:, None]
-    mask_x = (
-        (idx_tokens - VAL >= 0)[:, None]
-        & (idx_tokens - VAL < seqlen)[:, None]
-        & (idx_feats < dim)[None, :]
-    )
-    loaded_x = tl.load(x_ptrs, mask_x, 0.0)
-    tl.debug_barrier()
-    new_conv_state = tl.where(mask, conv_state, loaded_x)
+        VAL = state_len - seqlen
+        x_ptrs = x_base[None, :] + ((idx_tokens - VAL) * stride_x_token)[:, None]
+        mask_x = (
+            (idx_tokens - VAL >= 0)[:, None]
+            & (idx_tokens - VAL < seqlen)[:, None]
+            & (idx_feats < dim)[None, :]
+        )
+        loaded_x = tl.load(x_ptrs, mask_x, 0.0)
+        tl.debug_barrier()
+        new_conv_state = tl.where(mask, conv_state, loaded_x)
 
-    conv_state_ptrs_target = (
-        conv_states_base + (idx_tokens * stride_conv_state_tok)[:, None]
-    )
-    mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
-    tl.store(conv_state_ptrs_target, new_conv_state, mask)
+        conv_state_ptrs_target = (
+            conv_states_base + (idx_tokens * stride_conv_state_tok)[:, None]
+        )
+        mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
+        tl.store(conv_state_ptrs_target, new_conv_state, mask)
 
     # STEP 3: accumulator
     if HAS_BIAS:
@@ -448,6 +450,18 @@ def _causal_conv1d_update_kernel(
             col0 = col1
             col1 = col2
             col2 = matrix_x
+
+        if SAVE_TO_SLOTS:
+            if idx_token < seqlen - 1:
+                slot = tl.load(intermediate_conv_window_ptr + idx_token * batch + idx_seq).to(tl.int64)
+                win_base = conv_state_ptr + slot * stride_conv_state_seq + idx_feats * stride_conv_state_dim
+            else:
+                win_base = conv_states_base
+            tl.store(win_base, col0, mask=mask_w)
+            if KERNEL_WIDTH >= 3:
+                tl.store(win_base + stride_conv_state_tok, col1, mask=mask_w)
+            if KERNEL_WIDTH >= 4:
+                tl.store(win_base + 2 * stride_conv_state_tok, col2, mask=mask_w)
 
         if SAVE_INTERMEDIATE:
             # verify: keep the K-1 window ending at this token (window row = batch row); the commit restores the one ending at the last accepted row
@@ -655,6 +669,7 @@ def causal_conv1d_decode(
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
         SAVE_INTERMEDIATE=False,
+        SAVE_TO_SLOTS=False,
         # Fixed via H100 sweep (36-config grid; BN128/w4 within noise of the winner
         # for bs 1..16, BN256 only +5% at bs32 -- a ~10us launch-bound kernel).
         BLOCK_N=128,
@@ -669,11 +684,15 @@ def causal_conv1d_verify(
     conv_state: torch.Tensor,       # [num_slots, conv_dim, state_len>=kernel-1] (in place)
     weight: torch.Tensor,           # [conv_dim, kernel]
     conv_state_indices: torch.Tensor,          # [batch] int32 slot id per request
-    intermediate_conv_window: torch.Tensor,    # [rows>=batch, steps>=seqlen, conv_dim, kernel-1], row = batch row
+    intermediate_conv_window: torch.Tensor | None,    # [rows>=batch, steps>=seqlen, conv_dim, kernel-1], row = batch row
     activation: Optional[str] = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
+    *,
+    snapshot_slots: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The decode update over seqlen (k+1) tokens per request: rolls ``conv_state`` as if every token were accepted and keeps each token's K-1 window in ``intermediate_conv_window[row, t]`` for the commit.
+
+    With snapshot_slots, write the first seqlen-1 windows directly to the step-major pool slots.
 
     Returns silu(conv) [batch, conv_dim, seqlen], token-major so ``out.transpose(1, 2).reshape(total, conv_dim)`` is a free view.
     """
@@ -686,8 +705,16 @@ def causal_conv1d_verify(
     assert 2 <= width <= 4, f"causal_conv1d verify supports width 2..4, got {width}"
     num_cache_lines = conv_state.size(0)
     state_len = width - 1
-    assert intermediate_conv_window.shape[1] >= seqlen
-    assert intermediate_conv_window.shape[-1] == state_len
+    if snapshot_slots is None:
+        assert intermediate_conv_window is not None
+        assert intermediate_conv_window.shape[1] >= seqlen
+        assert intermediate_conv_window.shape[-1] == state_len
+        windows = intermediate_conv_window
+        inter_strides = windows.stride()
+    else:
+        assert snapshot_slots.is_contiguous() and snapshot_slots.numel() == batch * (seqlen - 1)
+        windows = snapshot_slots
+        inter_strides = (0, 0, 0, 0)
     np2_statelen = triton.next_power_of_2(state_len)
 
     out = torch.empty((batch, seqlen, dim), dtype=x.dtype, device=x.device).transpose(1, 2)
@@ -695,7 +722,6 @@ def causal_conv1d_verify(
     stride_x_seq, stride_x_dim, stride_x_token = x.stride()
     stride_o_seq, stride_o_dim, stride_o_token = out.stride()
     stride_istate_seq, stride_istate_dim, stride_istate_token = conv_state.stride()
-    inter_strides = intermediate_conv_window.stride()
 
     def grid(META):
         return (batch, triton.cdiv(dim, META["BLOCK_N"]))
@@ -706,7 +732,7 @@ def causal_conv1d_verify(
         None,
         conv_state,
         conv_state_indices,
-        intermediate_conv_window,
+        windows,
         out,
         batch,
         dim,
@@ -737,7 +763,8 @@ def causal_conv1d_verify(
         IS_CONTINUOUS_BATCHING=True,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        SAVE_INTERMEDIATE=True,
+        SAVE_INTERMEDIATE=snapshot_slots is None,
+        SAVE_TO_SLOTS=snapshot_slots is not None,
         BLOCK_N=128,
         num_warps=4,
         num_stages=2,

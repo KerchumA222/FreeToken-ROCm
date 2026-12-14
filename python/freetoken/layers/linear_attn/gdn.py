@@ -17,6 +17,10 @@ from freetoken.utils import div_even
 # (freetoken.fusion.gdn); 0: the separate launches
 _GDN_FUSE = os.environ.get("FT_GDN_FUSE", "graph")
 _FUSE_MAX_ROWS = 8
+# FT_GDN_SNAP_KERNEL=0: a fused verify builds its conv snapshots with torch (index_select + cat + stack + index_copy) instead of
+# kernel/triton/gdn_snap.py (one launch)
+_SNAP_KERNEL = os.environ.get("FT_GDN_SNAP_KERNEL", "1") != "0"
+_FUSE_CONV_SNAP = os.environ.get("FT_GDN_FUSE_CONV_SNAP", "0") == "1"
 
 
 class _DepthwiseConv1d(BaseOP):
@@ -213,6 +217,21 @@ class GatedDeltaNet(BaseOP):
                 conv.index_copy_(0, dst, conv.index_select(0, idx))
         return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
 
+    @staticmethod
+    def _verify_slots(spec, fla, k: int, B: int, rows: int, base: int):
+        """``(dst, first, cu_seqlens)`` of a fused verify, the same for every GDN layer of the forward: made by the first layer and
+        kept on ``spec`` (three to four launches per layer otherwise). ``dst``: the snapshot slots step-major, like the conv
+        windows stacked for them; ``first``: request i's snapshots start at ``spec_slot(first[i])``; ``cu_seqlens``: a verify's
+        rows are decode rows, so ``[0, 1, .., B]`` becomes ``rows`` apart."""
+        # a graph capture follows an eager forward of the same batch: the graph must make its own (from the static slot
+        # buffers it replays with), never read the eager ones, which are freed after the capture and hold that step's slots
+        key = (id(spec.snap_slots), k, id(fla), base, torch.cuda.is_current_stream_capturing())
+        made = getattr(spec, "_gdn_verify_slots", None)
+        if made is None or made[0] != key:
+            made = spec._gdn_verify_slots = (key, torch.cat(spec.snap_slots[:k]), (spec.snap_slots[0] - base).to(torch.int32),
+                                             fla.cu_seqlens[: B + 1] * rows)
+        return made[1:]
+
     def _verify_fused(self, conv_in, a, b, pool, li, fla, spec, dtype) -> torch.Tensor:
         """``_verify`` in a fixed number of launches (FREETOKEN_GDN_FUSED_VERIFY): each request's ``k + 1`` rows
         through one conv update, then one varlen recurrence over every request's rows that writes the state
@@ -231,13 +250,25 @@ class GatedDeltaNet(BaseOP):
         state_len = self._conv_weight().shape[-1] - 1
         # rows are step-major (row s * B + i); the conv and the varlen recurrence want each request's rows together
         x = conv_in.view(rows, B, self.conv_dim).permute(1, 2, 0)  # [B, conv_dim, rows], strided
-        prior = conv.index_select(0, idx)[..., :state_len]  # the window before this verify (the kernel keeps it first)
-        window = torch.cat([prior, x], dim=-1)  # built before the conv, which may update its input in place
-        mixed = self._conv_decode(x, idx, pool, li).transpose(1, 2).reshape(B * rows, self.conv_dim)  # request-major
-        dst = torch.cat(spec.snap_slots[:k])  # step-major, like the stack below
-        conv[:, :, :state_len].index_copy_(
-            0, dst, torch.stack([window[:, :, s + 1 : s + 1 + state_len] for s in range(k)]).flatten(0, 1).to(conv.dtype)
-        )
+        dst, first, cu = self._verify_slots(spec, fla, k, B, rows, base)
+        if _SNAP_KERNEL and _FUSE_CONV_SNAP and torch.version.hip is not None and conv_in.is_cuda:
+            from freetoken.kernel.triton.causal_conv1d_triton import causal_conv1d_verify as conv_with_snapshots
+
+            mixed = conv_with_snapshots(x, conv, self._conv_weight(), idx, None, snapshot_slots=dst)
+            mixed = mixed.transpose(1, 2).reshape(B * rows, self.conv_dim)
+        elif _SNAP_KERNEL and conv_in.is_cuda and conv_in.stride(1) == 1:
+            # the conv snapshots straight from the live window and the verify rows, before the conv rolls them in place
+            from freetoken.kernel.triton.gdn_snap import write_conv_snapshots
+
+            write_conv_snapshots(conv, conv_in, idx, dst, k, B, state_len)
+            mixed = self._conv_decode(x, idx, pool, li).transpose(1, 2).reshape(B * rows, self.conv_dim)  # request-major
+        else:
+            prior = conv.index_select(0, idx)[..., :state_len]  # the window before this verify (the kernel keeps it first)
+            window = torch.cat([prior, x], dim=-1)  # built before the conv, which may update its input in place
+            mixed = self._conv_decode(x, idx, pool, li).transpose(1, 2).reshape(B * rows, self.conv_dim)  # request-major
+            conv[:, :, :state_len].index_copy_(
+                0, dst, torch.stack([window[:, :, s + 1 : s + 1 + state_len] for s in range(k)]).flatten(0, 1).to(conv.dtype)
+            )
         qf, kf, vf = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
         q = qf.reshape(1, B * rows, self.num_k_heads, self.head_k_dim).to(dtype)
         kk = kf.reshape(1, B * rows, self.num_k_heads, self.head_k_dim).to(dtype)
@@ -246,13 +277,12 @@ class GatedDeltaNet(BaseOP):
         def by_request(t):
             return t.view(rows, B, -1).transpose(0, 1).reshape(B * rows, -1)
 
-        first = (spec.snap_slots[0] - base).to(torch.int32)  # request i's snapshots start at spec_slot(first[i])
         out = fused_sigmoid_gating_delta_rule_update(
             A_log=self.A_log, a=by_request(a), dt_bias=self.dt_bias, softplus_beta=1.0, softplus_threshold=20.0,
             q=q, k=kk, v=v, b=by_request(b),
             initial_state_source=rec, initial_state_indices=idx,
             scale=self.head_k_dim ** -0.5, use_qk_l2norm_in_kernel=True,
-            cu_seqlens=fla.cu_seqlens[: B + 1] * rows,  # a verify's rows are decode rows: [0, 1, .., B] -> rows apart
+            cu_seqlens=cu,
             intermediate_states_buffer=rec[base : base + pool.num_spec_slots].unsqueeze(1),  # one step per slot
             intermediate_state_indices=first, intermediate_steps=k,
         )[0]  # [B * rows, num_v, V], request-major
