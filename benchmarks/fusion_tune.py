@@ -23,6 +23,10 @@ from freetoken.fusion.trace import TensorSpec, trace
 DT = torch.float16
 NORM_DT = torch.float16
 HIDDEN, HC, LOWRANK, PAD, EPS = 2560, 4, 320, 12, 1e-6
+# per-model sizes (--geometry): a generated kernel's tuning is keyed by its exact shape, so each model is tuned at its own
+GEOMETRIES = {"flash-next": dict(hidden=2560, lowrank=320, routes=10, gdn=(16, 3, 128), shared=640, hq=24),
+              "qwen4": dict(hidden=2048, lowrank=256, routes=8, gdn=(16, 2, 128), shared=512, hq=16)}
+G = dict(GEOMETRIES["flash-next"])
 
 
 def rand(*shape, dtype=None, scale=1.0):
@@ -54,7 +58,7 @@ def case_hc(rows, combine=True, inject=True):
     return variants, feeds, hand
 
 
-def case_hc_tail(rows, inject=True, routes=10):
+def case_hc_tail(rows, inject=True, routes=None):
     """A boundary after a MoE block, with the block's output still in pieces: the routing-weighted sum of the routed experts and the
     gated shared expert are summed in the boundary's own kernel (hand: ggml.moe_weighted_sum, shared_gate_mul_add, then the boundary)."""
     from freetoken.fusion.hc import boundary_kernels
@@ -63,6 +67,7 @@ def case_hc_tail(rows, inject=True, routes=10):
     from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add
     from freetoken.kernel.triton.small_gemv import dense_linear
 
+    routes = routes or G["routes"]
     pad = PAD if inject else 0
     args = (HIDDEN, HC, LOWRANK, pad, EPS, DT, True, inject)
     variants = {"row kernel first": boundary_kernels(*args, True, None, False, routes),
@@ -87,7 +92,8 @@ def case_hc_tail(rows, inject=True, routes=10):
     return variants, feeds, hand
 
 
-def case_gdn_tail(rows, kh=16, ratio=3, v=128):
+def case_gdn_tail(rows):
+    kh, ratio, v = G["gdn"]
     from freetoken.fusion.gdn import tail_kernel
     from freetoken.kernel import ggml
     from freetoken.kernel.fla import rms_norm_gated
@@ -205,12 +211,13 @@ def case_swiglu_q8(rows, d=1024):
     return {"tiled": compile_graph(g)}, [feed] * 8, lambda f: ggml.quantize_q8_1(silu_and_mul(f["gu"])), g
 
 
-def case_flash_act_q8(rows, width=640):
+def case_flash_act_q8(rows, width=None):
     """Flash-Next's shared-expert SwiGLU plus the down projection's quantize, at the model's width (glue.act_mul_q8_kernel)."""
     from freetoken.fusion import glue
     from freetoken.kernel import ggml
     from freetoken.kernel.triton.activation import silu_and_mul
 
+    width = width or G["shared"]
     kernel = glue.act_mul_q8_kernel("silu", width, DT)
     feed = {"gu": rand(rows, 2 * width, scale=3.0)}
     return {"tiled": kernel}, [feed] * 8, lambda f: ggml.quantize_q8_1(silu_and_mul(f["gu"])), kernel.plan.graph
@@ -243,7 +250,7 @@ def case_qk_norm_rope(rows, hq=16, hk=8):
     return {"row kernel": compile_graph(g)}, [feed] * 8, hand, g
 
 
-def case_hc_q8_0(rows, combine=True, inject=True):
+def case_hc_q8_0(rows, combine=True, inject=True, tail=False):
     """The hyper-connection boundary over Q8_0 weights, as the MTP draft head ships them; the hand path is what that head runs:
     combine, norm, ggml mul_mat (quantize + mul_mat_vec_q) for down, SiLU, ggml mul_mat for up, gate mix. The head has all three
     boundary kinds (``hc_q8_0``, ``hc_q8_0_mix`` without the combine, ``hc_q8_0_head`` without combine or injection)."""
@@ -257,18 +264,28 @@ def case_hc_q8_0(rows, combine=True, inject=True):
     from freetoken.kernel import ggml
     from freetoken.kernel.triton.hc import grouped_gemma_rmsnorm, hc_combine, hc_gate_mix, hc_silu
 
+    from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add
+
     pad = PAD if inject else 0
-    variants = {"row kernel first": boundary_kernels(HIDDEN, HC, LOWRANK, pad, EPS, DT, combine, inject, True, "q8_0"),
-                "statistics in the GEMV": boundary_kernels(HIDDEN, HC, LOWRANK, pad, EPS, DT, combine, inject, False, "q8_0")}
+    routes = G["routes"] if tail else 0
+    variants = {"row kernel first": boundary_kernels(HIDDEN, HC, LOWRANK, pad, EPS, DT, combine, inject, True, "q8_0", False, routes),
+                "statistics in the GEMV": boundary_kernels(HIDDEN, HC, LOWRANK, pad, EPS, DT, combine, inject, False, "q8_0", False,
+                                                           routes)}
     R, y, s = rand(rows, HC * HIDDEN), rand(rows, HIDDEN), rand(rows, HC)
+    pieces = ({"routes": rand(rows, routes * HIDDEN), "weights": torch.rand(rows, routes, device="cuda") / routes * 2,
+               "shared": rand(rows, HIDDEN), "gate": torch.rand(rows, device="cuda"), "s_prev": s} if tail else
+              {"y": y, "s_prev": s} if combine else {})
     feeds = []
     for _ in range(16):
         w_down = torch.randn(LOWRANK + (HC + PAD if inject else 0), HC * HIDDEN, device="cuda") * 0.02
         w_down[LOWRANK + HC:] = 0
         feeds.append({"R": R, "w_norm": rand(HC * HIDDEN, scale=0.1), "w_down": pack_q8_0(w_down),
-                      "w_up": pack_q8_0(torch.randn(HC * HIDDEN, LOWRANK, device="cuda") * 0.05)} | ({"y": y, "s_prev": s} if combine else {}))
+                      "w_up": pack_q8_0(torch.randn(HC * HIDDEN, LOWRANK, device="cuda") * 0.05)} | pieces)
 
     def hand(f):
+        if tail:
+            f = f | {"y": shared_gate_mul_add(ggml.moe_weighted_sum(f["routes"].view(rows, routes, HIDDEN), f["weights"]), f["shared"],
+                                              f["gate"])}
         R2 = hc_combine(f["R"], f["y"], f["s_prev"], HC) if combine else f["R"]
         rn = grouped_gemma_rmsnorm(R2, f["w_norm"], EPS, HC)
         down = ggml.mul_mat(f["w_down"], 8, rn)
@@ -294,26 +311,27 @@ def case_mtp_prologue(rows):
     from freetoken.kernel import ggml
     from freetoken.models.qwen4_exp.hc import GroupedPlusOneRMSNorm
 
-    kernel = glue.mtp_prologue_kernel(4, 2560, 1e-6, 1e-6, DT, NORM_DT)
-    feed, _ = _mtp_case(rows, "cuda", weight_dtype=NORM_DT)
-    hnorm, enorm = GroupedPlusOneRMSNorm(4 * 2560, 1e-6, 4), GroupedPlusOneRMSNorm(2560, 1e-6, 1)
+    kernel = glue.mtp_prologue_kernel(4, HIDDEN, 1e-6, 1e-6, DT, NORM_DT)
+    feed, _ = _mtp_case(rows, "cuda", hidden=HIDDEN, weight_dtype=NORM_DT)
+    hnorm, enorm = GroupedPlusOneRMSNorm(4 * HIDDEN, 1e-6, 4), GroupedPlusOneRMSNorm(HIDDEN, 1e-6, 1)
     hnorm.weight, enorm.weight = feed["w_h"], feed["w_e"]
 
     def hand(f):
-        h = hnorm.forward(f["R"]).view(rows, 4, 2560)
+        h = hnorm.forward(f["R"]).view(rows, 4, HIDDEN)
         e = enorm.forward(f["e"]).unsqueeze(1).expand(-1, 4, -1)
         return ggml.quantize_q8_1(torch.cat([e, h], dim=-1).view(rows * 4, -1))
 
     return {"row kernel": kernel}, [feed] * 8, hand, kernel.plan.graph
 
 
-def case_flash_qk_prep(rows, hq=24):
+def case_flash_qk_prep(rows, hq=None):
     """Qwen3.8 attention before QSA: q out of its [q | gate] pairs, k, plus-one norms and partial rotary (library: 2 copies,
     2 norms and the rope kernel). 24 query heads, 2 key heads and int32 positions, as the Flash-Next model calls it: any other
     shape is a different kernel and its tuning would never be looked up."""
     _tests_path()
     from fusion.test_fusion_glue import _flash_qk
 
+    hq = hq or G["hq"]
     from freetoken.fusion import glue
     from freetoken.layers.norm import GemmaPlusOneRMSNorm
     from freetoken.layers.rotary import RotaryEmbedding
@@ -342,7 +360,9 @@ CASES = {"hc": case_hc,  # a layer boundary; then the mix after PLE, the top-lev
          "hc_tail_top": lambda rows: case_hc_tail(rows, False), "gdn_tail": case_gdn_tail, "rmsnorm_q8": case_rmsnorm_q8, "combine_norm": case_combine_norm,
          "gate_mix": case_gate_mix, "swiglu_q8": case_swiglu_q8, "grouped_norm": case_grouped_norm,
          "qk_norm_rope": case_qk_norm_rope, "hc_q8_0": case_hc_q8_0,
-         "hc_q8_0_mix": lambda rows: case_hc_q8_0(rows, False, True), "hc_q8_0_head": lambda rows: case_hc_q8_0(rows, False, False), "mtp_prologue": case_mtp_prologue,
+         "hc_q8_0_mix": lambda rows: case_hc_q8_0(rows, False, True), "hc_q8_0_head": lambda rows: case_hc_q8_0(rows, False, False),
+         "hc_q8_0_top": lambda rows: case_hc_q8_0(rows, True, False), "hc_q8_0_tail": lambda rows: case_hc_q8_0(rows, True, True, True),
+         "hc_q8_0_tail_top": lambda rows: case_hc_q8_0(rows, True, False, True), "mtp_prologue": case_mtp_prologue,
          "flash_qk_prep": case_flash_qk_prep, "dsv41_norm_q8": case_dsv41_norm_q8, "flash_act_q8": case_flash_act_q8, "qk_norm_rope_32x8": lambda rows: case_qk_norm_rope(rows, 32, 8)}
 
 
@@ -510,7 +530,7 @@ def tune_library(name, rows, save, board, build=None) -> None:
 
 
 def main() -> None:
-    global DT, NORM_DT
+    global DT, NORM_DT, HIDDEN, LOWRANK, PAD
     ap = argparse.ArgumentParser()
     ap.add_argument("--cases", nargs="+", default=list(CASES) + ["qsa_attend"])
     ap.add_argument("--rows", type=int, nargs="+", default=[1, 4])
@@ -518,7 +538,11 @@ def main() -> None:
     ap.add_argument("--misses", help="tune what a run recorded with FT_FUSION_MISSES=path (hand-written kernels by shape) instead")
     ap.add_argument("--dtype", choices=("float16", "bfloat16"), default="float16")
     ap.add_argument("--norm-weight-dtype", choices=("activation", "float32"), default="activation")
+    ap.add_argument("--geometry", choices=tuple(GEOMETRIES), default="flash-next", help="the model whose sizes the cases take")
     args = ap.parse_args()
+    G.update(GEOMETRIES[args.geometry])
+    HIDDEN, LOWRANK = G["hidden"], G["lowrank"]
+    PAD = (-(LOWRANK + HC)) % 16
     DT = getattr(torch, args.dtype)
     NORM_DT = DT if args.norm_weight_dtype == "activation" else torch.float32
     if NORM_DT != DT and any(name not in ("mtp_prologue", "flash_qk_prep") for name in args.cases):

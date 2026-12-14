@@ -1371,8 +1371,11 @@ def compile_graph(g: Graph, split_stats: bool = False, inplace: dict[str, str] |
     identity = source + g.dump() + repr(sorted(plan.buffers.items())) + repr(sorted(plan.inplace.items()))
     key = hashlib.sha256((identity + policy).encode()).hexdigest()
     legacy_key = hashlib.sha256(identity.encode()).hexdigest()[:24] if policy else None
-    if key in _cache:
-        return _cache[key]
+    # the dump leaves out axis sizes, so two graphs that differ only in an input's width (which the source need not mention) share
+    # the key; the in-process cache tells them apart, while ``key`` (the tuning table's) stays as it was
+    memo = key + repr(sorted(g.sizes.items()))
+    if memo in _cache:
+        return _cache[memo]
     cache_dir = Path(os.environ.get("FT_FUSION_CACHE", tempfile.gettempdir())) / "ft_fusion"
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / f"graph_{digest}.py"
@@ -1385,7 +1388,7 @@ def compile_graph(g: Graph, split_stats: bool = False, inplace: dict[str, str] |
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     built = [_Built(getattr(module, f"fused_k{k.index}"), *meta) for k, meta in zip(plan.kernels, metas)]
-    compiled = _cache[key] = CompiledGraph(plan, source, built, key[:24], legacy_key)
+    compiled = _cache[memo] = CompiledGraph(plan, source, built, key[:24], legacy_key)
     compiled.source_graph, compiled.options, compiled.split_k = source_graph, options, split_k
     return compiled
 

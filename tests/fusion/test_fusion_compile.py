@@ -66,3 +66,17 @@ def test_a_row_kernel_writes_a_value_without_its_grid_axis_once():
     header = next((ln for ln in reversed(lines[:at]) if ln.startswith("    if (pid >= ")), None)
     span = [int(x) for x in re.findall(r"pid [<>]=? (\d+)", header)] if header else []
     assert "g_s == 0" in lines[at] or (len(span) == 2 and span[1] - span[0] == 1), row
+
+
+def test_graphs_differing_only_in_an_input_width_compile_apart():
+    """The source and the dump leave out a sliced input's full width; the in-process cache must still tell the graphs apart."""
+    def build(width):
+        g = Graph({"j": width, "r": 256})
+        D = g.input("D", ("m", "j"), "f16")
+        g.output("y", g.cast(g.silu(g.slice(D, "j", 0, 256, "r")), "f16"))
+        return compile_graph(g)
+
+    narrow, wide = build(256), build(272)
+    assert narrow is not wide
+    assert narrow._buffer_meta["D"][0] == 256 and wide._buffer_meta["D"][0] == 272
+    assert narrow.key == wide.key, "the tuning table's key is unchanged"

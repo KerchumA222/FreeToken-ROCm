@@ -155,6 +155,55 @@ def gate_mix_kernel(hidden: int, hc: int, dtype: torch.dtype) -> CompiledGraph |
         return None
 
 
+@functools.cache
+def quantized_glue_kernels(hidden: int, hc: int, lowrank: int, n_down: int, eps: float, dtype: torch.dtype,
+                           norm_dtype: torch.dtype, combine: bool, tail: int = 0,
+                           tail_weight_dtype: str = "f32") -> tuple[CompiledGraph, CompiledGraph, CompiledGraph] | None:
+    """The boundary around two packed GEMVs that ggml's vector kernel runs, as three generated kernels that also write the q8_1
+    blocks each GEMV reads: ``pre`` (the MoE tail sum, the combine and the norm: ``R_out``, ``rn``, ``rnq``), ``mid`` (the SiLU
+    of the down GEMV's first ``lowrank`` columns: ``laq``) and ``post`` (the gate mix: ``x`` and ``xq``, the next block's GEMV
+    input). The library path runs the same rounding points as up to nine launches: tail sum and gate, combine + norm, quantize, SiLU,
+    quantize, gate mix, and the next block's quantize. Packed weights in DRAM are read faster by ggml's vector kernel than by the
+    generated GEMVs of :func:`boundary_kernels` on the RX 6800, so this keeps the GEMVs in ggml and only fuses the glue."""
+    from .compile import Unsupported
+
+    dt = _DT[dtype]
+    try:
+        g = Graph({"s": hc, "h": hidden})
+        R = g.input("R", ("m", "s", "h"), dt)
+        if combine and tail:
+            g.sizes["k"] = tail
+            routes = g.input("routes", ("m", "k", "h"), dt)
+            weights = g.input("weights", ("m", "k"), tail_weight_dtype)
+            routed = g.cast(g.reduce(g.mul(routes, weights), "k", "sum"), dt)
+            y = g.cast(g.add(routed, g.mul(g.input("gate", ("m",), "f32"), g.input("shared", ("m", "h"), dt))), dt)
+        elif combine:
+            y = g.input("y", ("m", "h"), dt)
+        if combine:
+            s_prev = g.input("s_prev", ("m", "s"), dt)
+            inj = g.mul(2.0, g.sigmoid(g.div(s_prev, float(hc))))
+            R = g.output("R_out", g.cast(g.add(R, g.mul(y, inj)), dt))
+        w_norm = g.input("w_norm", ("s", "h"), _DT.get(norm_dtype, "f32"))
+        t = g.mul(R, g.rsqrt(g.add(g.reduce(g.mul(R, R), "h", "mean"), eps)))
+        rn = g.output("rn", g.cast(g.add(t, g.mul(t, w_norm)), dt))
+        g.output_q8("rnq", rn)
+        pre = compile_graph(g)
+
+        g = Graph({"r": lowrank})  # reads the down GEMV's first ``lowrank`` columns (a row-strided view): one graph for every width
+        D = g.input("D", ("m", "r"), dt)
+        g.output_q8("laq", g.cast(g.silu(g.div(D, float(hc))), dt))
+        mid = compile_graph(g)
+
+        g = Graph({"s": hc, "h": hidden})
+        G, rn = g.input("G", ("m", "s", "h"), dt), g.input("rn", ("m", "s", "h"), dt)
+        x = g.output("x", g.cast(g.reduce(g.mul(g.sigmoid(G), rn), "s", "mean"), dt))
+        g.output_q8("xq", x)
+        post = compile_graph(g)
+    except Unsupported:
+        return None
+    return pre, mid, post
+
+
 def pick_glue(kernel: CompiledGraph | None, rows: int, device_index: int | None = None):
     """``(kernel, tiles)`` where the tuner measured ``kernel`` faster than the hand path near ``rows`` on this GPU, else ``None``:
     nothing runs at a batch size nobody timed."""
@@ -163,4 +212,5 @@ def pick_glue(kernel: CompiledGraph | None, rows: int, device_index: int | None 
     return None if kernel is None else tune.select((kernel,), rows, 0, None, device_index)
 
 
-__all__ = ["boundary_kernels", "build_boundary_graph", "combine_norm_kernel", "default_configs", "gate_mix_kernel", "pick", "pick_glue"]
+__all__ = ["boundary_kernels", "build_boundary_graph", "combine_norm_kernel", "default_configs", "gate_mix_kernel", "pick", "pick_glue",
+           "quantized_glue_kernels"]

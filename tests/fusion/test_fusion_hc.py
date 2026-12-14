@@ -216,3 +216,46 @@ def test_moe_tail_boundary_matches_the_hand_kernels_within_rounding(rows):
         assert verify.operand_steps(got["R_out"], want["R_out"], feed["R"], y.repeat(1, HC) * 2) < 1.5
         torch.testing.assert_close(got["x"].float(), want["x"].float(), rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(got["s_out"].float(), want["s_out"].float(), rtol=1e-2, atol=1e-2)
+
+
+@cuda
+@pytest.mark.parametrize("rows", [1, 3, 4])
+@pytest.mark.parametrize("combine,tail", [(False, 0), (True, 0), (True, 8)])
+def test_quantized_glue_matches_the_library(rows, combine, tail):
+    """The three glue kernels around ggml's two GEMVs (Qwen4 geometry) against the library kernels and quantize_q8_1."""
+    from freetoken.fusion.hc import quantized_glue_kernels
+    from freetoken.kernel import ggml
+    from freetoken.kernel.triton.hc import grouped_gemma_rmsnorm, hc_combine_norm, hc_gate_mix, hc_silu
+    from freetoken.models.qwen4_exp.hc import MoeTail
+
+    H, lowrank, n_down, dt = 2048, 256, 272, torch.float16
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    rnd = lambda *shape: torch.randn(*shape, device="cuda", dtype=dt, generator=gen)  # noqa: E731
+    pre, mid, post = quantized_glue_kernels(H, HC, lowrank, n_down, EPS, dt, dt, combine, tail, "f32")
+    w, R, D = rnd(HC * H) * 0.1, rnd(rows, HC * H), rnd(rows, n_down)
+    feed = {"R": R, "w_norm": w}
+    if combine:
+        s_prev = D[:, lowrank:lowrank + HC]  # row-strided, as the down GEMV leaves it
+        if tail:
+            routes, shared = rnd(rows, tail, H), rnd(rows, H)
+            weights = torch.softmax(torch.randn(rows, tail, device="cuda", generator=gen), -1)
+            gate = torch.sigmoid(torch.randn(rows, device="cuda", generator=gen))
+            feed |= {"routes": routes.view(rows, -1), "weights": weights, "shared": shared, "gate": gate, "s_prev": s_prev}
+            y = MoeTail(routes, weights, shared, gate).materialize()
+        else:
+            y = rnd(rows, H)
+            feed |= {"y": y, "s_prev": s_prev}
+        R_ref, rn_ref = hc_combine_norm(R, y, s_prev, w, EPS, HC)
+    else:
+        rn_ref = grouped_gemma_rmsnorm(R, w, EPS, HC)
+    out = pre(feed, [KernelConfig(num_warps=4)])
+    if combine:
+        torch.testing.assert_close(out["R_out"], R_ref, atol=1e-3, rtol=0)
+    torch.testing.assert_close(out["rn"], rn_ref, atol=1e-3, rtol=0)
+    assert (out["rnq"] != ggml.quantize_q8_1(out["rn"])).float().mean() < 1e-3
+    laq = mid({"D": D[:, :lowrank]}, [KernelConfig(block_k=32, num_warps=1)])["laq"]
+    assert torch.equal(laq, ggml.quantize_q8_1(hc_silu(D[:, :lowrank], HC)))
+    G = rnd(rows, HC * H)
+    got = post({"G": G, "rn": out["rn"]}, [KernelConfig(block_k=32, num_warps=2)])
+    torch.testing.assert_close(got["x"], hc_gate_mix(out["rn"], G, HC), atol=1e-4, rtol=0)
+    assert torch.equal(got["xq"], ggml.quantize_q8_1(got["x"]))
