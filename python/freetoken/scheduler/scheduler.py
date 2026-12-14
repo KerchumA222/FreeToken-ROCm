@@ -204,6 +204,42 @@ class Scheduler(SchedulerIOMixin):
 
         # Initialize the I/O mixin
         super().__init__(config, self.engine.tp_cpu_group)
+        # internal one-token requests that save durable prefixes; their replies never reach the frontend
+        self._internal_uids: Set[int] = set()
+        self._next_internal_uid = _INTERNAL_UID_BASE
+        if self.cache_manager.durable_prefixes is not None:
+            send = self.send_result
+
+            def send_result(reply, _send=send):
+                if self._internal_uids:
+                    reply = [m for m in reply if getattr(m, "uid", None) not in self._internal_uids]
+                _send(reply)
+
+            self.send_result = send_result
+
+    def _durable(self):
+        return getattr(getattr(self, "cache_manager", None), "durable_prefixes", None)
+
+    def _submit_durable_prefix(self) -> None:
+        """At idle, start the next internal request that saves a durable prefix to disk."""
+        durable = self._durable()
+        if durable is None or not durable.pending or self.prefill_manager.runnable or self.decode_manager.runnable:
+            return
+        ids = durable.take_pending()
+        if ids is None:
+            return
+        uid = self._next_internal_uid
+        self._next_internal_uid += 1
+        self._internal_uids.add(uid)
+        from freetoken.core import SamplingParams
+
+        self.prefill_manager.add_one_req(
+            UserMsg(uid=uid, input_ids=ids, sampling_params=SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True))
+        )
+
+    def _durable_pending(self) -> bool:
+        durable = self._durable()
+        return durable is not None and bool(durable.pending)
 
     def _moe_stats_line(self) -> str | None:
         # on the engine stream, so the read and the zeroing fall between decode replays
@@ -284,6 +320,7 @@ class Scheduler(SchedulerIOMixin):
             or self.decode_manager.runnable
             or self._pending_rebuild is not None  # a queued rebuild to drain toward + execute
             or self._pending_flush is not None  # a deferred flush to run at idle or time out
+            or self._durable_pending()  # a durable prefix to save at idle
         )
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
@@ -296,6 +333,8 @@ class Scheduler(SchedulerIOMixin):
         ):
             self._execute_pending_rebuild()
         self._check_pending_flush()
+        if last_data is None and self._pending_rebuild is None and self._pending_flush is None:
+            self._submit_durable_prefix()
 
         # Order this iteration's host->device token_pool copies (issued on ``self.stream``
         # during scheduling) after the previous batch's sampled-token writes (issued on the
@@ -354,6 +393,7 @@ class Scheduler(SchedulerIOMixin):
             or self.decode_manager.runnable
             or self._pending_rebuild is not None  # a queued rebuild to execute at idle
             or self._pending_flush is not None  # a deferred flush to run at idle or time out
+            or self._durable_pending()  # a durable prefix to save at idle
         )
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
@@ -366,6 +406,8 @@ class Scheduler(SchedulerIOMixin):
         ):
             self._execute_pending_rebuild()
         self._check_pending_flush()
+        if self._pending_rebuild is None and self._pending_flush is None:
+            self._submit_durable_prefix()
 
         if _LOOP_TIMING:
             t_msgs = time.perf_counter()
@@ -1565,6 +1607,10 @@ def spec_depth_cap(batch_size: int, caps: str, default: int) -> int:
     if not values or batch_size < 1:
         return default
     return values[min(batch_size, len(values)) - 1]
+
+
+# far above any frontend uid, so internal requests never collide with client ones
+_INTERNAL_UID_BASE = 1 << 60
 
 
 def _loop_passes(req) -> int:

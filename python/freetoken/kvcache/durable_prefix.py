@@ -1,4 +1,12 @@
-"""Opt-in disk storage for explicitly registered text-only QSA prefixes."""
+"""Opt-in disk storage for text-only QSA prefixes: registered ones (``seeds.json``) and, under
+``FT_DURABLE_PREFIX_LEARN``, ones learned from traffic (``learned.json``).
+
+Learning: a long prompt that matches no prefix is kept for comparison. When a later prompt from a different
+conversation shares at least ``FT_DURABLE_PREFIX_LEARN_MIN`` leading tokens with it (a harness's system prompt and
+tools), that page-aligned prefix is registered and saved by an internal one-token request once the server is idle.
+A registered prefix whose file is missing (a new fingerprint, an eviction) is saved the same way on its next match.
+The disk quota evicts the least recently used snapshots; learned prefixes never expire by age unless
+``FT_DURABLE_PREFIX_LEARN_TTL_DAYS`` is set."""
 
 from __future__ import annotations
 
@@ -11,6 +19,8 @@ from pathlib import Path
 import re
 import struct
 import tempfile
+import time
+from collections import deque
 
 import torch
 from safetensors import SafetensorError, safe_open
@@ -82,12 +92,25 @@ def open_durable_prefixes(engine, cache, config):
                               cache.radix_lookahead)).encode()).hexdigest()
     plan = getattr(getattr(config.model_config, "qwen4_args", None), "loop", None)
     virtual = tuple(range(plan.base, plan.base + plan.num_virtual)) if plan is not None else ()
+    learn = os.getenv("FT_DURABLE_PREFIX_LEARN", "0") != "0"
     return DurablePrefixes(root, key, cache, engine.kv_cache, int(os.getenv("FT_DURABLE_PREFIX_MAX_BYTES", str(4 << 30))),
-                           virtual_ids=virtual)
+                           virtual_ids=virtual,
+                           learn_min=int(os.getenv("FT_DURABLE_PREFIX_LEARN_MIN", "8192")) if learn else 0,
+                           learn_max=int(os.getenv("FT_DURABLE_PREFIX_LEARN_MAX", "16")),
+                           learn_ttl_days=float(os.getenv("FT_DURABLE_PREFIX_LEARN_TTL_DAYS", "0")))
+
+
+# A longer prompt holding all but this many tokens of a remembered one continues its conversation (the chat template
+# re-renders the previous turn's last few tokens), so it teaches nothing about a harness prefix. Two first turns of
+# one harness are the same length or close to it and part at the working directory or the user's message.
+SAME_CONVERSATION_SLACK = 16
+RECENT_MISSES = 8
+TOUCH_INTERVAL = 60.0
 
 
 class DurablePrefixes:
-    def __init__(self, root, fingerprint, cache, kv_pool, max_bytes, virtual_ids=()):
+    def __init__(self, root, fingerprint, cache, kv_pool, max_bytes, virtual_ids=(), learn_min=0, learn_max=16,
+                 learn_ttl_days=0.0, same_conversation_slack=SAME_CONVERSATION_SLACK):
         self.root = Path(root)
         # a looped model's cache-only layer ids (LoopPlan); seeds are one-pass requests and never write them
         self.virtual_ids = tuple(virtual_ids)
@@ -96,19 +119,183 @@ class DurablePrefixes:
         self.max_bytes = max_bytes
         if max_bytes <= 0:
             raise ValueError("FT_DURABLE_PREFIX_MAX_BYTES must be positive")
-        declarations = json.loads((self.root / "seeds.json").read_text())
-        self.seeds = {}
+        self.learn_min, self.learn_max, self.learn_ttl = learn_min, learn_max, learn_ttl_days * 86400
+        self.slack = same_conversation_slack
+        if learn_min and learn_min < cache.page_size + 1:
+            raise ValueError("FT_DURABLE_PREFIX_LEARN_MIN must exceed one page")
+        self.learned_path = self.root / "learned.json"
+        self.seeds, self.namespaces = {}, {}
+        self.lengths = []
+        seeds_path = self.root / "seeds.json"
+        declarations = json.loads(seeds_path.read_text()) if seeds_path.exists() or not learn_min else []
         for entry in declarations:
-            tokens, digest = entry["tokens"], entry["sha256"]
-            if (type(tokens) is not int or tokens < cache.page_size + 1 or (tokens - 1) % cache.page_size
-                    or not re.fullmatch(r"[a-f0-9]{64}", digest)):
-                raise ValueError("invalid durable prefix registration")
-            self.seeds.setdefault(tokens, set()).add(digest)
-        self.lengths = sorted(self.seeds, reverse=True)
-        hashes = sorted(set().union(*self.seeds.values()))
-        self.namespaces = {digest: -(i + 1) for i, digest in enumerate(hashes)}
-        self.directory.mkdir(mode=0o700, exist_ok=True)
+            self._check(entry)
+        self.learned = {}
+        if learn_min:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with self._writer_lock():
+                self.learned = self._prune_learned(self._read_learned())
+                self._write_learned()
+        for entry in [*declarations, *self.learned.values()]:
+            self._register(entry["tokens"], entry["sha256"])
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.failed = set()
+        self.recent = deque(maxlen=RECENT_MISSES)  # long prompts that matched nothing, CPU id tensors
+        self.pending = deque()  # (digest, ids) prefixes to save by an internal request
+        self.queued = set()  # digests queued this run, so a failing or evicted save is not retried in a loop
+        self.touched = {}
+
+    def _check(self, entry):
+        tokens, digest = entry["tokens"], entry["sha256"]
+        if (type(tokens) is not int or tokens < self.cache.page_size + 1 or (tokens - 1) % self.cache.page_size
+                or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            raise ValueError("invalid durable prefix registration")
+
+    def _register(self, tokens, digest):
+        if tokens not in self.seeds:
+            self.seeds[tokens] = set()
+            self.lengths = sorted(self.seeds, reverse=True)
+        self.seeds[tokens].add(digest)
+        # appended, never renumbered: live radix branches keep their namespace
+        self.namespaces.setdefault(digest, -(len(self.namespaces) + 1))
+
+    def _writer_lock(self):
+        return _Lock(self.root / ".writer.lock")
+
+    def _read_learned(self):
+        try:
+            entries = json.loads(self.learned_path.read_text())
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            logger.warning("Ignoring unreadable %s: %s", self.learned_path, exc)
+            return {}
+        learned = {}
+        for entry in entries:
+            try:
+                self._check(entry)
+            except (KeyError, TypeError, ValueError):
+                continue
+            learned[entry["sha256"]] = entry
+        return learned
+
+    def _write_learned(self):
+        with tempfile.NamedTemporaryFile("w", dir=self.root, delete=False) as tmp:
+            json.dump(sorted(self.learned.values(), key=lambda e: e["created"]), tmp, indent=1)
+            tmp.write("\n")
+        os.replace(tmp.name, self.learned_path)
+
+    def _last_used(self, entry):
+        """When a learned prefix was created or last restored (its snapshots' mtimes, any fingerprint)."""
+        files = self.root.glob(f"*/{entry['sha256']}.safetensors")
+        return max([entry.get("created", 0), *(f.stat().st_mtime for f in files)])
+
+    def _prune_learned(self, learned):
+        """Under FT_DURABLE_PREFIX_LEARN_TTL_DAYS (default 0: never), drop learned prefixes unused for that long, with
+        their snapshots. Without it, learned prefixes leave only by the count cap (least recently used first) or as
+        snapshot files through the disk quota's LRU eviction."""
+        if self.learn_ttl <= 0:
+            return learned
+        now = time.time()
+        kept = {}
+        for digest, entry in learned.items():
+            files = list(self.root.glob(f"*/{digest}.safetensors"))
+            if now - self._last_used(entry) <= self.learn_ttl:
+                kept[digest] = entry
+                continue
+            for f in files:
+                f.unlink(missing_ok=True)
+            logger.info("Dropped learned durable prefix %s (%d tokens): unused", digest[:12], entry["tokens"])
+        return kept
+
+    def _touch(self, path):
+        now = time.monotonic()
+        if now - self.touched.get(path, -TOUCH_INTERVAL) < TOUCH_INTERVAL:
+            return
+        self.touched[path] = now
+        try:
+            os.utime(path)
+        except OSError:
+            pass
+
+    def _queue(self, digest, ids):
+        if digest in self.queued:
+            return
+        self.queued.add(digest)
+        self.pending.append((digest, ids.clone()))
+
+    def take_pending(self):
+        """The next prefix to save, as input ids for a one-token request, or None."""
+        while self.pending:
+            digest, ids = self.pending.popleft()
+            path = self.directory / (digest + ".safetensors")
+            if not path.exists() and path not in self.failed and digest in self.namespaces:
+                logger.info("Saving durable prefix with %d tokens in the background", len(ids) - 1)
+                return ids
+        return None
+
+    def _observe(self, ids):
+        """Remember a long prompt that matched no prefix; learn the prefix it shares with another conversation."""
+        n = len(ids)
+        if not self.learn_min or n < self.learn_min:
+            return
+        for i, old in enumerate(self.recent):
+            m = min(len(old), n)
+            diff = (old[:m] != ids[:m]).nonzero()
+            common = m if diff.numel() == 0 else int(diff[0])
+            if common == n or (n > len(old) and common >= len(old) - self.slack):
+                del self.recent[i]  # the same conversation, later (or retried): keep the newest
+                break
+            if common < self.learn_min:
+                continue
+            tokens = (common - 1) // self.cache.page_size * self.cache.page_size + 1
+            if tokens < self.learn_min:
+                continue
+            self._learn(ids[:tokens])
+            break
+        self.recent.append(ids.clone())
+
+    def _learn(self, prefix):
+        tokens, digest = len(prefix), token_digest(prefix.tolist())
+        if digest in self.seeds.get(tokens, ()):
+            return
+        try:
+            with self._writer_lock():
+                learned = self._read_learned()  # another server may share the directory
+                learned[digest] = dict(tokens=tokens, sha256=digest, created=time.time())
+                if len(learned) > self.learn_max:
+                    others = [e for e in learned.values() if e["sha256"] != digest]  # never the new one
+                    for old in sorted(others, key=self._last_used)[:len(learned) - self.learn_max]:
+                        del learned[old["sha256"]]
+                self.learned = learned
+                self._write_learned()
+        except OSError as exc:
+            logger.warning("Could not record learned durable prefix: %s", exc)
+            return
+        self._register(tokens, digest)
+        logger.info("Learned durable prefix %s with %d tokens", digest[:12], tokens - 1)
+        self._queue(digest, prefix)
+
+    def _evict(self, needed, keep):
+        """Delete least recently used snapshots (every fingerprint) until ``needed`` more bytes fit; returns bytes used."""
+        files = []
+        for f in self.root.glob("*/*.safetensors"):
+            try:
+                st = f.stat()
+            except FileNotFoundError:
+                continue
+            files.append((st.st_mtime, st.st_size, f))
+        used = sum(size for _, size, _ in files)
+        # registrations stay: an evicted prefix is saved again on its next match (learned ones leave by the count cap, or a TTL if one is set)
+        for _, size, f in sorted(files, key=lambda x: x[0]):
+            if used + needed <= self.max_bytes:
+                break
+            if f == keep:
+                continue
+            f.unlink(missing_ok=True)
+            used -= size
+            logger.info("Evicted durable prefix %s (%s, %.0f MiB)", f.stem[:12], f.parent.name[:12], size / 2**20)
+        return used
 
     def _page_buffers(self):
         # Resolve on use because rebuild replaces storage in place.
@@ -156,15 +343,16 @@ class DurablePrefixes:
         size += sum(t.nbytes // t.shape[1] for t in state.values()) + 65536
         temp_path = None
         try:
-            with (self.root / ".writer.lock").open("ab") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with self._writer_lock():
                 if path.exists():
                     return True
-                used = sum(p.stat().st_size for p in self.root.glob("*/*.safetensors"))
+                used = self._evict(size, keep=path)
                 if used + size > self.max_bytes:
                     logger.warning("Durable prefix disk quota reached")
                     return False
-                payload = {"page." + name: t.index_select(1, pages).cpu().contiguous() for name, t in page.items()}
+                if getattr(self.kv_pool, "tier", None) is not None and torch.cuda.is_available():
+                    torch.cuda.synchronize()  # the host-RAM K/V tier's write-through copies must land before the host pages are read
+                payload = {"page." + name: t.index_select(1, pages.to(t.device)).cpu().contiguous() for name, t in page.items()}
                 payload.update({"state." + name: t[:, slot].cpu().contiguous() for name, t in state.items()})
                 self._clear_virtual(payload)
                 with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as tmp:
@@ -226,6 +414,7 @@ class DurablePrefixes:
                 if tokens == len(ids) and req.output_len == 1:
                     req.durable_seed, req.durable_namespace = True, namespace
                     return self.cache.prefix_cache.match_prefix(ids[:0])
+                self._queue(path.stem, ids[:tokens])  # registered but not saved under this fingerprint yet
                 continue
             keys = self.cache._keys(ids, limit, namespace=namespace)
             hit = self.cache.match_hybrid(keys)
@@ -238,8 +427,11 @@ class DurablePrefixes:
                     self.failed.add(path)
                     continue
                 hit = self.cache.match_hybrid(keys)
+            self._touch(path)
             req.durable_namespace = namespace
             return hit
+        if self.learn_min and req.output_len != 1:  # not a primer
+            self._observe(ids)
         return None
 
     def _restore_file(self, path, keys):
@@ -272,7 +464,10 @@ class DurablePrefixes:
             try:
                 pages = slots.long() // cache.page_size
                 for name, target in page.items():
-                    target.index_copy_(1, pages, payload["page." + name].to(target.device))
+                    target.index_copy_(1, pages.to(target.device), payload["page." + name].to(target.device))
+                tier = getattr(self.kv_pool, "tier", None)
+                if tier is not None:
+                    tier.invalidate_pages(pages)  # host K/V rewritten outside the GPU cache: drop stale cached copies
                 for name, target in state.items():
                     target[:, slot].copy_(payload["state." + name])
                 if cache.device.type == "cuda":
@@ -287,3 +482,18 @@ class DurablePrefixes:
                 cache.linear_state_pool.free(slot)
         logger.info("Restored durable prefix with %d tokens", len(keys))
         return True
+
+
+class _Lock:
+    """The writer lock every server sharing the directory takes before changing it."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        self.file = self.path.open("ab")
+        fcntl.flock(self.file, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        self.file.close()
