@@ -167,6 +167,7 @@ class Qwen4ExpAttention(BaseOP):
         self.q_norm = GemmaPlusOneRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaPlusOneRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.indexer = Qwen4ExpIndexer(config, layer_id, prefix=f"{prefix}.indexer")
+        self._rope_table = _prebuild_rope_table(config, self.indexer.head_dim)
         self._aux_stream = aux_stream() if torch.cuda.is_available() else None
         self._aux_events = (torch.cuda.Event(), torch.cuda.Event()) if torch.cuda.is_available() else (None, None)
 
@@ -188,6 +189,30 @@ class Qwen4ExpAttention(BaseOP):
         o = backend.qsa_attend(q, indices, layer_id, batch)
         gated = o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
         return self.o_proj.forward(gated)
+
+
+def _prebuild_rope_table(config: ModelConfig, index_head_dim: int) -> torch.Tensor | None:
+    """Build the backend's cached cos/sin table (``QSAAttentionBackend._index_rope_cache``, the same
+    ``rope_cos_sin_table`` key) while the model is built.
+
+    The backend is created after ``--moe-cache-auto`` sizes the expert cache. If the backend built the table
+    lazily, its first forward (graph capture) would allocate it, e.g. 256 MiB at 1M positions, from the
+    activation headroom the budget had left. The FT_PREFILL_FIT probe would then pick smaller prefill chunks.
+    Returns None without a rope device (a model built off the engine)."""
+    from freetoken.layers.rotary import rope_cos_sin_table, rope_device
+
+    device = rope_device()
+    if device is None:
+        return None
+    rotary = config.rotary_config
+    with torch.device(device):
+        return rope_cos_sin_table(
+            index_head_dim,
+            rotary.rotary_dim,
+            rotary.max_position,
+            rotary.base,
+            tuple(rotary.scaling.items()) if rotary.scaling else None,
+        )
 
 
 class TorchDenseQSAReference:

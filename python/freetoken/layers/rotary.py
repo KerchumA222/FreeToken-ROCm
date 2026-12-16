@@ -313,6 +313,11 @@ def set_rope_device(device: torch.device):
     _ROPE_DEVICE = device
 
 
+def rope_device() -> torch.device | None:
+    """The device ``set_rope_device`` set, None before the engine sets one."""
+    return _ROPE_DEVICE
+
+
 @functools.cache
 def get_rope(
     head_dim: int,
