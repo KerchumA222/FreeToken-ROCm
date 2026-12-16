@@ -23,7 +23,7 @@ from typing import Any
 from . import request_ring
 from freetoken.core import SamplingParams
 from freetoken.message import TokenizeMsg
-from freetoken.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
+from freetoken.mm.media import collect_image_refs, fetch_image_bytes, image_ref, image_reject_reason
 from freetoken.tokenizer.effort import resolve_thinking_mode
 from freetoken.tokenizer.inline_system import InlineSystemError
 from freetoken.tokenizer.renderers import ChatRenderError, join_text_parts
@@ -325,12 +325,13 @@ def _content_parts(parts: list[Any]) -> list[dict[str, Any]]:
             out.append({"type": "text", "text": part.get("text") or ""})
         elif ptype in ("image_url", "input_image"):
             url = part.get("image_url")
+            detail = part.get("detail")
             if isinstance(url, dict):
-                url = url.get("url")
+                url, detail = url.get("url"), url.get("detail", detail)
             url = url or part.get("url")
             if not url:
                 raise ValueError("image content part carries no url")
-            out.append({"type": "image", "freetoken_ref": {"kind": "url", "data": url}})
+            out.append({"type": "image", "freetoken_ref": image_ref("url", url, detail)})
         elif ptype == "image" and isinstance(part.get("freetoken_ref"), dict):
             out.append(part)
         else:

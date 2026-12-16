@@ -5,6 +5,7 @@ Raises plain ValueError on bad input; the server layer maps it to its wire error
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +13,37 @@ if TYPE_CHECKING:
     from freetoken.server.args import ServerArgs
 
 _MAX_IMAGE_BYTES = 32 << 20
+# OpenAI's detail="low": the model sees the image within a 512x512 box (aspect kept); "high" and "auto" keep the server's own cap
+_LOW_DETAIL_EDGE = 512
+_DETAILS = ("low", "high", "auto")
+
+
+def image_ref(kind: str, data: str, detail: Any = None) -> dict[str, Any]:
+    """A freetoken_ref for an image part; an unknown detail is a client error, "auto"/None leave the image alone."""
+    if detail is not None and detail not in _DETAILS:
+        raise ValueError(f"image detail must be one of {list(_DETAILS)}, got {detail!r}")
+    ref: dict[str, Any] = {"kind": kind, "data": data}
+    if detail == "low":
+        ref["detail"] = "low"
+    return ref
+
+
+def shrink_to_low_detail(raw: bytes) -> bytes:
+    """The image re-encoded as PNG within a _LOW_DETAIL_EDGE box; one already inside it is returned untouched."""
+    import io
+
+    from PIL import Image, ImageOps
+
+    with Image.open(io.BytesIO(raw)) as img:
+        if max(img.size) <= _LOW_DETAIL_EDGE:
+            return raw
+        img = ImageOps.exif_transpose(img)  # the box applies to the image as shown, not as stored
+        img.thumbnail((_LOW_DETAIL_EDGE, _LOW_DETAIL_EDGE), Image.Resampling.BICUBIC)
+        if img.mode not in ("RGB", "RGBA", "L", "LA"):
+            img = img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info else "RGB")
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+        return out.getvalue()
 
 
 def collect_image_refs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -107,9 +139,11 @@ async def fetch_image_bytes(refs: list[dict[str, Any]], config: ServerArgs) -> l
                 raise ValueError(
                     "unsupported image source (expect http(s)/file url or base64)"
                 )
+            if ref.get("detail") == "low":
+                out[-1] = await asyncio.to_thread(shrink_to_low_detail, out[-1])
         except Exception as exc:  # noqa: BLE001 -- input-driven, client-classifiable
             raise ValueError(f"could not load image: {exc}") from exc
     return out
 
 
-__all__ = ["collect_image_refs", "fetch_image_bytes", "image_reject_reason"]
+__all__ = ["collect_image_refs", "fetch_image_bytes", "image_ref", "image_reject_reason", "shrink_to_low_detail"]

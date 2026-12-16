@@ -57,6 +57,8 @@ from openai.types.responses.response_usage import (
 )
 from pydantic import BaseModel, ConfigDict
 
+from freetoken.mm.media import image_ref
+
 from .generation import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     KEEPALIVE,
@@ -363,12 +365,13 @@ def _input_content(content: Any) -> str | list[dict[str, Any]]:
     for part in content:
         if isinstance(part, dict) and part.get("type") == "input_image":
             url = part.get("image_url") or part.get("url")
+            detail = part.get("detail")
             if isinstance(url, dict):
-                url = url.get("url")
+                url, detail = url.get("url"), url.get("detail", detail)
             if not url:
                 # an input_image without a url (e.g. a file_id) is not servable; fail rather than answer text-only
                 raise ValueError("input_image without image_url is not supported")
-            parts.append({"type": "image", "freetoken_ref": {"kind": "url", "data": url}})
+            parts.append({"type": "image", "freetoken_ref": image_ref("url", url, detail)})
             continue
         parts.append({"type": "text", "text": _input_text([part])})
     return _text_content(parts) if all(p["type"] == "text" for p in parts) else parts

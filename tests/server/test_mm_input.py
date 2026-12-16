@@ -191,3 +191,51 @@ def test_submit_generation_prepares_encoder_requests(monkeypatch, mode, parser):
     assert state.renderer_class.prepare_request(spec.messages, spec.chat_template_kwargs) == (spec.messages, spec.chat_template_kwargs)
     # Thinking is off in the prompt, so the answer is content, not reasoning
     assert generation._make_reasoning_parser(spec, state).parse_non_stream("5") == ("", "5")
+def _png(w, h):
+    import io
+
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", (w, h), (200, 30, 30)).save(out, format="PNG")
+    return out.getvalue()
+
+
+def _size(raw):
+    import io
+
+    from PIL import Image
+
+    return Image.open(io.BytesIO(raw)).size
+
+
+def test_detail_travels_on_the_ref_from_chat_and_responses_parts():
+    from freetoken.server.responses_api import _input_content
+
+    msgs = render_messages([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "u1", "detail": "low"}},
+        {"type": "image_url", "image_url": {"url": "u2", "detail": "high"}},
+        {"type": "image_url", "image_url": {"url": "u3", "detail": "auto"}},
+    ]}])
+    assert collect_image_refs(msgs) == [
+        {"kind": "url", "data": "u1", "detail": "low"}, {"kind": "url", "data": "u2"}, {"kind": "url", "data": "u3"},
+    ]
+    parts = _input_content([{"type": "input_image", "image_url": "u4", "detail": "low"}])
+    assert parts[0]["freetoken_ref"] == {"kind": "url", "data": "u4", "detail": "low"}
+
+
+def test_unknown_detail_is_a_client_error():
+    with pytest.raises(ValueError, match="detail"):
+        render_messages([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u", "detail": "max"}}]}])
+
+
+@pytest.mark.parametrize("size, want", [((2000, 1000), (512, 256)), ((300, 900), (171, 512)), ((400, 300), (400, 300))])
+def test_low_detail_fits_the_image_in_512_keeping_its_aspect(size, want):
+    raw = _png(*size)
+    uri = "data:image/png;base64," + base64.b64encode(raw).decode()
+    low, full = asyncio.run(fetch_image_bytes(
+        [{"kind": "url", "data": uri, "detail": "low"}, {"kind": "b64", "data": base64.b64encode(raw).decode()}], _config()))
+    assert _size(low) == want
+    assert full == raw
+    if size == want:
+        assert low == raw  # already small: the bytes pass through untouched
