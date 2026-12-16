@@ -103,6 +103,7 @@ def test_turboquant_sizing_includes_codes_metadata_and_fixed_rotation():
         num_index_layers=0,
         index_ratio=1,
         is_swa=False,
+        attn_type=None,
     )
     config = SimpleNamespace(
         tp_info=SimpleNamespace(size=1),

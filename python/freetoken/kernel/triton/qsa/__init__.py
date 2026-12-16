@@ -1,6 +1,7 @@
 """Triton kernels for Qwen3.8-Flash-Next QSA sparse attention."""
 
 from .attend import qsa_sparse_paged_attention
+from .attend_tiled import qsa_gemm_attention
 from .compress import qsa_store_rows
 from .expand import expand_qsa_block_indices
 from .plan import qsa_plan_index_writes
@@ -11,6 +12,7 @@ from .topk import qsa_select, qsa_select_scratch_width
 __all__ = [
     "FUSED_KV_FORMATS",
     "expand_qsa_block_indices",
+    "qsa_gemm_attention",
     "qsa_mqa_paged",
     "qsa_plan_index_writes",
     "qsa_prepare",

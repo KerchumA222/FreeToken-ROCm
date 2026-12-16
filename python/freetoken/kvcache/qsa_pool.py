@@ -27,8 +27,11 @@ from typing import Sequence
 
 import torch
 
+from freetoken.utils import div_even
+
 from .format import NONE, QSA_KV_FORMATS, KVFormat
 from .mha_pool import MHAKVCache
+from .qsa_tier import QSAKVTier, page_bytes, tier_mb
 
 # The pending ring is always 2-byte (compute dtype); the compressed slab is 2-byte or e4m3 (qsa_index_bytes).
 _INDEX_DTYPE_BYTES = 2
@@ -69,9 +72,12 @@ class QSAKVCache(MHAKVCache):
         ring_capacity: int | None = None,
         layer_ids: Sequence[int] | None = None,
         mrope: bool = False,
+        kv_cache_dtype: str = "model",
         kv_format: KVFormat = NONE,
         index_fp8: bool = False,
     ) -> None:
+        if kv_cache_dtype not in ("model", "auto", "turboquant_4bit_nc"):
+            raise ValueError(f"QSA KV cache supports the model dtype or turboquant_4bit_nc, got {kv_cache_dtype!r}")
         if index_ratio < 1 or page_size % index_ratio != 0:
             # slot // index_ratio only names one group when a group never straddles a page.
             raise ValueError(
@@ -107,16 +113,82 @@ class QSAKVCache(MHAKVCache):
             dtype=dtype,
             device=device,
             layer_ids=layer_ids,
+            kv_cache_dtype=kv_cache_dtype,
             kv_format=kv_format,
         )
         self._zero_kv_slabs()
         self._alloc_index_tiers(num_pages)
 
+    # ------------------------------------------------------------------ host tier (FT_QSA_KV_TIER_MB)
+    tier: QSAKVTier | None = None
+
+    def _allocate(self, num_pages: int) -> None:
+        mb = tier_mb()
+        if not mb:
+            self.tier = None
+            super()._allocate(num_pages)
+            return
+        # The K/V codes and their metadata live in pinned host RAM (same layout as the GPU pool); the GPU holds a cache
+        self._num_pages = num_pages
+        self._storage_shape = (num_pages * self._page_size, self._local_kv_heads, self._head_dim)
+        shape = (self._num_storage_layers, num_pages, self._page_size, self._local_kv_heads, self._head_dim // 2)
+        meta = shape[:-1]
+        self._kv_buffer = None
+        self._k_buffer = torch.zeros(shape, dtype=torch.uint8, pin_memory=True)
+        self._v_buffer = torch.zeros(shape, dtype=torch.uint8, pin_memory=True)
+        self._k_scale = torch.zeros(meta, dtype=torch.float16, pin_memory=True)
+        self._v_scale = torch.zeros(meta, dtype=torch.float16, pin_memory=True)
+        self._v_zero = torch.zeros(meta, dtype=torch.float16, pin_memory=True)
+        host = {"k": self._k_buffer, "v": self._v_buffer, "k_scale": self._k_scale, "v_scale": self._v_scale, "v_zero": self._v_zero}
+        slots = (mb << 20) // page_bytes(self._page_size, self._local_kv_heads, self._head_dim)
+        self.tier = QSAKVTier(host, slots, self._num_storage_layers, num_pages, self._device)
+
+    def k_cache(self, index: int) -> torch.Tensor:
+        return super().k_cache(index) if self.tier is None else self.tier.cache["k"]
+
+    def v_cache(self, index: int) -> torch.Tensor:
+        return super().v_cache(index) if self.tier is None else self.tier.cache["v"]
+
+    def k_norm_cache(self, index: int) -> torch.Tensor | None:
+        return super().k_norm_cache(index) if self.tier is None else self.tier.cache["k_scale"].view(-1, self._local_kv_heads)
+
+    def v_scale_cache(self, index: int) -> torch.Tensor | None:
+        return super().v_scale_cache(index) if self.tier is None else self.tier.cache["v_scale"].view(-1, self._local_kv_heads)
+
+    def v_zero_cache(self, index: int) -> torch.Tensor | None:
+        return super().v_zero_cache(index) if self.tier is None else self.tier.cache["v_zero"].view(-1, self._local_kv_heads)
+
+    def store_kv(self, k: torch.Tensor, v: torch.Tensor, out_loc: torch.Tensor, layer_id: int) -> None:
+        """With the tier, ``out_loc`` is in cache coordinates (QSAKVTier.prepare)."""
+        if self.tier is None:
+            super().store_kv(k, v, out_loc, layer_id)
+            return
+        from freetoken.kernel.triton.turboquant import store_turboquant_4bit_nc_cache
+
+        heads, dim = self._local_kv_heads, self._head_dim
+        if k.ndim == 2:
+            k, v = k.reshape(k.shape[0], heads, dim), v.reshape(v.shape[0], heads, dim)
+        c = self.tier.cache
+        store_turboquant_4bit_nc_cache(
+            k_cache=c["k"].view(-1, heads, dim // 2), v_cache=c["v"].view(-1, heads, dim // 2),
+            k_norms=c["k_scale"].view(-1, heads), v_scales=c["v_scale"].view(-1, heads), v_zeros=c["v_zero"].view(-1, heads),
+            indices=out_loc, k=k, v=v, rotation=self._rotation, centroids=self._centroids, midpoints=self._midpoints,
+        )
+
+    def dense_layer(self, layer_id: int) -> int:
+        return self._dense(layer_id)
+
     def _zero_kv_slabs(self) -> None:
         # Defense-in-depth: the attend kernels pos-mask every K/V load (the real fix for
         # torch.empty's recycled NaN/Inf bit patterns), but a zeroed slab keeps any future
         # unmasked read finite instead of model-poisoning. One memset per (re)allocation.
-        self._kv_buffer.zero_()
+        # TurboQuant has no fused slab: its code and metadata buffers are zeroed instead.
+        if self._kv_buffer is not None:
+            self._kv_buffer.zero_()
+            return
+        for buffer in (self._k_buffer, self._v_buffer, self._k_scale, self._v_scale, self._v_zero):
+            if buffer is not None:
+                buffer.zero_()
 
     def _alloc_index_tiers(self, num_pages: int) -> None:
         # ZERO-initialized: the score kernel reads whole rows of blocks unmasked and relies on
@@ -162,6 +234,7 @@ class QSAKVCache(MHAKVCache):
             self._kv_buffer = None
             self._k_buffer = None
             self._v_buffer = None
+            self._k_scale = self._v_scale = self._v_zero = None
             self._scale_buffer = None
             raise
 
@@ -171,6 +244,7 @@ class QSAKVCache(MHAKVCache):
         from freetoken.attention import AttnType
 
         num_req_slots = config.max_running_req + 1
+        num_spec = 0 if getattr(config, "speculative_algorithm", None) is None else int(config.speculative_num_draft_tokens)
         per_token = 0
         fixed = 0
         for spec in config.model_config.kv_cache_group_specs():
@@ -180,17 +254,30 @@ class QSAKVCache(MHAKVCache):
             if spec.attn_type is AttnType.QSA:
                 # One index-key row = all index layers at one position; a request slot holds a ring and one scratch slab row.
                 row = spec.index_head_dim * spec.num_index_layers
-                ring = cls.ring_capacity_for(spec.index_ratio, getattr(config, "decode_rows_per_req", 1) - 1)
+                # the ring holds the rows a verify may reject: the in-tree drafter's depth or freetoken.spec's rows
+                spec_rows = max(num_spec, getattr(config, "decode_rows_per_req", 1) - 1)
+                ring = cls.ring_capacity_for(spec.index_ratio, spec_rows)
                 fixed += num_req_slots * row * (ring * _INDEX_DTYPE_BYTES + qsa_index_bytes(config))
                 if config.model_config.model_is_mrope:
                     per_token += _ROPE_POS_BYTES
+        if getattr(config, "kv_cache_dtype", "model") == "turboquant_4bit_nc":
+            # One fixed Hadamard matrix, Gaussian codebook and centroid boundaries per pool (as MHAKVCache.kv_cost).
+            head_dim = next(s.head_dim for s in config.model_config.kv_cache_group_specs() if not s.is_swa)
+            fixed += (head_dim * head_dim + 16 + 15) * 4
+            if tier_mb():
+                # FT_QSA_KV_TIER_MB: the K/V pages live in host RAM; the GPU holds the index slab per page and a fixed cache
+                for spec in config.model_config.kv_cache_group_specs():
+                    if not spec.is_swa:
+                        heads = div_even(spec.num_kv_heads, config.tp_info.size, allow_replicate=True)
+                        per_token -= (spec.head_dim + 6) * heads * spec.num_layers
+                fixed += tier_mb() << 20
         return per_token * config.page_size, fixed, config.page_size, 0
 
     def unit_bytes(self) -> tuple[int, int]:
         # Only the shadow slab scales with pages, and only its non-scratch rows; the ring and
         # the scratch rows are the fixed term kv_cost reports separately.
         kv, swa = super().unit_bytes()
-        tokens = int(self._kv_buffer.shape[2]) * int(self._kv_buffer.shape[3])
+        tokens = self._num_pages * self._page_size
         slab = (
             self._num_index_layers
             * self._cmp_scratch_base

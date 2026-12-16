@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Callable, List
 
 import torch
 from freetoken.core import Batch, get_global_ctx
+from freetoken.env import ENV
 from freetoken.utils import init_logger
 
 from .base import AttentionSpec, BaseAttnBackend, BaseAttnMetadata
@@ -51,6 +52,8 @@ _CPU_PINNED = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
 # Block-score transient budget (vLLM's number): the fp32 [rows, n_blocks] logits tile is
 # 256 KB per row at a 1M-token context, so a long prefill must be scored in row chunks.
 _LOGITS_WORKSPACE_BYTES = 128 << 20
+# Shorter prefills (and verify rows) stay on the per-row kernel: the tile setup costs more than it saves.
+_GEMM_MIN_ROWS = 256
 
 
 def _uniform_rows(seqlens_q: list[int]) -> int:
@@ -103,6 +106,10 @@ class QSASparseMetadata(BaseAttnMetadata):
     q_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
     k_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
     q_index:          torch.Tensor | None = None  # [T, index_heads, index_head_dim], the current layer's normed+roped index queries
+    # FreeToken-ROCm, K/V the prepare kernel cannot store (TurboQuant, host tier): the current layer's normed+roped
+    # k and raw v, stored by qsa_attend once the selection is known
+    k_new:            torch.Tensor | None = None  # [T, num_kv, head_dim]
+    v_new:            torch.Tensor | None = None  # [T, num_kv, head_dim]
     # fmt: on
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
@@ -110,6 +117,8 @@ class QSASparseMetadata(BaseAttnMetadata):
 
 
 class QSASparseAttnBackend(BaseAttnBackend):
+    supports_verify_graph = True
+
     def __init__(self, config: ModelConfig) -> None:
         from freetoken.kvcache.qsa_pool import QSAKVCache
 
@@ -123,7 +132,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
             f"qsa_sparse backend needs a QSA pool, got {type(self.kvcache).__name__}"
         )
         self.device = self.kvcache.device
-        self.dtype = self.kvcache.dtype
+        self.dtype = self.kvcache._compute_dtype  # the pool's own dtype is uint8 under TurboQuant
+        self.turboquant = self.kvcache.kv_cache_dtype == "turboquant_4bit_nc"
         self.index_dtype = torch.uint8 if self.kvcache.index_fp8 else self.dtype
         self.index_head_dim = self.kvcache.index_head_dim
         self.ratio = self.kvcache.index_ratio
@@ -159,7 +169,11 @@ class QSASparseAttnBackend(BaseAttnBackend):
         from freetoken.kernel.triton.qsa import FUSED_KV_FORMATS
 
         self.kv_format = self.kvcache.kv_format.name
-        assert self.kv_format in FUSED_KV_FORMATS, f"qsa_prepare cannot store {self.kv_format} K/V"
+        # TurboQuant codes (and the host tier's cache slots, known only after the selection) are stored by qsa_attend;
+        # the prepare kernel then writes the layer's normed k and v rows into a scratch instead of the cache
+        self.fused_kv = not self.turboquant
+        assert not self.fused_kv or self.kv_format in FUSED_KV_FORMATS, f"qsa_prepare cannot store {self.kv_format} K/V"
+        self._row_ids: torch.Tensor | None = None
         self._block_topk_kernel = _resolve_block_topk()
         # decode staging (static buffers under CUDA graphs; eager decode snapshots per step)
         self._graph: dict[str, torch.Tensor] = {}
@@ -316,42 +330,77 @@ class QSASparseAttnBackend(BaseAttnBackend):
         md.q_index = self._scratch(
             "q_index", rows, self.index_heads, self.index_head_dim, dtype=self.index_dtype
         )
-        # NOTE: in one kernel a ring write can hit a row a straddling group still has to read once a request has more rows than this
-        store_ring = md.max_extend_len <= self.ring_capacity - self.ratio + 1
         ring = self.kvcache.pending_ring(slot)
-        q, gate = qsa_prepare(
-            attn.qkv,
-            attn.num_q_heads,
-            attn.num_kv_heads,
-            attn.q_norm_weight,
-            attn.k_norm_weight,
-            attn.eps,
-            index.q,
-            index.k,
-            index.q_norm_weight,
-            index.k_norm_weight,
-            index.eps,
-            md.positions,
-            self._index_rope_cache(),
-            md.q_rope_cache,
-            md.k_rope_cache,
-            batch.out_loc,
-            md.token_to_req,
-            md.cu_seqlens,
-            md.ring_slots,
-            md.cmp_rows,
-            md.ring_rows,
-            ring,
-            self.kvcache.cmp_k_cache(slot),
-            md.q_index,
-            self.ratio,
-            store_ring,
-            self.kv_format,
-            *self.fused_kv_caches(layer_id),
-        )
-        if not store_ring:
-            qsa_store_rows(ring, md.ring_rows, index.k)
+        if not self.fused_kv:
+            shape = (attn.num_kv_heads, self.head_dim)
+            md.k_new = self._scratch("k_new", rows, *shape, dtype=self.dtype)
+            md.v_new = self._scratch("v_new", rows, *shape, dtype=self.dtype)
+
+        def run(part: slice, token_to_req, cu_seqlens, ring_slots, store_ring: bool, out=None):
+            sub = lambda t: None if t is None else t[part]  # noqa: E731
+            if self.fused_kv:
+                kv, kv_format, out_loc = self.fused_kv_caches(layer_id), self.kv_format, batch.out_loc[part]
+            else:
+                # the K/V scratch as a slot-flat cache with one slot per row
+                kv, kv_format = (md.k_new[part], md.v_new[part], None, None), "none"
+                out_loc = self._rows(part.stop - part.start)
+            return qsa_prepare(
+                attn.qkv[part],
+                attn.num_q_heads,
+                attn.num_kv_heads,
+                attn.q_norm_weight,
+                attn.k_norm_weight,
+                attn.eps,
+                index.q[part],
+                index.k[part],
+                index.q_norm_weight,
+                index.k_norm_weight,
+                index.eps,
+                md.positions[part],
+                self._index_rope_cache(),
+                sub(md.q_rope_cache),
+                sub(md.k_rope_cache),
+                out_loc,
+                token_to_req,
+                cu_seqlens,
+                ring_slots,
+                md.cmp_rows[part],
+                md.ring_rows[part],
+                ring,
+                self.kvcache.cmp_k_cache(slot),
+                md.q_index[part],
+                self.ratio,
+                store_ring,
+                kv_format,
+                *kv,
+                out=out,
+            )
+
+        spec = getattr(batch, "spec", None)
+        steps = 1 if spec is None else rows // spec.num_reqs
+        if steps == 1:
+            # NOTE: in one kernel a ring write can hit a row a straddling group still has to read once a request has more rows than this
+            store_ring = md.max_extend_len <= self.ring_capacity - self.ratio + 1
+            q, gate = run(slice(0, rows), md.token_to_req, md.cu_seqlens, md.ring_slots, store_ring)
+            if not store_ring:
+                qsa_store_rows(ring, md.ring_rows, index.k)
+            return q, gate
+        # FreeToken-ROCm in-tree MTP verify: ``steps`` decode rows per request, step-major, each row its own one-row
+        # "request" (token_to_req and cu_seqlens are aranges). Each step compresses against the ring its
+        # predecessors just filled, as ``steps`` plain decode forwards would.
+        n = rows // steps
+        q = attn.qkv.new_empty(rows, attn.num_q_heads, self.head_dim)
+        gate = attn.qkv.new_empty(rows, attn.num_q_heads * self.head_dim)
+        for i in range(steps):
+            part = slice(i * n, (i + 1) * n)
+            run(part, md.token_to_req[:n], md.cu_seqlens[: n + 1], md.ring_slots[part], True, out=(q[part], gate[part]))
         return q, gate
+
+    def _rows(self, rows: int) -> torch.Tensor:
+        """``arange(rows)`` as K/V slots, from one kept buffer (graph-stable)."""
+        if self._row_ids is None or self._row_ids.shape[0] < rows:
+            self._row_ids = torch.arange(max(rows, 1024), dtype=torch.int64, device=self.device)
+        return self._row_ids[:rows]
 
     def fused_kv_caches(self, layer_id: int) -> tuple[torch.Tensor | None, ...]:
         """Slot-flat K/V caches and their scales (None without scales) for the prepare kernel."""
@@ -372,22 +421,59 @@ class QSASparseAttnBackend(BaseAttnBackend):
         layer_id: int,
         batch: Batch,
     ) -> torch.Tensor:
-        """Attend each row over its selected tokens; ``qsa_prepare`` stored this forward's K/V."""
+        """Attend each row over its selected tokens; ``qsa_prepare`` stored this forward's K/V, or left it to this
+        step (TurboQuant, host tier) in ``md.k_new`` / ``md.v_new``."""
         from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
 
         md = batch.attn_metadata
+        block_table = md.block_table
+        if not self.fused_kv:
+            tier = self.kvcache.tier
+            if tier is None:
+                self.kvcache.store_kv(md.k_new, md.v_new, batch.out_loc, layer_id)
+            else:
+                # host-RAM K/V tier: make this layer's selected and written pages resident, then store and attend in cache
+                # slots (the selection reads only the index slab and ring, so the K/V store can follow it)
+                dense = self.kvcache.dense_layer(layer_id)
+                block_table, loc = tier.prepare(dense, indices, md.block_table, md.token_to_req, batch.out_loc, self.page_size)
+                self.kvcache.store_kv(md.k_new, md.v_new, loc, layer_id)
+                tier.write_through(dense, batch.out_loc, loc, self.page_size)
+        k_cache, v_cache = self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id)
+        quant = {}
+        if self.turboquant:
+            quant = dict(
+                k_norms=self.kvcache.k_norm_cache(layer_id),
+                v_scales=self.kvcache.v_scale_cache(layer_id),
+                v_zeros=self.kvcache.v_zero_cache(layer_id),
+                centroids=self.kvcache.turboquant_centroids,
+                rotation=self.kvcache.turboquant_rotation,
+            )
+        if (
+            ENV.QSA_GEMM_PREFILL.value
+            and not md.is_decode
+            and getattr(batch, "spec", None) is None
+            and q.shape[0] >= _GEMM_MIN_ROWS
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from freetoken.kernel.triton.qsa import qsa_gemm_attention
+
+            return qsa_gemm_attention(
+                q, k_cache, v_cache, indices, block_table, md.token_to_req,
+                md.qo_indptr_cpu.tolist(), torch.empty_like(q), **quant,
+            )
         return qsa_sparse_paged_attention(
             q,
-            self.kvcache.k_cache(layer_id),
-            self.kvcache.v_cache(layer_id),
+            k_cache,
+            v_cache,
             indices,
-            md.block_table,
+            block_table,
             md.token_to_req,
             torch.empty_like(q),
             kv_format=self.kvcache.kv_format,
             k_scale=self.kvcache.k_scale(layer_id),
             v_scale=self.kvcache.v_scale(layer_id),
             positions=batch.positions if batch.positions is not None else None,
+            **quant,
         )
 
     def _plan_index_writes(self, md: QSASparseMetadata, batch: Batch) -> None:
@@ -551,6 +637,11 @@ class QSASparseAttnBackend(BaseAttnBackend):
             "indices": empty(rows, self.select_width, dtype=torch.int32),
             "q_index": empty(rows, self.index_heads, self.index_head_dim, dtype=self.index_dtype),
         }
+        if not self.fused_kv:
+            kv_heads = self.kvcache._local_kv_heads
+            self._graph["k_new"] = empty(rows, kv_heads, self.head_dim, dtype=self.dtype)
+            self._graph["v_new"] = empty(rows, kv_heads, self.head_dim, dtype=self.dtype)
+        self._rows(rows)
         if select_scratch:
             # zero once: the selection leaves its split counters at zero after every launch
             self._graph["select_scratch"] = torch.zeros((chunk, select_scratch), dtype=torch.int32, device=self.device)
