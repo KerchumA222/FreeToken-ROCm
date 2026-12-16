@@ -345,6 +345,64 @@ def test_mtp_prefill_mixed_chunked_batch_keeps_prompt_boundary_token():
     assert drafts.shape == (2,)
 
 
+def test_mtp_prefill_with_image_rows_embeds_soft_tokens_not_pad_ids():
+    # image soft tokens carry content pad ids far above the vocab (MM_PAD_SHIFT_VALUE + hash); the head's embedding
+    # lookup of a row whose next token is one used to read out of bounds (illegal memory access on the first image)
+    from freetoken.mm import MM_PAD_SHIFT_VALUE
+    from freetoken.speculative.mtp import MtpDrafter
+
+    pad = MM_PAD_SHIFT_VALUE + 5
+    chunked = ChunkedReq(
+        input_ids=torch.tensor([10, pad], dtype=torch.int32), table_idx=0, cached_len=0,
+        output_len=8, uid=0, sampling_params=SamplingParams(), cache_handle=None,
+    )
+    complete = Req(
+        input_ids=torch.tensor([pad + 1, 21, 22], dtype=torch.int32), table_idx=1, cached_len=0,
+        output_len=8, uid=1, sampling_params=SamplingParams(), cache_handle=None,
+    )
+    batch = Batch(reqs=[chunked, complete], phase="prefill")
+    batch.padded_reqs = [chunked, complete]
+    s = Scheduler.__new__(Scheduler)
+    s.device = torch.device("cpu")
+    s._mtp = SimpleNamespace(store_index=lambda table, row: table * 2 + row)
+    batch.mtp_plan = plan = s._mtp_plan(batch, (torch.tensor([0, 1]), torch.tensor([0, 0])))
+    # row 0's next token is the image row 1; the chunked request's staged next-prompt token (row 1) is text
+    plan.next_ids = torch.tensor([pad, 11, 21, 22, 0], dtype=torch.int32)
+    batch.hidden_states = torch.zeros((5, 1))
+    batch.mm_rows = torch.tensor([1, 2])
+    batch.mm_embeds = torch.tensor([[100.0, 7.0], [200.0, 7.0]])  # [rows, hidden + extra columns]
+    seen = {}
+
+    class Embed:
+        num_embeddings = 1000
+
+        def forward(self, tokens):
+            seen["tokens"] = tokens.clone()
+            assert int(tokens.max()) < self.num_embeddings
+            return tokens.to(torch.float32).unsqueeze(-1)
+
+    class Head:
+        def forward_chain(self, hidden, embed):
+            seen["embed"] = embed.clone()
+            return hidden + embed, hidden + embed
+
+    drafter = object.__new__(MtpDrafter)
+    drafter.device = torch.device("cpu")
+    drafter.depth = 1
+    drafter.store = None
+    drafter._page_table = lambda: torch.zeros((2, 1), dtype=torch.int32)
+    drafter.embed = Embed()
+    drafter.head = Head()
+    drafter.draft_head = None
+    drafter.draft_shadow = None
+    drafter.logits = lambda out: out
+
+    drafter.head_pass(batch, torch.tensor([77, 88], dtype=torch.int32))
+    assert seen["tokens"].tolist() == [999, 11, 21, 22, 88]
+    # row 0 takes image row 1's embedding; image row 2 opens the other request, so row 1 (staged text token) keeps its own
+    assert seen["embed"][:, 0].tolist() == [100.0, 11.0, 21.0, 22.0, 88.0]
+
+
 def test_mtp_verify_snapshots_hybrid_toolcall_anchor_before_forward():
     from freetoken.scheduler.scheduler import ForwardInput
 

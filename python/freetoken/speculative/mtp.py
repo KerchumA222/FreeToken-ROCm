@@ -281,9 +281,22 @@ class MtpDrafter:
         logits = logits.float()
         return token, torch.exp(logits.max(dim=-1).values - torch.logsumexp(logits, dim=-1))
 
-    def _head(self, hidden: torch.Tensor, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _head(self, hidden: torch.Tensor, tokens: torch.Tensor, batch: "Batch | None" = None) -> tuple[torch.Tensor, torch.Tensor]:
         """(LM-head input, state for the next chained step) at every row."""
+        mm_dst = None
+        if batch is not None and batch.mm_embeds is not None:
+            # a row whose next token is an image soft token holds that token's content pad id (above the vocab): look up a
+            # clamped id, then take the image row's own embedding, as the target's embed_input_ids does
+            from freetoken.mm import MM_PAD_SHIFT_VALUE
+
+            pad = tokens >= MM_PAD_SHIFT_VALUE
+            src = batch.mm_rows > 0
+            src &= pad[(batch.mm_rows - 1).clamp(min=0)]
+            mm_dst, mm_src = batch.mm_rows[src] - 1, src.nonzero()[:, 0]
+            tokens = tokens.masked_fill(pad, self.embed.num_embeddings - 1)
         embed = self.embed.forward(tokens.to(torch.int64))
+        if mm_dst is not None:
+            embed.index_copy_(0, mm_dst, batch.mm_embeds.index_select(0, mm_src)[:, : embed.shape[1]].to(embed.dtype))
         if self.draft_head is not None:  # a learning shortlist keeps a slot for every token the head is fed
             self.draft_head.observe(tokens)
         if self.draft_shadow is not None:
@@ -317,7 +330,7 @@ class MtpDrafter:
             if plan.sampled_src_rows is not None:
                 sampled_tokens = sampled.index_select(0, plan.sampled_src_rows)
             nxt.index_copy_(0, sampled_rows, sampled_tokens)
-        out, state = self._head(hidden, nxt)
+        out, state = self._head(hidden, nxt, batch)
         if plan.draft_rows is not None:
             out, state = out.index_select(0, plan.draft_rows), state.index_select(0, plan.draft_rows)
         if self.store is None:
