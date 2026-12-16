@@ -147,6 +147,7 @@ def test_gguf_config_reconstructs_verified_qwen38_geometry(monkeypatch):
         "qwen4exp.ple.heads_per_ngram": 8,
         "qwen4exp.ple.conv_kernel": 4,
         "qwen4exp.ple.eos_token_id": 248044,
+        "qwen4exp.ple.head_vocab_sizes": [20000003],
     }
     shim = SimpleNamespace(
         metadata=metadata,
@@ -184,6 +185,7 @@ def test_gguf_config_reconstructs_verified_qwen38_geometry(monkeypatch):
     assert args.index_n_heads == 4 and args.index_head_dim == 128
     assert args.index_budget == 2048 and args.index_ratio == 4
     assert args.gdn_out_heads_tiled
+    assert args.ngram_vocab_size_base == 20000003
 
 
 @pytest.mark.parametrize(

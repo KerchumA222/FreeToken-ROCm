@@ -65,13 +65,13 @@ class Qwen4ExpMTPHead(BaseOP):
         tokens = hidden.shape[0]
         streams = self._fused_prologue(hidden, token_embed)
         if streams is not None:
-            out = self.layer.forward(streams.view(tokens, -1), get_global_ctx().batch)
-            return self.hyper_connection_mixer.mix(out)[0], out
+            out, x, _ = self.hyper_connection_mixer.mix(*self.layer.forward(streams.view(tokens, -1), get_global_ctx().batch))
+            return x, out
         h = self.hnorm.forward(hidden).view(tokens, self.hc_count, self.hidden_size)
         e = self.enorm.forward(token_embed).unsqueeze(1).expand(-1, self.hc_count, -1)
         streams = self.eh_proj.forward(torch.cat([e, h], dim=-1).view(tokens * self.hc_count, -1))
-        out = self.layer.forward(streams.view(tokens, -1), get_global_ctx().batch)
-        return self.hyper_connection_mixer.mix(out)[0], out
+        out, x, _ = self.hyper_connection_mixer.mix(*self.layer.forward(streams.view(tokens, -1), get_global_ctx().batch))
+        return x, out
 
     def _fused_prologue(self, hidden: torch.Tensor, token_embed: torch.Tensor) -> torch.Tensor | None:
         """``eh_proj(cat(enorm(e), hnorm(R)))`` with both norms, the concat and the GEMV's quantize in one generated launch."""
@@ -138,29 +138,30 @@ def iter_gguf_mtp_weights(model_path: str, config: "ModelConfig", prefix: str = 
     ``config`` is the target's: the sidecar carries no PLE or vision keys. The block itself is read by the trunk's
     own layer reader, so the two cannot drift. The routed experts load with ``load_gguf_expert_banks(path, 1, first_layer=<block>)``."""
     from freetoken.models.gguf.reader import gguf_tensor_index
-    from freetoken.models.gguf.tensors import float_tensor, fused, matrix
+    from freetoken.models.gguf.tensors import fused, matrix
 
-    from .gguf import _iter_layer, _reader
+    from .gguf import _info, _iter_block, _norm
 
     index = gguf_tensor_index(model_path)
     n = mtp_draft_layer(model_path)
     if n is None:
         raise ValueError(f"{model_path}: no nextn (MTP draft) block")
-    t, norm, _ = _reader(index, config)
     blk = f"blk.{n}"
     hidden, args = config.hidden_size, config.qwen4_args
     for leaf in _BORROWED:
         if f"{blk}.nextn.{leaf}.weight" in index:
             raise NotImplementedError(f"{model_path}: nextn.{leaf} is not supported, the head borrows the target's")
-    yield f"{prefix}.enorm.weight", norm(f"{blk}.nextn.enorm")
-    yield f"{prefix}.hnorm.weight", norm(f"{blk}.nextn.hnorm")
-    eh = t(f"{blk}.nextn.eh_proj")
+    yield f"{prefix}.enorm.weight", _norm(index, f"{blk}.nextn.enorm")
+    yield f"{prefix}.hnorm.weight", _norm(index, f"{blk}.nextn.hnorm")
+    eh = _info(index, f"{blk}.nextn.eh_proj")
     yield from fused(f"{prefix}.eh_proj", [eh], [matrix(eh)], 2 * hidden)
     for proj, k in (("down", hidden * args.hc_count), ("up", args.hc_lowrank)):
-        info = t(f"{blk}.nextn.hc_head_{proj}")
+        info = _info(index, f"{blk}.nextn.hc_head_{proj}")
         yield from fused(f"{prefix}.hyper_connection_mixer.input_mix_weight_{proj}", [info], [matrix(info)], k)
-    yield f"{prefix}.hyper_connection_mixer.hc_norm.weight", norm(f"{blk}.nextn.hc_head_norm")
-    yield from _iter_layer(index, config, None, n, f"{prefix}.layer", linear=False)
+    yield f"{prefix}.hyper_connection_mixer.hc_norm.weight", _norm(index, f"{blk}.nextn.hc_head_norm")
+    # the draft block is QSA without PLE: read it as the target's first such layer (the id only picks that branch)
+    like = next(i for i in range(config.num_layers) if not config.is_linear_layer(i) and i not in args.ple_layer_ids)
+    yield from _iter_block(index, {}, blk, f"{prefix}.layer", config, like)  # metadata is read for PLE layers only
 
 
 class Qwen4ExpMTP(Qwen3_5MTP):

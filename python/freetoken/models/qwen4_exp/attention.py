@@ -171,18 +171,21 @@ class Qwen4ExpAttention(BaseOP):
         self._aux_events = (torch.cuda.Event(), torch.cuda.Event()) if torch.cuda.is_available() else (None, None)
 
     @nvtx_annotate("QSA")
-    def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, batch: Batch, cache_layer_id: int | None = None) -> torch.Tensor:
+        """``cache_layer_id``: the KV layer this call stores to and attends over, when it is not ``layer_id`` (a looped
+        pass of this layer)."""
+        layer_id = self.layer_id if cache_layer_id is None else cache_layer_id
         backend = get_global_ctx().attn_backend
-        backend.qsa_plan(self.layer_id, batch)
+        backend.qsa_plan(layer_id, batch)
         index, qkv = maybe_run_parallel(
             lambda: self.indexer.forward(x), lambda: self.qkv_proj.forward(x), *self._aux_events, self._aux_stream
         )
         attn = QSAAttentionInputs(
             qkv, self.num_q, self.num_kv, self.q_norm.weight, self.k_norm.weight, self.q_norm.eps
         )
-        q, gate = backend.qsa_prepare(attn, index, self.layer_id, batch)
-        indices = backend.qsa_select(self.layer_id, batch)
-        o = backend.qsa_attend(q, indices, self.layer_id, batch)
+        q, gate = backend.qsa_prepare(attn, index, layer_id, batch)
+        indices = backend.qsa_select(layer_id, batch)
+        o = backend.qsa_attend(q, indices, layer_id, batch)
         gated = o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
         return self.o_proj.forward(gated)
 

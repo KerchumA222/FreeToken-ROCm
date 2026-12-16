@@ -272,14 +272,14 @@ def test_a_sidecar_with_its_own_embedding_or_head_is_refused(monkeypatch, leaf):
 def test_trunk_reader_is_unchanged_by_the_block_split(monkeypatch, cpu_rope):
     """The trunk's tensors now come from the shared per-layer reader; its names must stay what the model builds."""
     from freetoken.models.gguf import reader
-    from freetoken.models.qwen4_exp.gguf import _iter_layer
+    from freetoken.models.qwen4_exp.gguf import _iter_block
     from freetoken.utils import torch_dtype
 
     config = _toy_config()
     tensors = _sidecar_tensors(config, block=3)
     monkeypatch.setattr(reader, "gguf_tensor_index", lambda path: {})
     index = {k: _fake_info(v) for k, v in tensors.items() if "nextn" not in k}
-    names = {name for name, _ in _iter_layer(index, config, None, 3, "model.layers.3", linear=False)}
+    names = {name for name, _ in _iter_block(index, {}, "blk.3", "model.layers.3", config, 3)}
 
     from freetoken.models.qwen4_exp.model import Qwen4ExpDecoderLayer
 
@@ -303,7 +303,7 @@ class _StubBlock(StateLessOP):
 
     def forward(self, streams, batch):
         self.seen.append((streams.clone(), batch))
-        return streams * 0.75 + 0.125
+        return streams * 0.75 + 0.125, None  # (residual, no pending MoE combine)
 
 
 def _reference_head(R, token_embed, w, hc, hidden, eps, block):

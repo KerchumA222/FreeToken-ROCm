@@ -124,7 +124,7 @@ class _DenseReader:
 
     def __init__(self, quant: QuantConfig | None, packed: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
         self.quant = quant
-        self.groups = {fused: parts for fused, parts in packed if fused != "experts"}  # experts: bank reader
+        self.groups = {fused: parts for fused, parts in packed if fused not in ("experts", "experts_b1")}  # experts: bank reader
         self.by_part: dict[str, list[tuple[str, int]]] = {}
         for fused, parts in self.groups.items():
             for idx, part in enumerate(parts):

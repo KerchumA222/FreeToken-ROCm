@@ -27,7 +27,7 @@ from freetoken.utils import nvtx_annotate
 
 from .attention import Qwen4ExpAttention
 from .config import PLE_NGRAM_STATE
-from .hc import GatedResidual
+from .hc import GatedResidual, tail_wanted
 from .moe import Qwen4ExpMoE
 from .ple import PLELayer
 from freetoken.models.blocks import embed_input_ids
@@ -85,10 +85,14 @@ class Qwen4ExpDecoderLayer(BaseOP):
         batch: Batch,
         features: FeatureSink | None = None,
         pending: Tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        cache_layer_id: int | None = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Return the residual and this layer's MoE ``(y, s)`` combine, which the next mix applies; ``pending`` is the one of the layer before.
 
-        ``features`` takes this layer's attention mix as the tap of the layer before.
+        ``features`` takes this layer's attention mix as the tap of the layer before. ``cache_layer_id`` is the GDN state / KV
+        layer of a looped pass (:class:`~.config.LoopPlan`); the MoE always runs as its own layer, so every pass shares its
+        expert slots.
         """
         if self.ple is not None:
             if pending is not None:
@@ -98,12 +102,20 @@ class Qwen4ExpDecoderLayer(BaseOP):
         hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
         if features is not None:
             features.layer_output(self._layer_id - 1, block_input)
-        if self._is_linear:
-            block_output = self.linear_attn.forward(block_input)
+        if cache_layer_id is None:
+            block_output = (
+                self.linear_attn.forward(block_input) if self._is_linear else self.self_attn.forward(block_input, batch)
+            )
+        elif self._is_linear:
+            block_output = self.linear_attn.forward(block_input, cache_layer_id=cache_layer_id)
         else:
-            block_output = self.self_attn.forward(block_input, batch)
+            block_output = self.self_attn.forward(block_input, batch, cache_layer_id=cache_layer_id)
         hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
-        output = self.mlp.forward(block_input) if self._tp.size > 1 else self.mlp.forward_parts(block_input)
+        if self._tp.size > 1:
+            output = self.mlp.forward(block_input)
+        else:
+            # at decode sizes the next boundary's generated kernel can also sum the routed experts (MoeTail)
+            output = self.mlp.forward_parts(block_input, lazy=not batch.is_prefill and tail_wanted(hidden))
         return hidden, (output, inject)
 
     def combine(self, hidden: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
@@ -130,6 +142,9 @@ class Qwen4ExpModel(BaseOP):
         self.hyper_connection_mixer = GatedResidual(config, use_combine=False, prefix=f"{prefix}.hyper_connection_mixer")
         # plain tuple (not an OP child), so it never shows up in the state dict
         self._ple = tuple(layer.ple for layer in self.layers.op_list if layer.ple is not None)
+        self._loop_plan = config.qwen4_args.loop
+        # the --loop-adapter module, attached by load_host_tables
+        self._loop_adapter = None
 
     @property
     def ple_layers(self) -> List[PLELayer]:
@@ -137,6 +152,27 @@ class Qwen4ExpModel(BaseOP):
         return list(self._ple)
 
     def forward(self, input_ids: torch.Tensor, batch: Batch) -> torch.Tensor:
+        wide, mixed = self.mix_out(*self.forward_wide_pending(input_ids, batch))
+        if (features := getattr(batch, "features", None)) is not None:
+            features.final_hidden(wide)  # a draft reads the residual streams before the final mix
+        return mixed
+
+    def forward_wide(self, input_ids: torch.Tensor, batch: Batch) -> torch.Tensor:
+        """The residual streams ``R [T, hc_count*hidden]`` after the last layer, before the top-level mixer."""
+        return self.forward_wide_pending(input_ids, batch, defer_last=False)[0]
+
+    def mix_out(
+        self, hidden: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor] | None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(R, x)``: the final wide residual (the last combine applied) and the top-level mixer's output."""
+        hidden, x, _ = self.hyper_connection_mixer.mix(hidden, pending)
+        return hidden, x
+
+    def forward_wide_pending(
+        self, input_ids: torch.Tensor, batch: Batch, *, defer_last: bool = True
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor] | None]:
+        """``(R, pending)``: the residual after the last layer, with that layer's MLP combine still pending when deferred
+        (:meth:`mix_out` applies it together with the top-level mixer)."""
         hidden = embed_input_ids(self.embed_tokens, input_ids, batch)
         hidden = hidden.repeat(1, self.hc_count)
         meta = None
@@ -146,33 +182,106 @@ class Qwen4ExpModel(BaseOP):
             meta = build_ple_metadata(batch, self._ple[0].args, input_ids.device)
             for ple in self._ple:  # gather the pinned-host PLE rows while the early layers run
                 ple.start_prefetch(batch, meta)
-        features = batch.features
+        features = getattr(batch, "features", None)
         wanted = features.wanted_layers if features is not None else ()
         layers = self.layers.op_list
         if self.tap_via_attn_mix:
             assert len(layers) - 1 not in wanted, "the last layer has no next layer to tap"
         pending = None
-        for i, layer in enumerate(layers):
-            if self.tap_via_attn_mix:
-                hidden, pending = layer.forward(hidden, batch, features if i - 1 in wanted else None, pending)
-                continue
-            hidden, pending = layer.forward(hidden, batch, None, pending)
-            if i in wanted:
-                hidden, pending = layer.combine(hidden, pending), None
-                features.layer_output(i, hidden, num_streams=self.hc_count)
-        if meta is not None and meta.is_verify:
+        passes = getattr(batch, "loop_passes", 1)
+        if passes > 1:
+            assert self._loop_adapter is not None and not wanted, "a looped forward needs the adapter and no feature drafter"
+            hidden, pending = self._forward_looped(hidden, batch, passes)
+        else:
+            for i, layer in enumerate(layers):
+                if self.tap_via_attn_mix:
+                    hidden, pending = layer.forward(hidden, batch, features if i - 1 in wanted else None, pending)
+                    continue
+                hidden, pending = layer.forward(hidden, batch, None, pending)
+                if i in wanted:
+                    hidden, pending = layer.combine(hidden, pending), None
+                    features.layer_output(i, hidden, num_streams=self.hc_count)
+        if meta is not None and getattr(meta, "is_verify", False):
             # the commit rolls the context by the accepted rows only
             get_global_ctx().linear_state_pool.verify_handler(PLE_NGRAM_STATE).stash(meta)
         elif meta is not None:
             # single writer: the layers only read the context, so a second PLE layer's
             # prefetch sees the un-rolled window
             commit_ngram_context(meta, getattr(batch, "fla_metadata", None))
-        if features is not None:
-            if pending is not None:
-                hidden, pending = layers[-1].combine(hidden, pending), None
-            # a draft reads the residual streams before the final mix
-            features.final_hidden(hidden)
-        return self.hyper_connection_mixer.mix(hidden, pending)[1]
+        if pending is not None and not defer_last:
+            hidden, pending = layers[-1].combine(hidden, pending), None
+        return hidden, pending
+
+    def _run_span(self, hidden: torch.Tensor, batch: Batch, lids: range, p: int) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor] | None]:
+        """Layers ``lids`` on pass ``p``'s caches, from a materialized residual; returns ``(R, pending)`` with the span's last
+        combine pending."""
+        layers = self.layers.op_list
+        pending = None
+        for lid in lids:
+            cache_id = None if p == 0 else self._loop_plan.cache_id(p, lid)
+            hidden, pending = layers[lid].forward(hidden, batch, None, pending, cache_layer_id=cache_id)
+        return hidden, pending
+
+    def _span(self, hidden: torch.Tensor, batch: Batch, lids: range, p: int) -> torch.Tensor:
+        """:meth:`_run_span` with its last combine applied."""
+        hidden, pending = self._run_span(hidden, batch, lids, p)
+        return hidden if pending is None else self.layers.op_list[lids[-1]].combine(hidden, pending)
+
+    def _forward_looped(
+        self, hidden: torch.Tensor, batch: Batch, passes: int
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor] | None]:
+        """Prelude once, the core ``passes`` times through the adapter's entry and mixers, the coda once on each row's last
+        core exit. A row of ``batch.loop_rows`` (its own pass count, None = every row runs ``passes``) takes the gates of its
+        own count and the exit of its own last pass; passes past its count run but nothing reads them. A CUDA graph always
+        passes ``loop_rows`` (its static buffer), so the selection is captured as data and a replay may mix counts."""
+        plan, adapter = self._loop_plan, self._loop_adapter
+        rows = getattr(batch, "loop_rows", None)
+        cs, ce = plan.core_start, plan.core_end
+        hidden = self._span(hidden, batch, range(cs), 0)
+        anchor = hidden
+        hidden = self._span(hidden, batch, range(cs, ce), 0)
+        exits = [hidden]
+        for p in range(1, passes):
+            s_prev = exits[-1]
+            h = _per_row(lambda t: _row_chunks(lambda a, s: adapter.entry(t, p, a, s), anchor, s_prev), passes, p, rows)
+            start = cs
+            for m in plan.mixer_layers:
+                if m > start:
+                    h = self._span(h, batch, range(start, m), p)
+                h = _per_row(lambda t: _row_chunks(lambda x, s: adapter.mixer(t, p, m, x, s), h, s_prev), passes, p, rows)
+                start = m
+            h = self._span(h, batch, range(start, ce), p)
+            exits.append(h)
+
+        def coda_input(t: int) -> torch.Tensor:
+            if t == 1:
+                return exits[0]
+            return _row_chunks(lambda last, first, pen: adapter.loop_cd(t, last, first, pen), exits[t - 1], exits[0], exits[t - 2])
+
+        coda_in = _per_row(coda_input, passes, 0, rows)
+        return self._run_span(coda_in, batch, range(ce, len(self.layers.op_list)), 0)
+
+
+# rows per adapter call in a prefill: its fp32 temporaries take ~300 KiB per row
+_ADAPTER_ROWS = 1024
+
+
+def _row_chunks(fn, *tensors: torch.Tensor) -> torch.Tensor:
+    """``fn`` over row slices of at most ``_ADAPTER_ROWS`` rows (the adapter is row-wise)."""
+    n = tensors[0].shape[0]
+    if n <= _ADAPTER_ROWS:
+        return fn(*tensors)
+    return torch.cat([fn(*(t[i : i + _ADAPTER_ROWS] for t in tensors)) for i in range(0, n, _ADAPTER_ROWS)])
+
+
+def _per_row(fn, passes: int, p: int, rows: torch.Tensor | None) -> torch.Tensor:
+    """``fn(passes)``, with each row whose pass count is ``t`` in ``p+1..passes-1`` taking ``fn(t)`` instead (rows at or below
+    ``p`` passes are done; they keep the ``passes`` value)."""
+    out = fn(passes)
+    if rows is not None:
+        for t in range(p + 1, passes):
+            out = torch.where((rows == t).unsqueeze(-1), fn(t), out)
+    return out
 
 
 class Qwen4ExpForCausalLM(BaseLLMModel):
@@ -190,7 +299,17 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
         super().__init__()
 
     def load_host_tables(self, engine_config) -> int:
-        """Attach the PLE n-gram table (pinned checkpoint bank, or zeros for dummy weights); returns the pinned host bytes the engine reserves from its pin budget."""
+        """Attach the PLE n-gram table (pinned checkpoint bank, or zeros for dummy weights) and the --loop-adapter; returns the pinned host bytes the engine reserves from its pin budget."""
+        if self.model._loop_plan is not None:
+            from .loop_adapter import load_loop_adapter
+
+            # before the expert cache is sized, so the engine counts it with the weights
+            self.model._loop_adapter = load_loop_adapter(
+                engine_config.loop_adapter,
+                max_passes=self.model._loop_plan.max_passes,
+                device=torch.device("cuda", torch.cuda.current_device()),
+                dtype=engine_config.dtype,
+            )
         ple_layers = self.model.ple_layers
         if not ple_layers:
             return 0
@@ -258,8 +377,15 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
 
     def forward(self) -> torch.Tensor:
         batch = get_global_ctx().batch
-        # the model hands its pre-mix streams to batch.features itself
-        return self.lm_head.forward(self.model.forward(batch.input_ids, batch), export_hidden=False)
+        wide, mixed = self.model.mix_out(*self.model.forward_wide_pending(batch.input_ids, batch))
+        if (features := getattr(batch, "features", None)) is not None:
+            # a draft reads the residual streams before the final mix
+            features.final_hidden(wide)
+        logits = self.lm_head.forward(mixed, export_hidden=False)
+        if getattr(batch, "capture_hidden", False):
+            # the in-tree MTP draft head reads the wide residual, not the mixed LM-head input the head captured
+            batch.hidden_states = wide
+        return logits
 
 
 class Qwen4ExpForConditionalGeneration(QwenVLVisionMixin, Qwen4ExpForCausalLM):

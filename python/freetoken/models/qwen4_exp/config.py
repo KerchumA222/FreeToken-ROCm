@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Tuple
 
 import torch
@@ -18,6 +18,43 @@ from freetoken.models.config import (
     SlotStateSpec,
 )
 from freetoken.models.qwen3_vl.config import parse_vision_config
+
+
+@dataclass(frozen=True)
+class LoopPlan:
+    """Looped inference with a loop adapter: the core layers ``core_start..core_end-1`` run up to ``max_passes`` times.
+
+    Pass 0 uses the decoder layers' own caches; pass ``p >= 1`` of layer ``lid`` keeps its GDN state and QSA K/V under the
+    cache-only layer id :meth:`cache_id`, appended after the decoder and MTP draft layers (``base``)."""
+
+    core_start: int
+    core_end: int
+    mixer_layers: Tuple[int, ...]
+    max_passes: int
+    # first virtual cache id: num_layers + num_draft_layers
+    base: int
+    num_layers: int
+
+    @property
+    def core_len(self) -> int:
+        return self.core_end - self.core_start
+
+    @property
+    def num_virtual(self) -> int:
+        return self.core_len * (self.max_passes - 1)
+
+    def cache_id(self, p: int, lid: int) -> int:
+        if p == 0:
+            return lid
+        assert 1 <= p < self.max_passes and self.core_start <= lid < self.core_end, (p, lid)
+        return self.base + (p - 1) * self.core_len + (lid - self.core_start)
+
+    def moe_order(self, T: int) -> Tuple[int, ...] | None:
+        """The MoE layer of each MoE call of a T-pass forward, None at T=1 (each layer once, ascending)."""
+        if T <= 1:
+            return None
+        core = tuple(range(self.core_start, self.core_end))
+        return tuple(range(self.core_end)) + core * (T - 1) + tuple(range(self.core_end, self.num_layers))
 
 
 @dataclass(frozen=True)
@@ -50,6 +87,8 @@ class Qwen4ExpArgs:
     gdn_out_heads_tiled: bool = False
     # a DFlash tap of layer i merges that layer's output streams with layer i+1's attention mix when True, with a plain mean when False
     dflash_tap_via_attn_mix: bool = False
+    # --loop-adapter (with_loop_layers); None runs every layer once
+    loop: LoopPlan | None = None
 
     @property
     def index_topk_blocks(self) -> int:
@@ -105,6 +144,63 @@ def ple_slot_states(args: Qwen4ExpArgs) -> Tuple[SlotStateSpec, ...]:
             fill_value=float(args.ngram_boundary_token_id),
             verify=PLENgramVerify,
         ),
+    )
+
+
+def with_loop_layers(config: ModelConfig, loop_cfg: Any, max_passes: int) -> ModelConfig:
+    """``config`` with the cache-only layer ids of a ``max_passes``-pass loop over ``loop_cfg``'s core (a LoopAdapterConfig).
+
+    Each virtual id joins its decoder layer's attention group (QSA ids get an index slab, GDN ids a state row), so every
+    pool, the budget and the durable prefixes size them. Apply after ``with_draft_layer``: the ids start past the draft block."""
+    from freetoken.speculative.mtp import replace_config
+
+    args = config.qwen4_args
+    if args is None:
+        raise ValueError("--loop-adapter serves qwen4_exp models only")
+    if (loop_cfg.hc_count, loop_cfg.hidden_size) != (args.hc_count, args.hidden_size):
+        raise ValueError(
+            f"loop adapter is for hc_count {loop_cfg.hc_count} x hidden {loop_cfg.hidden_size}, "
+            f"the model has {args.hc_count} x {args.hidden_size}"
+        )
+    if not 0 < loop_cfg.core_start < loop_cfg.core_end <= config.num_layers:
+        raise ValueError(f"loop core {loop_cfg.core_start}..{loop_cfg.core_end} outside the {config.num_layers} layers")
+    if not all(loop_cfg.core_start <= lid < loop_cfg.core_end for lid in loop_cfg.mixer_layers):
+        raise ValueError(f"loop mixer layers {loop_cfg.mixer_layers} outside the core")
+    if max_passes < 1:
+        raise ValueError(f"--loop-max-passes must be at least 1, got {max_passes}")
+    if config.num_kv_layers not in (0, config.num_layers):
+        raise ValueError("with_loop_layers expects one KV layer per decoder layer")
+    if any(lid in args.ple_layer_ids for lid in range(loop_cfg.core_start, loop_cfg.core_end)):
+        raise ValueError("a PLE layer inside the loop core is not supported")
+    plan = LoopPlan(
+        core_start=loop_cfg.core_start,
+        core_end=loop_cfg.core_end,
+        # the reference treats the list as a set; the forward walks them in layer order
+        mixer_layers=tuple(sorted(set(loop_cfg.mixer_layers))),
+        max_passes=max_passes,
+        base=config.num_layers + config.num_draft_layers,
+        num_layers=config.num_layers,
+    )
+    taken = {lid for g in config.attention_groups for lid in g.layer_ids}
+    groups = []
+    for group in config.attention_groups:
+        virtual = tuple(
+            plan.cache_id(p, lid)
+            for p in range(1, max_passes)
+            for lid in range(plan.core_start, plan.core_end)
+            if lid in group.layer_ids
+        )
+        if clash := taken & set(virtual):
+            raise ValueError(f"loop cache ids {sorted(clash)} collide with existing layer ids")
+        extra = {}
+        if isinstance(group, FullAttentionGroupConfig) and group.num_index_layers == len(group.layer_ids):
+            extra["num_index_layers"] = group.num_index_layers + len(virtual)
+        groups.append(replace(group, layer_ids=tuple(sorted(group.layer_ids + virtual)), **extra))
+    return replace_config(
+        config,
+        attention_groups=tuple(groups),
+        num_kv_layers=config.num_layers + plan.num_virtual,
+        qwen4_args=replace(args, loop=plan),
     )
 
 
@@ -318,4 +414,4 @@ def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: 
             raise ValueError("Qwen3.8 tensor parallelism requires unquantized embedding and LM head weights")
 
 
-__all__ = ["PLE_CONV_STATE", "PLE_NGRAM_STATE", "Qwen4ExpArgs", "parse_config", "ple_slot_states", "validate_parallel"]
+__all__ = ["LoopPlan", "PLE_CONV_STATE", "PLE_NGRAM_STATE", "Qwen4ExpArgs", "parse_config", "ple_slot_states", "validate_parallel", "with_loop_layers"]

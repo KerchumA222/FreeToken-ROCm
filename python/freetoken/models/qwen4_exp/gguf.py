@@ -60,6 +60,10 @@ _LAYER_LEAVES: dict[str, tuple[str, ...]] = {
     "mlp.experts.0.gate_proj": ("ffn_gate_exps",),
     "mlp.experts.0.up_proj": ("ffn_up_exps",),
     "mlp.experts.0.down_proj": ("ffn_down_exps",),
+    # bank 1 of a two-bank file (ModelConfig.expert_banks)
+    "mlp.experts_b1.0.gate_proj": ("ffn_gate_exps.b1",),
+    "mlp.experts_b1.0.up_proj": ("ffn_up_exps.b1",),
+    "mlp.experts_b1.0.down_proj": ("ffn_down_exps.b1",),
     "attn_hyper_connection.input_mix_weight_down": ("hc_attn_down",),
     "attn_hyper_connection.block_inject_weight": ("hc_attn_inject",),
     "attn_hyper_connection.input_mix_weight_up": ("hc_attn_up",),
@@ -119,6 +123,16 @@ def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
         if name in _MTP_LEAVES:
             return (f"{nextn}.{_MTP_LEAVES[name]}",)
         return _block_tensors(nextn, _MTP_LAYER_RE.match(name).group(1), tensors)
+    if name.startswith("mtp."):  # the in-tree draft head (mtp_head.py): its eh_proj and one block under mtp.layer
+        nextn = _nextn_blk(tensors)
+        rest = name.removeprefix("mtp.")
+        if nextn is None:
+            return ()
+        if rest == "eh_proj":
+            return (f"{nextn}.nextn.eh_proj",)
+        if rest.startswith("layer."):
+            return _block_tensors(nextn, rest.removeprefix("layer."), tensors)
+        return ()
     m = _LAYER_RE.match(name)
     if m is None:
         return ()
@@ -202,7 +216,21 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
         vision_config=getattr(shim, "vision_config", None),
     )
     config = parse_config(hf_like)
-    return replace(config, expert_quant="gguf", qwen4_args=replace(config.qwen4_args, gdn_out_heads_tiled=True))
+    config = replace(config, expert_quant="gguf", qwen4_args=replace(config.qwen4_args, gdn_out_heads_tiled=True))
+    bank0 = md.get("freetoken.expert_bank0")
+    if bank0 is not None:
+        # FreeToken-ROCm two-bank file (benchmarks/requant_experts.py build): the router keeps every expert, each bank half
+        bank1 = md["freetoken.expert_bank1"]
+        layers = config.num_moe_layers
+        b0 = [int(e) for e in bank0]
+        b1 = [int(e) for e in bank1]
+        per0, per1 = len(b0) // layers, len(b1) // layers
+        if per0 != per1 or per0 * layers != len(b0) or per0 + per1 != config.num_experts:
+            raise ValueError(f"expert banks of {len(b0)} / {len(b1)} ids do not split {layers} layers of {config.num_experts} experts")
+        banks = (tuple(tuple(b0[i * per0:(i + 1) * per0]) for i in range(layers)),
+                 tuple(tuple(b1[i * per1:(i + 1) * per1]) for i in range(layers)))
+        config = replace(config, expert_banks=banks, router_experts=config.num_experts, num_experts=per0)
+    return config
 
 
 # ----------------------------------------------------------------------------------------------
