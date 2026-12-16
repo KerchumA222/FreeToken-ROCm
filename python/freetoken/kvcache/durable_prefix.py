@@ -88,8 +88,11 @@ def open_durable_prefixes(engine, cache, config):
     # Auto-budgeting adjusts these capacities from free VRAM on each launch. Restores allocate new locations.
     settings = [(f.name, getattr(config, f.name)) for f in fields(SchedulerConfig)
                 if not f.name.startswith("_") and f.name not in ("num_page_override", "moe_cache_size")]
+    # a multimodal server stores M-RoPE positions with every page (an extra tensor a text-only store lacks): its own store;
+    # text-only keys stay as they were
+    mrope = ("mrope",) if getattr(engine.kv_cache, "_rope_positions", None) is not None else ()
     key = hashlib.sha256(repr((2, revision, checkpoints, settings, env, hardware,
-                              cache.radix_lookahead)).encode()).hexdigest()
+                              cache.radix_lookahead) + mrope).encode()).hexdigest()
     plan = getattr(getattr(config.model_config, "qwen4_args", None), "loop", None)
     virtual = tuple(range(plan.base, plan.base + plan.num_virtual)) if plan is not None else ()
     learn = os.getenv("FT_DURABLE_PREFIX_LEARN", "0") != "0"
