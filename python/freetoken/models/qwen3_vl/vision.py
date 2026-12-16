@@ -52,6 +52,12 @@ def _apply_vision_rope(
     except ImportError:
         # only a missing triton falls back; a CUDA error must not re-run eager on a half-rotated q/k
         logger.warning_once("vision rope triton kernel unavailable; using eager")
+    _apply_vision_rope_eager(q, k, cache, positions)
+
+
+def _apply_vision_rope_eager(q: torch.Tensor, k: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor) -> None:
+    # positions pick the cache rows, as in the kernel: a row chunk of the parked path starts past row 0
+    cache = cache[positions.long()]
     half = cache.shape[1] // 2
     cos = torch.cat((cache[:, :half], cache[:, :half]), dim=-1).unsqueeze(-2)
     sin = torch.cat((cache[:, half:], cache[:, half:]), dim=-1).unsqueeze(-2)
@@ -83,7 +89,7 @@ class VisionAttention(BaseOP):
         v = v.transpose(0, 1).unsqueeze(0)
         # bidirectional attention within each image; images never attend across
         outs = [
-            F.scaled_dot_product_attention(qs, ks, vs)
+            _attend_chunked(qs, ks, vs)
             for qs, ks, vs in zip(
                 torch.split(q, lengths, dim=2),
                 torch.split(k, lengths, dim=2),
@@ -92,6 +98,80 @@ class VisionAttention(BaseOP):
         ]
         o = outs[0] if len(outs) == 1 else torch.cat(outs, dim=2)
         return o[0].transpose(0, 1).reshape(S, -1)
+
+
+# bytes of attention scores one SDPA call may hold: without a fused kernel (ROCm gfx1030) SDPA materializes
+# [heads, rows, keys] in fp32, 900 MiB for one 1000x1000 image, more than a server with full KV/expert pools has free
+_ATTN_BYTES = int(float(os.environ.get("FREETOKEN_VIT_ATTN_MB", 256)) * (1 << 20)) or 1 << 62
+# FREETOKEN_VIT_ATTN picks the attention: matmul (the ROCm default), two half-precision GEMMs around a softmax over
+# chunked scores (on the RX 6800 a 1080p image encodes in 2.2 s this way against 7.7 s of SDPA attention alone);
+# flash, the fused Triton kernel (scores never in memory; correct, but on gfx1030, which has no matrix cores, tl.dot
+# runs at 2-3x the matmul path's time: 32.8 s against 14.3 s for a 4K image's attention); sdpa (the CUDA default,
+# where SDPA has fused kernels; with none for gfx1030 its fallback upcasts to fp32 GEMMs)
+_ATTN_MODE = os.environ.get("FREETOKEN_VIT_ATTN", "matmul" if torch.version.hip else "sdpa")
+_ATTN_MATMUL = _ATTN_MODE == "matmul"
+
+
+def _flash_ok(q: torch.Tensor) -> bool:
+    if _ATTN_MODE != "flash" or not q.is_cuda or q.shape[-1] < 16:
+        return False
+    if q.dtype == torch.float16:
+        return True
+    if q.dtype != torch.bfloat16:
+        return False
+    # gfx103x has no bf16 dot2 and Triton aborts the process compiling one
+    from freetoken.kernel.triton.rdna2 import lacks_bf16_dot2
+
+    return not lacks_bf16_dot2()
+
+
+# images past this many patches (a 2048-token, ~2 MP image) encode with their activations parked in host RAM:
+# ~0.7 GiB of GPU for a 16 MP image instead of 2 GiB; FREETOKEN_VIT_HOST_PARK_PATCHES=0 parks every image
+_HOST_PARK_PATCHES = int(os.environ.get("FREETOKEN_VIT_HOST_PARK_PATCHES", 8192))
+# patch rows per host round trip in the parked path: the per-chunk temporaries are those of a 4096-row MLP chunk
+_HOST_PARK_ROWS = int(os.environ.get("FREETOKEN_VIT_HOST_PARK_ROWS", 4096))
+
+
+def _attend_chunked(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Attention over [1, heads, L, d] in query-row chunks: each row's softmax still spans every key, so the result is
+    the same; only the score temporary is bounded."""
+    heads, L = q.shape[1], q.shape[2]
+    if _flash_ok(q):
+        from freetoken.kernel.triton.vit_attention import vit_attention
+
+        # [L, heads, d] back as the [1, heads, L, d] view the callers transpose to [L, heads * d] without a copy
+        return vit_attention(q[0], k[0], v[0]).permute(1, 0, 2).unsqueeze(0)
+    matmul = _ATTN_MATMUL or _ATTN_MODE == "flash"
+    # SDPA's math fallback holds fp32 scores and probabilities; the matmul path model-dtype ones
+    per_row = k.shape[2] * (4 if matmul else 8)
+    if not matmul and heads * per_row * L <= _ATTN_BYTES:
+        return F.scaled_dot_product_attention(q, k, v)
+    # past _MIN_ROWS rows per head the budget splits the heads rather than shrink the chunk: a 16 MP image's 61-row
+    # chunks over all 16 heads ran its attention 20% slower than 1024-row chunks of one head
+    rows = max(1, _ATTN_BYTES // (heads * per_row))
+    group = heads
+    if rows < _MIN_ROWS:
+        rows = min(L, _MIN_ROWS)
+        group = max(1, min(heads, _ATTN_BYTES // (rows * per_row)))
+    out = torch.empty(q.shape[:3] + (v.shape[3],), dtype=q.dtype, device=q.device)
+    # K^T laid out contiguously: for the transposed view rocBLAS on gfx1030 takes a 32x8 tile (40% of the encode)
+    kt, scale = (k.transpose(-1, -2).contiguous() if matmul else None), q.shape[-1] ** -0.5
+    for h0 in range(0, heads, group):
+        hs = slice(h0, h0 + group)
+        for lo in range(0, L, rows):
+            qc = q[:, hs, lo : lo + rows]
+            if matmul:
+                # half-precision GEMMs (SDPA's fallback runs fp32 ones); softmax reduces in fp32 and writes the model
+                # dtype the PV GEMM reads, so no fp32 [heads, rows, L] buffer is written, read and cast (a fifth of a
+                # 4K encode)
+                probs = torch.softmax(torch.matmul(qc * scale, kt[:, hs]), dim=-1)
+                out[:, hs, lo : lo + rows] = torch.matmul(probs, v[:, hs])
+            else:
+                out[:, hs, lo : lo + rows] = F.scaled_dot_product_attention(qc, k[:, hs], v[:, hs])
+    return out
+
+
+_MIN_ROWS = 512
 
 
 class VisionMLP(BaseOP):
@@ -166,8 +246,17 @@ class VisionConv3dPatchEmbed(BaseOP):
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         x = pixel_values.view(-1, *self._shape).to(self.proj.weight.dtype)
+        if _PATCH_MATMUL:
+            # ROCm: MIOpen has no tuned kernel for this conv on gfx1030 and runs its naive reference kernel (15 s for a
+            # 1080p image) after a per-shape search; one patch per row, the GEMM is the same sum in another order
+            w = self.proj.weight
+            return F.linear(x.view(x.shape[0], -1), w.view(w.shape[0], -1), self.proj.bias)
         out = F.conv3d(x, self.proj.weight, self.proj.bias, stride=self._shape[1:])
         return out.view(x.shape[0], -1)
+
+
+# FREETOKEN_VIT_PATCH_MATMUL=1/0 forces the patch embedding's GEMM/conv3d; the default takes the GEMM on ROCm only
+_PATCH_MATMUL = os.environ.get("FREETOKEN_VIT_PATCH_MATMUL", "1" if torch.version.hip else "0") == "1"
 
 
 class VisionPatchMerger(BaseOP):
@@ -243,25 +332,32 @@ class Qwen3VLVisionModel(BaseOP):
             return enumerate(self.blocks.op_list)
         return self._streamer.blocks(self.blocks.op_list)
 
-    def _add_pos_embed(self, x: torch.Tensor, grid: torch.Tensor) -> None:
-        """x += bilinear resample of the position table, in row chunks so the fp32 temporaries stay small."""
+    def _pos_interp(self, grid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         from transformers.vision_utils import get_vision_interpolation_indices_and_weights
 
-        interp_idx, interp_w = get_vision_interpolation_indices_and_weights(
+        return get_vision_interpolation_indices_and_weights(
             grid,
             num_grid_per_side=self._num_grid_per_side,
             mode="bilinear",
             align_corners=True,
             spatial_merge_size=self._vc.spatial_merge_size,
         )
+
+    def _add_pos_embed(
+        self, x: torch.Tensor, grid: torch.Tensor, interp: tuple[torch.Tensor, torch.Tensor] | None = None, row0: int = 0
+    ) -> None:
+        """x += bilinear resample of the position table, in row chunks so the fp32 temporaries stay small; x holds
+        patch rows row0.. of the image when ``interp`` (the whole image's indices) is given."""
+        interp_idx, interp_w = self._pos_interp(grid) if interp is None else interp
         table = self.pos_embed.weight
         for lo in range(0, x.shape[0], _POS_ROWS):
-            idx, w = interp_idx[lo : lo + _POS_ROWS], interp_w[lo : lo + _POS_ROWS]
+            hi = min(lo + _POS_ROWS, x.shape[0])
+            idx, w = interp_idx[row0 + lo : row0 + hi], interp_w[row0 + lo : row0 + hi]
             # one corner at a time, multiply then add: the same per-element arithmetic as the fused [S, 4, hidden] .sum(1)
             acc = F.embedding(idx[:, 0], table).float() * w[:, 0, None]
             for k in range(1, idx.shape[1]):
                 acc += F.embedding(idx[:, k], table).float() * w[:, k, None]
-            x[lo : lo + _POS_ROWS].add_(acc.to(x.dtype))
+            x[lo:hi].add_(acc.to(x.dtype))
 
     def _rope_table(self, grid: torch.Tensor, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         from transformers.vision_utils import get_vision_position_ids
@@ -322,6 +418,8 @@ class Qwen3VLVisionModel(BaseOP):
         """
         vc = self._vc
         taps = vc.deepstack_visual_indexes
+        if len(grid_thw) == 1 and pixel_values.shape[0] > _HOST_PARK_PATCHES:
+            return self._forward_host_parked(pixel_values, grid_thw)
         if not taps:
             return self.merger.forward(self._encode(pixel_values, grid_thw))
         # the merger outputs leave the GPU as they are produced and come back after the last block, so only the block working set is resident while the blocks run
@@ -334,6 +432,75 @@ class Qwen3VLVisionModel(BaseOP):
         groups[0].copy_(self.merger.forward(x), non_blocking=True)
         del x
         return self._unpark(groups, self.pos_embed.weight.device)
+
+    def _forward_host_parked(self, pixel_values: torch.Tensor, grid_thw: List[List[int]]) -> torch.Tensor:
+        """``forward`` for one large image with its activations parked in pinned host RAM between blocks.
+
+        The resident path holds ~25 KiB of activations per patch on the GPU (1.7 GiB for a 16 MP image, past what a
+        server with full KV and expert pools has free). Here only each block's K and V (4.6 KiB per patch) stay on the
+        GPU; the residual stream and the queries go to the host and come back in row chunks, so every other
+        temporary is one chunk's worth. Costs ~5 host copies of the residual per block.
+        """
+        vc = self._vc
+        taps = vc.deepstack_visual_indexes
+        device = self.pos_embed.weight.device
+        dtype = self.pos_embed.weight.dtype
+        pin = torch.cuda.is_available()
+        S, H, merge = pixel_values.shape[0], vc.hidden_size, vc.spatial_merge_size**2
+        step = max(merge, _HOST_PARK_ROWS // merge * merge)  # merger inputs are whole merge windows
+        spans = [(lo, min(lo + step, S)) for lo in range(0, S, step)]
+        grid = torch.tensor(grid_thw, dtype=torch.long, device=device)
+
+        x = torch.empty(S, H, dtype=dtype, device="cpu", pin_memory=pin)
+        interp = self._pos_interp(grid)
+        for lo, hi in spans:
+            xc = self.patch_embed.forward(pixel_values[lo:hi].to(device, non_blocking=True))
+            self._add_pos_embed(xc, grid, interp, row0=lo)
+            x[lo:hi].copy_(xc, non_blocking=True)
+        del interp
+        cache, positions = self._rope_table(grid, device)
+
+        groups = torch.empty((1 + len(taps), S // merge, vc.out_hidden_size), dtype=dtype, device="cpu", pin_memory=pin)
+        q_host = torch.empty(S, H, dtype=dtype, device="cpu", pin_memory=pin)
+        for i, blk in self._blocks():
+            attn = blk.attn
+            heads, hd = attn.num_heads, attn.head_dim
+            k = torch.empty(1, heads, S, hd, dtype=dtype, device=device)
+            v = torch.empty(1, heads, S, hd, dtype=dtype, device=device)
+            for lo, hi in spans:
+                n = hi - lo
+                qkv = attn.qkv.forward(blk.norm1.forward(x[lo:hi].to(device, non_blocking=True)))
+                qc, kc, vc_ = qkv.view(n, 3, heads, hd).unbind(1)
+                _apply_vision_rope(qc, kc, cache, positions[lo:hi], hd)
+                k[0, :, lo:hi].copy_(kc.transpose(0, 1))
+                v[0, :, lo:hi].copy_(vc_.transpose(0, 1))
+                q_host[lo:hi].copy_(qc.reshape(n, -1), non_blocking=True)
+                del qkv, qc, kc, vc_
+            for lo, hi in spans:
+                n = hi - lo
+                q = q_host[lo:hi].to(device, non_blocking=True).view(n, heads, hd).transpose(0, 1).unsqueeze(0)
+                o = _attend_chunked(q, k, v)[0].transpose(0, 1).reshape(n, -1)
+                del q
+                xc = x[lo:hi].to(device, non_blocking=True) + attn.proj.forward(o)
+                del o
+                xc = xc + blk.mlp.forward(blk.norm2.forward(xc))
+                if i in taps:
+                    tap = taps.index(i)
+                    groups[1 + tap, lo // merge : hi // merge].copy_(
+                        self.deepstack_merger_list.op_list[tap].forward(xc), non_blocking=True
+                    )
+                # in place: K, V and Q of every row were taken from this block's input above
+                x[lo:hi].copy_(xc, non_blocking=True)
+                del xc
+            del k, v
+        del q_host
+        for lo, hi in spans:
+            groups[0, lo // merge : hi // merge].copy_(
+                self.merger.forward(x[lo:hi].to(device, non_blocking=True)), non_blocking=True
+            )
+        if not taps:
+            return groups[0].to(device, non_blocking=True)
+        return self._unpark(groups, device)
 
     @torch.inference_mode()
     def forward_naive(self, pixel_values: torch.Tensor, grid_thw: List[List[int]]) -> torch.Tensor:
