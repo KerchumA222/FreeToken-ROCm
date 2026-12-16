@@ -397,10 +397,18 @@ class QSASparseAttnBackend(BaseAttnBackend):
         return q, gate
 
     def _rows(self, rows: int) -> torch.Tensor:
-        """``arange(rows)`` as K/V slots, from one kept buffer (graph-stable)."""
-        if self._row_ids is None or self._row_ids.shape[0] < rows:
+        """``arange(rows)`` as K/V slots, from one kept buffer (graph-stable).
+
+        The kept buffer is never replaced: captured graphs hold its address. Replacing it on a bigger prefill freed the
+        memory under the verify graphs, which then read garbage slots and stored K/V rows anywhere in VRAM (the MTP
+        draft head's token table, then an illegal address in the embedding gather). A bigger eager forward gets a fresh arange."""
+        if self._row_ids is None:
             self._row_ids = torch.arange(max(rows, 1024), dtype=torch.int64, device=self.device)
-        return self._row_ids[:rows]
+        if rows <= self._row_ids.shape[0]:
+            return self._row_ids[:rows]
+        capturing = torch.device(self.device).type == "cuda" and torch.cuda.is_current_stream_capturing()
+        assert not capturing, f"a captured QSA forward of {rows} rows needs a larger kept arange"
+        return torch.arange(rows, dtype=torch.int64, device=self.device)
 
     def fused_kv_caches(self, layer_id: int) -> tuple[torch.Tensor | None, ...]:
         """Slot-flat K/V caches and their scales (None without scales) for the prepare kernel."""

@@ -448,3 +448,17 @@ def test_two_qsa_layers_keep_separate_slab_slots(monkeypatch):
 
     slab = fixture.pool.cmp_k_cache
     assert not torch.equal(slab(0), slab(1))
+
+
+def test_row_slots_keep_the_captured_buffer():
+    """A prefill bigger than the kept K/V slot arange gets a fresh one: captured graphs hold the kept buffer's address."""
+    from freetoken.attention.qsa_sparse import QSASparseAttnBackend
+
+    backend = SimpleNamespace(_row_ids=None, device=torch.device("cpu"))
+    rows = QSASparseAttnBackend._rows
+    kept = rows(backend, 6)
+    ptr = backend._row_ids.data_ptr()
+    big = rows(backend, 4096)
+    assert torch.equal(big, torch.arange(4096))
+    assert backend._row_ids.data_ptr() == ptr and kept.data_ptr() == ptr
+    assert torch.equal(rows(backend, 6), torch.arange(6))
